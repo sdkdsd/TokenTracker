@@ -358,6 +358,27 @@ describe("SessionsPage", () => {
     expect(screen.queryByText("Review release")).not.toBeInTheDocument();
   });
 
+  it("filters Antigravity sessions from the source picker and URL", async () => {
+    const antigravity = {
+      ...zcodeRow,
+      session_hash: "antigravity-row",
+      source: "antigravity",
+      title: "Antigravity session",
+      model: "gemini-3.8-flash",
+      resume_command: null,
+    };
+    getSessions.mockResolvedValue({ ...response, sessions: [...response.sessions, antigravity] });
+    window.history.replaceState(null, "", "/sessions?source=antigravity");
+    render(<SessionsPage />);
+    expect(await screen.findByText("Antigravity session")).toBeInTheDocument();
+    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
+    await chooseSelect("Filter by session source", "All tools");
+    expect(screen.getByText("Review release")).toBeInTheDocument();
+    await chooseSelect("Filter by session source", "Antigravity");
+    expect(screen.getByText("Antigravity session")).toBeInTheDocument();
+    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
+  });
+
   it("renders and searches every observed model in a mixed Codex session", async () => {
     const mixed = {
       ...response.sessions[1],

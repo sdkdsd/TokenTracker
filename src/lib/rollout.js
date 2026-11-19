@@ -26759,6 +26759,11 @@ module.exports = {
   resolveAntigravityDbPath,
   extractAntigravityGenInfo,
   readAntigravityConversationDb,
+  normalizeAntigravityTranscriptModel,
+  parseAntigravityModelSelection,
+  readAntigravityDefaultModel,
+  antigravityContextTokens,
+  antigravityValueTokens,
 
   // Trae SOLO (ByteDance AI IDE)
   resolveTraePath,
