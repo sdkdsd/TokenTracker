@@ -41,10 +41,10 @@ const SOURCE_FILTERS = [
   { id: "grok", label: () => "Grok" },
   { id: "zcode", label: () => "ZCode" },
   { id: "kimi", label: () => copy("leaderboard.column.kimi") },
-  { id: "omp", label: () => "oh-my-pi" },
+  { id: "antigravity", label: () => copy("limits.provider.antigravity") },
   { id: "dsh", label: () => copy("provider.display.deepseek_harness") },
   { id: "pi", label: () => copy("provider.display.pi") },
-  { id: "antigravity", label: () => copy("limits.provider.antigravity") },
+  { id: "omp", label: () => "oh-my-pi" },
 ];
 
 const DATE_RANGES = [
