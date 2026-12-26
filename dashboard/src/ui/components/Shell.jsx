@@ -6,7 +6,7 @@ import { Link } from "react-router-dom";
  */
 function BrandLogo() {
   return (
-    <Link to="/landing" className="flex items-center gap-2.5 no-underline hover:opacity-80 transition-opacity">
+    <Link to="/" className="flex items-center gap-2.5 no-underline hover:opacity-80 transition-opacity">
       <img
         src="/app-icon.png"
         alt="Token Tracker"

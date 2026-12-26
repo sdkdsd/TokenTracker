@@ -6,7 +6,6 @@ import { SearchableSelect } from "../ui/components/SearchableSelect.jsx";
 import { ProviderIcon } from "../ui/dashboard/components/ProviderIcon.jsx";
 import { HoverTooltip } from "../ui/components/HoverTooltip.jsx";
 import { showToast } from "../ui/components/Toast.jsx";
-import { LocalOnlyNotice } from "../components/LocalOnlyNotice.jsx";
 import { copy } from "../lib/copy";
 import { cn } from "../lib/cn";
 import { getSessions } from "../lib/sessions-api";
@@ -14,38 +13,27 @@ import { formatDuration, formatWhen } from "../lib/session-format";
 import { formatCompactNumber, formatUsdCurrency } from "../lib/format";
 import { useCurrency } from "../hooks/useCurrency";
 import { useLocale } from "../hooks/useLocale";
-import { isLocalDashboardHost } from "../lib/host-mode";
-import { isMockEnabled } from "../lib/mock-data";
 import { groupSessions, overlapsSessionDates, parseSessionFilters, scopeSessionsToRange, sessionDayKey, sessionModels, sortSessions, summarizeSessions } from "../lib/sessions-insights";
 import { SessionDetailModal } from "../ui/dashboard/components/SessionDetailModal.jsx";
 import { SessionPerformance } from "../ui/dashboard/components/SessionPerformance.jsx";
 import "./sessions-layout.css";
-
-const IS_LOCAL_HOST = isLocalDashboardHost();
 
 // Stable empty array so the memos below don't recompute on every render while
 // there is no data yet.
 const NO_SESSIONS = [];
 const EMPTY_RANGE_QUERY = Object.freeze({});
 
-// How many rows to put in the DOM at once. The whole (already fetched) list is
-// filtered in memory; only the rendered slice grows as the user scrolls, so a
-// few thousand sessions stay responsive without a virtualization dependency.
-const PAGE_SIZE = 100;
-
-const SOURCE_FILTERS = [
-  { id: "all", label: () => copy("usage.filter.source_all") },
-  { id: "claude", label: () => "Claude Code" },
-  { id: "codex", label: () => "Codex" },
-  { id: "opencode", label: () => "OpenCode" },
-  { id: "grok", label: () => "Grok" },
-  { id: "zcode", label: () => "ZCode" },
-  { id: "kimi", label: () => copy("leaderboard.column.kimi") },
-  { id: "antigravity", label: () => copy("limits.provider.antigravity") },
-  { id: "dsh", label: () => copy("provider.display.deepseek_harness") },
-  { id: "pi", label: () => copy("provider.display.pi") },
-  { id: "omp", label: () => "oh-my-pi" },
-];
+// Fixed pages keep the number of mounted roots bounded. Filtering and thread
+// folding operate on the range's full metadata, before choosing a page.
+const PAGE_SIZE = 50;
+const SOURCE_LABELS = new Map([
+  ["claude", "Claude Code"],
+  ["codex", "Codex"],
+  ["opencode", "OpenCode"],
+  ["zcode", "ZCode"],
+  ["antigravity", "Antigravity"],
+  ["dsh", "DeepSeek Harness"],
+]);
 
 const DATE_RANGES = [
   { id: "all", days: 0, label: () => copy("sessions.filter.range_label_all") },
@@ -449,7 +437,9 @@ export function SessionsPage() {
   const [sortMode, setSortMode] = useState("recent");
   const [detailSession, setDetailSession] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [page, setPage] = useState(0);
+  const listRef = useRef(null);
+  const [detailData, setDetailData] = useState(null);
   const [expandedThreads, setExpandedThreads] = useState(() => new Set());
   const [threadModelFilters, setThreadModelFilters] = useState(() => new Map());
   const requestIdRef = useRef(0);
@@ -500,6 +490,9 @@ export function SessionsPage() {
       // A cold scan can take several seconds; never let an older response
       // overwrite a newer one.
       if (requestId === requestIdRef.current) {
+        if (Array.isArray(result?.facets?.sources)) {
+          setSourceFilter(source => result.facets.sources.includes(source) ? source : "all");
+        }
         dataRef.current = result;
         setData(result);
         setError(null);
@@ -524,8 +517,8 @@ export function SessionsPage() {
   }, [rangeQuery]);
 
   useEffect(() => {
-    if (IS_LOCAL_HOST || isMockEnabled()) void load(false);
-    else setIsLoading(false);
+    void load(false);
+    return () => { requestIdRef.current += 1; };
   }, [load]);
 
   const allSessions = data?.sessions || NO_SESSIONS;
@@ -577,6 +570,7 @@ export function SessionsPage() {
   const deferredQuery = useDeferredValue(searchQuery);
 
   const scopedSessions = useMemo(() => {
+    if (!allSessions.some(row => Array.isArray(row.usage_buckets))) return allSessions;
     const startMs = rangeStartMs(rangeFilter);
     let fromMs = startMs, toMs = Infinity;
     if (rangeFilter === "custom") {
@@ -639,18 +633,39 @@ export function SessionsPage() {
   // Restart the rendered window whenever the result set changes, so a narrower
   // filter doesn't leave the user scrolled into a stale slice.
   useEffect(() => {
-    setVisibleCount(PAGE_SIZE);
+    setPage(0);
     setExpandedThreads(new Set());
     setThreadModelFilters(new Map());
   }, [sourceFilter, projectFilter, modelFilter, rangeFilter, customFrom, customTo, deferredQuery, sortMode, groupMode, allSessions]);
 
-  const visible = useMemo(() => grouped.roots.slice(0, visibleCount), [grouped.roots, visibleCount]);
+  const pageCount = Math.ceil(grouped.roots.length / PAGE_SIZE);
+  const visible = useMemo(() => grouped.roots.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE), [grouped.roots, page]);
+  function changePage(next) {
+    setPage(next);
+    listRef.current?.scrollIntoView?.({ block: "start" });
+    listRef.current?.focus({ preventScroll: true });
+  }
   const visibleGroups = useMemo(() => groupSessions(visible, groupMode), [visible, groupMode]);
   const detailSubagents = useMemo(() => detailSession
     ? scopedSessions.filter((session) => session.session_hash !== detailSession.session_hash
       && (session.root_session_hash === detailSession.session_hash || session.parent_session_hash === detailSession.session_hash))
     : NO_SESSIONS, [scopedSessions, detailSession]);
-  const closeDetail = useCallback(() => setDetailSession(null), []);
+  const closeDetail = useCallback(() => {
+    setDetailSession(null);
+    setDetailData(null);
+  }, []);
+  useEffect(() => {
+    if (!detailSession) return;
+    let current = true;
+    const sessionHash = detailSession.session_hash;
+    getSessions({ ...rangeQuery, sessionHash, includeBuckets: false, includeModelDetail: true })
+      .then(result => {
+        const row = result.sessions?.find(item => item.session_hash === sessionHash);
+        if (current) setDetailData(row || false);
+      })
+      .catch(() => { if (current) setDetailData(false); });
+    return () => { current = false; };
+  }, [detailSession, rangeQuery]);
   const setDateRange = useCallback((range) => {
     setRangeFilter(range);
     if (range !== "custom") {
@@ -665,8 +680,6 @@ export function SessionsPage() {
     setSearchQuery("");
     setDateRange("all");
   }, [setDateRange]);
-  const hasMore = grouped.roots.length > visible.length;
-  const showMore = useCallback(() => setVisibleCount((n) => n + PAGE_SIZE), []);
   const toggleThread = useCallback((sessionHash) => {
     setExpandedThreads((current) => {
       const next = new Set(current);
@@ -684,28 +697,16 @@ export function SessionsPage() {
     });
   }, []);
 
-  // Auto-extend the window when the sentinel below the list scrolls into view.
-  // The button inside it stays functional (and keyboard-reachable) when
-  // IntersectionObserver is unavailable.
-  const sentinelRef = useRef(null);
-  useEffect(() => {
-    if (!hasMore || typeof IntersectionObserver === "undefined") return undefined;
-    const node = sentinelRef.current;
-    if (!node) return undefined;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) showMore();
-      },
-      { rootMargin: "400px" },
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [hasMore, showMore]);
-
-  const sourceOptions = useMemo(
-    () => SOURCE_FILTERS.map((option) => ({ value: option.id, label: option.label() })),
-    [resolvedLocale],
-  );
+  const sourceOptions = useMemo(() => {
+    const sources = data?.facets?.sources || [...SOURCE_LABELS.keys()];
+    return [
+      { value: "all", label: copy("usage.filter.source_all") },
+      ...sources.map(value => ({
+        value,
+        label: value === "dsh" ? copy("provider.display.deepseek_harness") : SOURCE_LABELS.get(value) || value,
+      })),
+    ];
+  }, [data?.facets?.sources, resolvedLocale]);
   const rangeOptions = useMemo(
     () => [
       ...DATE_RANGES.map((option) => ({ value: option.id, label: option.label() })),
@@ -724,24 +725,10 @@ export function SessionsPage() {
 
   const truncated = Number(data?.session_count) > Number(data?.returned_count);
 
-  // Sessions read local Claude/Codex/Grok logs from the machine running the CLI;
-  // there is no cloud source. On the deployed web app, surface the local-only
-  // notice instead of an empty list.
-  if (!IS_LOCAL_HOST && !isMockEnabled()) {
-    return (
-      <div className="flex flex-col flex-1 text-oai-black dark:text-oai-white font-oai antialiased">
-        <LocalOnlyNotice />
-      </div>
-    );
-  }
-
   return (
     <div className="flex flex-col flex-1 text-oai-black dark:text-oai-white font-oai antialiased">
       <main className="flex-1 pt-8 sm:pt-10 pb-12 sm:pb-16">
         <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          {/* A plain div, not a header element: the macOS app injects
-              `.native-app header { padding-top: 36px }`, which pushed this
-              title below every other page's. */}
           <div className="mb-8 flex flex-row items-start justify-between gap-4">
             <div className="min-w-0">
               <h1 className="mb-3 text-3xl font-semibold tracking-tight text-oai-black dark:text-white sm:text-4xl">{copy("nav.sessions")}</h1>
@@ -831,6 +818,11 @@ export function SessionsPage() {
             </div>
           ) : null}
 
+          {data?.skipped_files > 0 && (
+            <p role="status" className="mb-4 text-xs text-amber-700 dark:text-amber-300">
+              {copy("speed.skipped", { count: data.skipped_files })}
+            </p>
+          )}
           {!isLoading && truncated ? (
             <p className="mb-4 text-xs text-oai-gray-500 dark:text-oai-gray-400">
               {copy("sessions.truncated", { shown: data.returned_count, total: data.session_count })}
@@ -869,7 +861,7 @@ export function SessionsPage() {
                 <span className="text-right">{copy("sessions.col.speed")}</span>
                 <span className="sr-only">{copy("sessions.col.actions")}</span>
               </div>
-              <ul className="divide-y divide-oai-gray-200 dark:divide-oai-gray-800">
+              <ul ref={listRef} tabIndex={-1} data-testid="sessions-list" className="scroll-mt-3 divide-y divide-oai-gray-200 dark:divide-oai-gray-800">
                 {visibleGroups.map((group) => (
                   <React.Fragment key={group.key}>
                     <li className="pb-2 pt-5">
@@ -927,17 +919,19 @@ export function SessionsPage() {
                   </React.Fragment>
                 ))}
               </ul>
-              {hasMore ? (
-                <div ref={sentinelRef} className="flex justify-center pt-6">
-                  <button
-                    type="button"
-                    onClick={showMore}
-                    className="inline-flex h-11 items-center rounded-md border border-oai-gray-200 px-3 text-xs font-medium text-oai-gray-600 transition-colors hover:bg-oai-gray-100 hover:text-oai-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-oai-brand-500 dark:border-oai-gray-800 dark:text-oai-gray-300 dark:hover:bg-oai-gray-800 dark:hover:text-white"
-                  >
-                    {copy("sessions.action.load_more")}
+              {pageCount > 1 && (
+                <div className="flex items-center justify-center gap-3 pt-6 text-xs">
+                  <button type="button" disabled={!page} onClick={() => changePage(page - 1)}
+                    className="rounded-md border border-oai-gray-200 px-3 py-2 disabled:opacity-40 dark:border-oai-gray-800">
+                    {copy("details.pagination.prev")}
+                  </button>
+                  <span aria-live="polite" className="tabular-nums">{page + 1} / {pageCount}</span>
+                  <button type="button" disabled={page + 1 >= pageCount} onClick={() => changePage(page + 1)}
+                    className="rounded-md border border-oai-gray-200 px-3 py-2 disabled:opacity-40 dark:border-oai-gray-800">
+                    {copy("details.pagination.next")}
                   </button>
                 </div>
-              ) : null}
+              )}
             </>
           )}
 
@@ -948,7 +942,7 @@ export function SessionsPage() {
           ) : null}
         </div>
       </main>
-      {detailSession ? <SessionDetailModal session={detailSession} subagents={detailSubagents} onClose={closeDetail} /> : null}
+      {detailSession ? <SessionDetailModal session={detailData || detailSession} detailError={detailData === false} subagents={detailSubagents} onClose={closeDetail} /> : null}
     </div>
   );
 }

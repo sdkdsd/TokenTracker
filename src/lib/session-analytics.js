@@ -19,121 +19,50 @@ const { createBackendResolver, mergeBackendUsage, claudeLines } = require("./cla
 //     works from that directory, so the UI shows it and lets the user copy it.
 //
 // All three are stripped in summarizeSessions() before anything reaches the
-// cloud or a CSV export, and the browser endpoint that keeps them is served
+// CSV export, and the browser endpoint that keeps them is served
 // only over loopback. `test/session-analytics.test.js` guards that boundary —
 // if you add a field here, decide which side of it the field belongs on.
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const readline = require("node:readline");
-const { listClaudeProjectFiles, listRolloutFilesDeep, claudeMessageDedupKey, normalizeClaudeUsage, readZcodeDbMessages, coerceEpochMs, resolveZcodeInstallPaths, normalizeOpencodeModelFields, normalizeOpencodeTokens, deriveOpencodeMessageFingerprint, resolveDshHomes } = require("./rollout");
+const { claudeMessageDedupKey, normalizeClaudeUsage, readZcodeDbMessages, coerceEpochMs, normalizeOpencodeModelFields, normalizeOpencodeTokens, deriveOpencodeMessageFingerprint } = require("./rollout");
 const { parseCodexRolloutFile } = require("./codex-rollout-parser");
 const { computeRowCost, getModelPricingInfo, getPricingRevision } = require("./pricing");
-const { normalizePerformance, mergePerformance, createClaudePerformanceCollector, createCodexPerformanceCollector, createZcodePerformanceCollector } = require("./session-performance");
+const { normalizePerformance, mergePerformance, attachBucketPerformance, createRequestTimingAccumulator, createClaudePerformanceCollector, createCodexPerformanceCollector, createZcodePerformanceCollector } = require("./session-performance");
 const { readSqliteJsonRows, readSqliteJsonRowsAsync } = require("./sqlite-reader");
-const { resolveZcodeNativeDbPath, resolveInstallPaths } = require("./install-resolver");
-const { readCursorStateSummary } = require("./cursor-store");
-const { USD_TICKS_PER_USD, normalizeGrokUsage } = require("./grok-usage");
 const wsl = require("./wsl-probe");
-const { discoverKimiWireFiles, kimiSessionDependencies, readKimiSessions } = require("./kimi-session");
-const { discoverOmpSessionFiles, ompSessionDependencies, readOmpSessions } = require("./omp-session");
-const { discoverPiSessionFiles, piSessionDependencies, piSessionProbe, digestIssues, readPiSessions } = require("./pi-session");
-const { discoverDshSessionFiles, readDshSessions } = require("./dsh-session");
+const { dayResolver, summarizeGenerationSpeed } = require("./session-speed");
+const { createSessionRegistry } = require("./session-adapters");
+const discovery = require("./session-adapters/discovery");
+const { providerRoots, dedupeClaudeFilesAcrossRoots } = discovery;
+const { createSessionIndex, statKey: sessionFileStatKey, entryStatKey, SNAPSHOT } = require("./session-index");
+const { readDshSessions } = require("./dsh-session");
 const {
-  discoverAntigravitySessionFiles,
-  antigravitySessionDependencies,
   antigravityEntryStatKey,
   readAntigravitySession,
   readAntigravitySessions,
 } = require("./antigravity-session");
-const {
-  appendUniqueDirs,
-  dedupeDirsByRealpath,
-  expandHome,
-  loadScanRootsConfig,
-  normalizeScanRootsConfig,
-  scanRootDirState,
-} = require("./scan-roots");
+const { loadScanRootsConfig, normalizeScanRootsConfig } = require("./scan-roots");
 
-// Bump the sidecar when derived metrics change so cached rows are rebuilt
-// instead of leaving the dashboard on the previous (over-counted) heuristic.
-// v7 adds the raw session_id (local-only, needed to build resume commands for
-// the session browser); it never leaves the Node process through the cloud.
-// v8 adds an agent-authored one-line title: Claude's "ai-title" session-log
-// record and Codex's thread_name from session_index.jsonl. Both are metadata
-// the agent wrote itself, never the raw prompt body, and stay local-only
-// alongside session_id (no self-parsed prompt fallback, so the strict
-// metadata-only guarantee holds).
-// v9 changes derived metrics, so every cached row must be rebuilt:
-//   - duration_ms is now *active* time (see IDLE_GAP_MS), not the wall-clock
-//     span between the first and last log line, which read as 89 days on
-//     resumed/forked sessions.
-//   - session_id is only set when the log actually contained a sessionId
-//     record. It used to fall back to the file's basename, which produced
-//     resume commands for non-session files (`claude --resume journal`).
-// v10 adds Grok Build sessions (~/.grok/sessions/**/updates.jsonl), scanned
-// from turn_completed.usage + tool_call metadata. Bump so Claude/Codex rows
-// stay valid while Grok entries appear on the next full rebuild.
-// v11 groups native/WSL copies of one logical Claude/Codex session and scans
-// their union, deduping shared records while retaining divergent tails.
-// v12 fixes Grok's mutually exclusive token columns, retains exact reported
-// cost, and adds metadata-only usage diagnostics to the local session browser.
-// v13 stores per-model Codex usage (including observed reroutes and the exact
-// long-context subset) and folds delivery signals into the token parser's
-// single pass instead of parsing every Codex file twice.
-// v14 adds request-level estimated performance and Claude model usage.
-// v15/v16 tighten Codex delivery-signal parsing (uncommented bump).
-// v17 adds ZCode sessions from ~/.zcode/cli/db/db.sqlite — one SQLite db
-// scanning to many per-session rows — so every cached row is rebuilt.
-// v18 corrects ZCode project keys and request timestamp units, and invalidates
-// inventories that earlier builds may have cached after a failed database read.
-// v19 scans both ZCode installs as one deduplicated inventory and separates
-// provider retries from repeated user requests.
-// v20 also invalidates unchanged-stat caches after an observed database lock.
-// v21 retains the request count when several ZCode events share a minute.
-// v22 adds metadata-only OpenCode database sessions.
-// v23 excludes database updates and user records from request durations.
-// v24 keeps OpenCode usage dates at event time and fork history on its ancestor.
-// v25 adds Kimi wire sessions, including official/legacy migration dedup.
-// v26 retains Codex Ultrafast (service_tier ultrafast) subset columns so
-// date-filtered session views and cached sidecars keep the 6x premium.
-// v27 adds oh-my-pi (omp) sessions from ~/.omp/agent/sessions/**/*.jsonl.
-// v28 records per-minute usage buckets for Claude and Grok, so date ranges
-// recompute in-range tokens/cost instead of falling back to lifetime totals.
-// v29 adds DSH request timing and first-response samples from step/stream metadata.
-// v29 adds DSH request timing and first-response samples from step/stream metadata.
-// v30 drops DSH v1 failed-finish chunks (error/aborted) from request samples.
-// v29 cached those retries as clean timings; unchanged logs must be rebuilt.
-// v31 adds pi (@mariozechner/pi-coding-agent) sessions from
-// ~/.pi/agent/sessions/**/*.jsonl, with pi-subagents fork transcripts folded into
-// their parent session. A new source always takes the next number: bumping the
-// version invalidates every cached row, so one must never be reused.
-// v32 adds Antigravity sessions from ~/.gemini/antigravity* and T3 Code
-// antigravity-acp profiles, joining conversations/<id>.db and
-// conversation_summaries.db metadata into the local session browser.
-const SIDECAR_VERSION = 32;
-// Invalidate only Codex token summaries; other sources keep their cached rows.
-const CODEX_USAGE_VERSION = 1;
+// Version 33 is a complete rebuild of derived local metadata. It introduces
+// request timings per minute, the registry revision and per-entry row counts.
+const SIDECAR_VERSION = 33;
 const EDIT_TOOLS = new Set([
   "apply_patch",
   "edit",
   "write",
   "multiedit",
   "notebookedit",
-  // Grok Build write tools (ACP tool titles / x.ai/tool.name).
   "search_replace",
   "str_replace",
   "create_file",
   "write_file",
 ]);
 const PLACEHOLDER_MODELS = new Set(["<synthetic>", "synthetic", "<unknown>", "unknown"]);
-const CLAUDE_MEM_OBSERVER_PROJECT_SUFFIX = "--claude-mem-observer-sessions";
 const CODEX_SUBAGENT_TOOLS = new Set(["spawn_agent", "multi_agent_v1__spawn_agent"]);
 const CODEX_SIGNAL_TOOLS = new Set([...EDIT_TOOLS, ...CODEX_SUBAGENT_TOOLS]);
-const GROK_SUBAGENT_TOOLS = new Set(["spawn_subagent", "spawn_agent"]);
 
 function normalizeSessionModel(value) {
   if (typeof value !== "string") return null;
@@ -143,7 +72,7 @@ function normalizeSessionModel(value) {
 }
 
 function resolveSessionSidecarPath(home = os.homedir()) {
-  return path.join(home, ".tokentracker", "tracker", "session.queue.jsonl");
+  return path.join(home, ".tokentracker", "tracker", "session.local.jsonl");
 }
 
 function sessionHash(source, id) {
@@ -170,8 +99,7 @@ function addTotals(target, delta) {
   for (const key of ["input_tokens", "cached_input_tokens", "cache_creation_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"]) {
     target[key] = finite(target[key]) + finite(delta?.[key]);
   }
-  for (const key of MODEL_USAGE_SUM_FIELDS) {
-    if (!/^(?:long_context_|priority_|ultrafast_)|^(?:usage_events|rerouted_usage_events|long_context_usage_events|priority_usage_events|ultrafast_usage_events)$/.test(key)) continue;
+  for (const key of AUXILIARY_USAGE_FIELDS) {
     if (delta?.[key]) target[key] = finite(target[key]) + finite(delta[key]);
   }
 }
@@ -231,6 +159,10 @@ const MODEL_USAGE_SUM_FIELDS = [
   "edit_turns",
 ];
 
+const AUXILIARY_USAGE_FIELDS = MODEL_USAGE_SUM_FIELDS.filter((key) =>
+  /^(?:long_context_|priority_|ultrafast_)/.test(key) || key.endsWith("usage_events"));
+const EMPTY_USAGE_FIELDS = Object.freeze(Object.fromEntries(MODEL_USAGE_SUM_FIELDS.map((field) => [field, 0])));
+
 function normalizeModelUsageRows(rows) {
   const byModel = new Map();
   for (const value of Array.isArray(rows) ? rows : []) {
@@ -239,7 +171,7 @@ function normalizeModelUsageRows(rows) {
     if (!row) {
       row = {
         model,
-        ...Object.fromEntries(MODEL_USAGE_SUM_FIELDS.map((field) => [field, 0])),
+        ...EMPTY_USAGE_FIELDS,
         selected_models: new Set(),
         reroute_reasons: new Set(),
         model_attribution: "selected",
@@ -279,7 +211,7 @@ function normalizeModelUsageRows(rows) {
     .sort((a, b) => b.total_tokens - a.total_tokens || a.model.localeCompare(b.model));
 }
 
-// The sidecar is re-read on every dashboard request, so keep it small: omit
+// Keep persistent metadata compact by omitting
 // the model_usage fields that normalizeModelUsageRows() reconstructs on read.
 // These omissions are lossless - zero counters default to 0, an absent
 // selected_models re-seeds from `model`, model_attribution is derived from
@@ -327,12 +259,19 @@ function sessionModelCost(record, row) {
     hour_start: row.hour_start || row.timestamp || record.started_at || record.ended_at });
 }
 
+// Most requests ask only for model/session totals. Compute minute costs only
+// on projections that expose them, using the current pricing revision. Models
+// with time-sensitive pricing still use their buckets through sessionModelCost.
+function pricedBuckets(row) {
+  if (!Array.isArray(row.usage_buckets)) return {};
+  return { usage_buckets: row.usage_buckets.map((bucket) => ({
+    ...bucket, cost_usd: computeRowCost({ source: row.source, ...bucket }),
+  })) };
+}
+
+const pricedRecords = new WeakSet();
 function repriceSessionRecord(record) {
-  if (Array.isArray(record.usage_buckets)) {
-    record.usage_buckets = record.usage_buckets.map((bucket) => ({
-      ...bucket, cost_usd: computeRowCost({ source: record.source, ...bucket }),
-    }));
-  }
+  pricedRecords.add(record);
   const modelUsage = normalizeModelUsageRows(record?.model_usage);
   if (modelUsage.length > 0) {
     let hasUnpricedUsage = false;
@@ -371,7 +310,7 @@ function repriceSessionRecord(record) {
 // The model_usage wire contract is DENSE: every field dashboard/src/lib/
 // sessions-api.ts declares is present on every row. Storage is free to be
 // sparse - serializeModelUsageRow() drops zero counters, and a record with no
-// model_usage at all (Grok sessions and sessions written
+// model_usage at all (sessions written
 // by an older sidecar) has nothing to trim in the first place - but neither
 // shape may leak into an API response, or the declared type describes a row
 // that does not exist. Densify here, the one point both the by_model
@@ -379,7 +318,7 @@ function repriceSessionRecord(record) {
 function denseModelUsageRow(overrides = {}) {
   return {
     model: "unknown",
-    ...Object.fromEntries(MODEL_USAGE_SUM_FIELDS.map((field) => [field, 0])),
+    ...EMPTY_USAGE_FIELDS,
     selected_models: [],
     reroute_reasons: [],
     model_attribution: "selected",
@@ -465,7 +404,7 @@ function isWorktreeRef(ref) {
 
 function projectKey(cwd, filePath) {
   const value = cwd || path.dirname(filePath || "");
-  return path.basename(String(value).replace(/[\\/]+$/, "")) || "unknown";
+  return path.basename(String(value).replace(/\\/g, "/").replace(/\/+$/, "")) || "unknown";
 }
 
 function extractClaudePrompt(obj) {
@@ -587,6 +526,16 @@ function isRecoverableSessionReadError(error) {
   return ["ENOENT", "EACCES", "EPERM", "EISDIR", "EIO", "ESTALE"].includes(error?.code);
 }
 
+// Keep only counters and aggregate destinations until the backend ledger has
+// committed. No log object, message body or raw line enters this closure.
+function attributeBackend(usage, destinations) {
+  return (identity) => {
+    if (!identity) return;
+    const delta = { backend_usage: [{ ...usage, ...identity }] };
+    for (const row of destinations) mergeBackendUsage(row, delta);
+  };
+}
+
 async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = {}) {
   // Native and WSL mounts can disappear independently after discovery. Keep
   // the surviving mirror instead of dropping the whole logical session.
@@ -636,6 +585,8 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
   // the metadata-only persistence contract.
   const priorRecordHashes = new Set();
   let scannedFiles = 0;
+  let invalidLines = 0;
+  let validLines = 0;
   for (const currentFilePath of filePaths) {
     const currentRecordHashes = new Set();
     try {
@@ -647,7 +598,8 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
           currentRecordHashes.add(recordHash);
         }
         let obj;
-        try { obj = JSON.parse(line); } catch { continue; }
+        try { obj = JSON.parse(line); } catch { if (line.trim()) invalidLines++; continue; }
+        validLines++;
         const timingKey = claudeMessageDedupKey(obj);
         const countedUsage = obj.type === "assistant" && obj.message && (!timingKey || !seenMessages.has(timingKey))
           ? normalizeClaudeUsage(obj.message.usage) : null;
@@ -686,15 +638,14 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
         const candidateModel = normalizeSessionModel(obj.message.model);
         if (candidateModel) model = candidateModel;
         currentTurnModel = model;
-        const usage = normalizeClaudeUsage(obj.message.usage);
-        const identity = backend && usage.total_tokens > 0 ? backend(obj, start, end) : null;
-        if (identity) usage.backend_usage = [{ ...usage, ...identity }];
+        const usage = countedUsage || normalizeClaudeUsage(obj.message.usage);
         addTotals(tokens, usage);
         if (usage.total_tokens > 0) {
           const modelUsage = modelUsageByModel.get(model) || { model, ...emptyTotals(), usage_events: 0 };
           addTotals(modelUsage, usage);
           modelUsage.usage_events += 1;
           modelUsageByModel.set(model, modelUsage);
+          const destinations = [tokens, modelUsage];
           const usageMs = Date.parse(obj.timestamp || obj.message.timestamp || "");
           if (Number.isFinite(usageMs)) {
             const timestamp = new Date(Math.floor(usageMs / 60_000) * 60_000).toISOString();
@@ -704,7 +655,9 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
             mergeUsageMetadata(bucket, usage);
             bucket.usage_events = finite(bucket.usage_events) + 1;
             usageBuckets.set(bucketKey, bucket);
+            destinations.push(bucket);
           }
+          backend?.stage(obj, start, end, attributeBackend(usage, destinations));
         }
         const content = Array.isArray(obj.message.content) ? obj.message.content : [];
         for (const block of content) {
@@ -720,6 +673,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
           }
         }
       }
+      backend?.flush();
       scannedFiles += 1;
     } catch (error) {
       if (!isRecoverableSessionReadError(error)) throw error;
@@ -727,7 +681,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
       for (const recordHash of currentRecordHashes) priorRecordHashes.add(recordHash);
     }
   }
-  if (!scannedFiles) throw new Error("all grouped Claude session files failed during read");
+  if (!scannedFiles || (!validLines && invalidLines)) throw new Error("Unreadable Claude session");
   closeTurn();
   const performance = performanceCollector.finish();
   return finalizeRecord({
@@ -736,7 +690,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
     session_id: observedSessionId || null,
     // Claude's own generated one-line title (the "ai-title" record). Agent-
     // authored metadata, never the raw prompt body. Local-only: stripped in
-    // summarizeSessions before any cloud/CSV export. Null when Claude never
+    // summarizeSessions before any CSV export. Null when Claude never
     // wrote one — the UI then falls back to the project name.
     title: aiTitle,
     source: "claude",
@@ -749,7 +703,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
       edit_turns: finite(editTurnsByModel.get(row.model)),
       performance: performance.byModel.get(row.model) || normalizePerformance(),
     })),
-    usage_buckets: [...usageBuckets.values()],
+    usage_buckets: attachBucketPerformance([...usageBuckets.values()], performance),
     performance: performance.performance,
     ...bounds,
     turns,
@@ -916,7 +870,7 @@ async function scanCodexSession(filePath) {
   return finalizeRecord({
     version: SIDECAR_VERSION,
     session_hash: sessionHash("codex", parsed.sessionId || primaryFilePath),
-    session_id: parsed.sessionId || null,
+    session_id: filePaths.includes(parsed.sessionId) ? null : parsed.sessionId || null,
     // Local-only lineage. Codex v2 normally writes forked_from_id; keep
     // parent_thread_id as a compatibility fallback, but reject disagreement.
     parent_session_id: parsed.forkedFromId || parsed.parentThreadId || null,
@@ -929,7 +883,7 @@ async function scanCodexSession(filePath) {
     thread_source: typeof parsed.threadSource === "string" ? parsed.threadSource : null,
     agent_nickname: typeof parsed.agentNickname === "string" ? parsed.agentNickname : null,
     agent_role: typeof parsed.agentRole === "string" ? parsed.agentRole : null,
-    // Local-only: stripped in summarizeSessions before any cloud/CSV export.
+    // Local-only: stripped in summarizeSessions before any CSV export.
     title,
     source: "codex",
     ...sessionStorageUsage(filePaths),
@@ -937,7 +891,7 @@ async function scanCodexSession(filePath) {
     project_ref: parsed.cwd || null,
     model,
     model_usage: modelUsage,
-    usage_buckets: [...usageBuckets.values()],
+    usage_buckets: attachBucketPerformance([...usageBuckets.values()], performance),
     performance: performance.performance,
     ...signals.bounds,
     turns: signals.turns || finite(parsed.turnCount),
@@ -947,324 +901,6 @@ async function scanCodexSession(filePath) {
     subagent_types: signals.subagentTypes,
     tokens: parsed.totals || emptyTotals(),
     provenance: { source: "local-session-log", confidence: "observed", retry_confidence: "inferred", content_retained: false },
-  });
-}
-
-// Grok Build sessions live at:
-//   ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/updates.jsonl
-// with sibling summary.json (id/cwd/title) and signals.json (aggregate
-// counters). Billable tokens come only from turn_completed.usage — the same
-// authority as the Grok usage parser — not from context-window totalTokens.
-function resolveGrokHome(home = os.homedir(), env = process.env) {
-  if (typeof env.TOKENTRACKER_GROK_HOME === "string" && env.TOKENTRACKER_GROK_HOME.trim()) {
-    return path.resolve(env.TOKENTRACKER_GROK_HOME.trim());
-  }
-  if (typeof env.GROK_HOME === "string" && env.GROK_HOME.trim()) {
-    return path.resolve(env.GROK_HOME.trim());
-  }
-  return path.join(home, ".grok");
-}
-
-function grokSummaryPathFor(updatesPath) {
-  return path.join(path.dirname(updatesPath), "summary.json");
-}
-
-function grokSignalsPathFor(updatesPath) {
-  return path.join(path.dirname(updatesPath), "signals.json");
-}
-
-function readJsonFileSync(filePath) {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function grokTimestampIso(obj) {
-  const metaMs = Number(obj?.params?._meta?.agentTimestampMs);
-  if (Number.isFinite(metaMs) && metaMs > 0) return new Date(metaMs).toISOString();
-  const top = Number(obj?.timestamp);
-  if (!Number.isFinite(top) || top <= 0) return null;
-  // Grok writes unix seconds on the envelope; ms values are already > 1e12.
-  const ms = top > 1e12 ? top : top * 1000;
-  return new Date(ms).toISOString();
-}
-
-function pickGrokModel(usage, fallback) {
-  const modelUsage = usage?.modelUsage;
-  if (modelUsage && typeof modelUsage === "object") {
-    let bestName = null;
-    let bestTokens = -1;
-    for (const [name, entry] of Object.entries(modelUsage)) {
-      const normalized = normalizeSessionModel(name);
-      if (!normalized) continue;
-      const tokens = finite(entry?.totalTokens ?? entry?.total_tokens)
-        + finite(entry?.inputTokens ?? entry?.input_tokens)
-        + finite(entry?.outputTokens ?? entry?.output_tokens);
-      if (tokens >= bestTokens) {
-        bestTokens = tokens;
-        bestName = normalized;
-      }
-    }
-    if (bestName) return bestName;
-  }
-  return normalizeSessionModel(fallback) || "unknown";
-}
-
-function extractGrokUserPrompt(update) {
-  if (!update || update.sessionUpdate !== "user_message_chunk") return null;
-  const content = update.content;
-  if (typeof content === "string") {
-    const text = content.trim();
-    return text || null;
-  }
-  if (content && typeof content === "object") {
-    if (typeof content.text === "string") {
-      const text = content.text.trim();
-      return text || null;
-    }
-  }
-  return null;
-}
-
-function extractGrokToolName(update) {
-  if (!update || update.sessionUpdate !== "tool_call") return "";
-  const metaName = update._meta?.["x.ai/tool"]?.name;
-  return canonicalToolName(metaName || update.title || "");
-}
-
-async function listGrokSessionFiles(sessionsRoot) {
-  if (!fs.existsSync(sessionsRoot)) return [];
-  const found = [];
-  async function walk(dir, depth) {
-    if (depth > 6) return;
-    let entries;
-    try {
-      entries = await fsp.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name.startsWith(".")) continue;
-      const full = path.join(dir, entry.name);
-      const updatesPath = path.join(full, "updates.jsonl");
-      try {
-        const stat = await fsp.stat(updatesPath);
-        if (stat.isFile() && stat.size > 0) {
-          found.push(updatesPath);
-          continue;
-        }
-      } catch { /* not a session leaf */ }
-      await walk(full, depth + 1);
-    }
-  }
-  await walk(sessionsRoot, 0);
-  // Deterministic order so filesSignature is stable across readdir() shuffles.
-  found.sort((a, b) => a.localeCompare(b));
-  return found;
-}
-
-async function scanGrokSession(filePath) {
-  const summary = readJsonFileSync(grokSummaryPathFor(filePath)) || {};
-  const signals = readJsonFileSync(grokSignalsPathFor(filePath)) || {};
-  const tokens = emptyTotals();
-  const usageBuckets = new Map();
-  const bounds = emptyBounds();
-  const dirName = path.basename(path.dirname(filePath));
-  let observedSessionId = typeof summary?.info?.id === "string" && summary.info.id
-    ? summary.info.id
-    : (/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(dirName) ? dirName : null);
-  let cwd = typeof summary?.info?.cwd === "string" && summary.info.cwd
-    ? summary.info.cwd
-    : null;
-  // Prefer agent-authored generated_title over free-form session_summary when
-  // both exist; both are Grok metadata, never the raw user prompt body.
-  const title = cleanSessionTitle(summary.generated_title)
-    || cleanSessionTitle(summary.session_summary)
-    || null;
-  let model = pickGrokModel(null, signals.primaryModelId || summary.current_model_id);
-  let turns = 0;
-  let editTurns = 0;
-  let retryTurns = 0;
-  let currentHadEdit = false;
-  let subagentCalls = 0;
-  const subagentTypes = new Map();
-  let usageEvents = 0;
-  let providerCostEvents = 0;
-  let providerCostUsd = 0;
-  let modelCalls = 0;
-  let apiDurationMs = 0;
-  let usageIsIncomplete = false;
-  let costIsPartial = false;
-  let lastPromptFingerprint = null;
-  // Grok streams user_message_chunk pieces for one prompt. Accumulate until
-  // turn_completed, then fingerprint the full prompt for retry detection.
-  let openUserTurn = false;
-  let userChunkBuffer = "";
-
-  function closeTurn() {
-    if (currentHadEdit) editTurns += 1;
-    currentHadEdit = false;
-    if (userChunkBuffer) {
-      const fingerprint = promptFingerprint(userChunkBuffer);
-      if (lastPromptFingerprint && fingerprint === lastPromptFingerprint) retryTurns += 1;
-      lastPromptFingerprint = fingerprint;
-    }
-    openUserTurn = false;
-    userChunkBuffer = "";
-  }
-
-  const input = fs.createReadStream(filePath, { encoding: "utf8" });
-  const lines = readline.createInterface({ input, crlfDelay: Infinity });
-  for await (const line of lines) {
-    let obj;
-    try { obj = JSON.parse(line); } catch { continue; }
-    updateBounds(bounds, grokTimestampIso(obj));
-    const params = obj.params && typeof obj.params === "object" ? obj.params : {};
-    if (typeof params.sessionId === "string" && params.sessionId) {
-      observedSessionId = params.sessionId;
-    }
-    const update = params.update && typeof params.update === "object" ? params.update : null;
-    if (!update) continue;
-    const sessionUpdate = update.sessionUpdate;
-
-    if (sessionUpdate === "user_message_chunk") {
-      const piece = extractGrokUserPrompt(update);
-      if (!piece) continue;
-      // First non-empty chunk after a closed turn opens a new user turn;
-      // later chunks only extend the fingerprint buffer.
-      if (!openUserTurn) {
-        turns += 1;
-        openUserTurn = true;
-        userChunkBuffer = piece;
-      } else {
-        userChunkBuffer += piece;
-      }
-      continue;
-    }
-
-    if (sessionUpdate === "tool_call") {
-      // Tools belong to the current user turn. After turn_completed closes a
-      // turn, a tool-only follow-up must open a new anonymous turn — otherwise
-      // edit_turns can exceed turns.
-      if (!openUserTurn) {
-        turns += 1;
-        openUserTurn = true;
-      }
-      const name = extractGrokToolName(update);
-      if (EDIT_TOOLS.has(name)) currentHadEdit = true;
-      if (GROK_SUBAGENT_TOOLS.has(name)) {
-        subagentCalls += 1;
-        const display = name === "spawn_agent" ? "spawn_subagent" : name;
-        subagentTypes.set(display, (subagentTypes.get(display) || 0) + 1);
-      }
-      continue;
-    }
-
-    if (sessionUpdate === "turn_completed") {
-      closeTurn();
-      const usage = update.usage;
-      const normalizedUsage = normalizeGrokUsage(usage);
-      if (normalizedUsage) {
-        usageEvents += 1;
-        addTotals(tokens, normalizedUsage);
-        modelCalls += finite(normalizedUsage.model_calls);
-        apiDurationMs += finite(normalizedUsage.api_duration_ms);
-        usageIsIncomplete ||= normalizedUsage.usage_is_incomplete;
-        costIsPartial ||= normalizedUsage.cost_is_partial;
-        if (normalizedUsage.total_cost_usd != null) {
-          providerCostEvents += 1;
-          providerCostUsd = Math.round(
-            (providerCostUsd + normalizedUsage.total_cost_usd) * USD_TICKS_PER_USD,
-          ) / USD_TICKS_PER_USD;
-        }
-        const usageMs = Date.parse(grokTimestampIso(obj));
-        if (Number.isFinite(usageMs) && normalizedUsage.total_tokens > 0) {
-          const timestamp = new Date(Math.floor(usageMs / 60_000) * 60_000).toISOString();
-          const bucketModel = pickGrokModel(usage, model) || model || "unknown";
-          const bucketKey = `${timestamp}\u0000${bucketModel}`;
-          const bucket = usageBuckets.get(bucketKey) || { timestamp, model: bucketModel, ...emptyTotals(), usage_events: 0, provider_cost_usd: 0 };
-          addTotals(bucket, normalizedUsage);
-          mergeUsageMetadata(bucket, normalizedUsage);
-          bucket.usage_events = finite(bucket.usage_events) + 1;
-          if (normalizedUsage.total_cost_usd != null) {
-            bucket.provider_cost_usd = finite(bucket.provider_cost_usd) + Number(normalizedUsage.total_cost_usd);
-          }
-          usageBuckets.set(bucketKey, bucket);
-        }
-      }
-      const candidate = pickGrokModel(usage, model);
-      if (candidate && candidate !== "unknown") model = candidate;
-      continue;
-    }
-  }
-  closeTurn();
-
-  // Prefer observed turn_completed totals. Never invent billable totals from
-  // signals.contextTokensUsed (context-window occupancy is not API usage);
-  // leave zeros so listSessionsForBrowser filters empty sessions out.
-  if (turns === 0 && finite(signals.turnCount) > 0) {
-    turns = finite(signals.turnCount);
-  }
-  if (!Number.isFinite(Date.parse(bounds.started_at || "")) && summary.created_at) {
-    updateBounds(bounds, summary.created_at);
-  }
-  if (!Number.isFinite(Date.parse(bounds.ended_at || "")) && (summary.last_active_at || summary.updated_at)) {
-    updateBounds(bounds, summary.last_active_at || summary.updated_at);
-  }
-  if ((!model || model === "unknown") && signals.primaryModelId) {
-    model = normalizeSessionModel(signals.primaryModelId) || model;
-  }
-
-  const hasCompleteProviderCost = usageEvents > 0
-    && providerCostEvents === usageEvents
-    && !usageIsIncomplete
-    && !costIsPartial;
-
-  return finalizeRecord({
-    version: SIDECAR_VERSION,
-    session_hash: sessionHash("grok", observedSessionId || filePath),
-    session_id: observedSessionId || null,
-    // Local-only: stripped in summarizeSessions before any cloud/CSV export.
-    title,
-    source: "grok",
-    ...sessionStorageUsage([filePath, grokSummaryPathFor(filePath), grokSignalsPathFor(filePath)]),
-    project_key: projectKey(cwd, filePath),
-    project_ref: cwd || null,
-    model: model || "unknown",
-    ...bounds,
-    turns,
-    edit_turns: editTurns,
-    retry_turns: retryTurns,
-    subagent_calls: subagentCalls,
-    subagent_types: Object.fromEntries([...subagentTypes.entries()].sort()),
-    tokens,
-    usage_buckets: [...usageBuckets.values()],
-    usage_events: usageEvents,
-    usage_precision: usageIsIncomplete ? "reported_incomplete" : (usageEvents > 0 ? "reported" : "unavailable"),
-    usage_is_incomplete: usageIsIncomplete,
-    cost_is_partial: costIsPartial,
-    cost_source: hasCompleteProviderCost ? "provider_reported" : "model_pricing",
-    provider_cost_usd: hasCompleteProviderCost ? providerCostUsd : null,
-    model_calls: modelCalls,
-    api_duration_ms: apiDurationMs,
-    context_tokens_used: finite(signals.contextTokensUsed),
-    context_window_tokens: finite(signals.contextWindowTokens),
-    context_usage_percent: finite(signals.contextWindowUsage),
-    tool_calls: finite(signals.toolCallCount),
-    tool_failures: finite(signals.toolFailureCount),
-    error_count: finite(signals.errorCount),
-    compaction_count: finite(signals.compactionCount),
-    provenance: {
-      source: "local-session-log",
-      confidence: usageIsIncomplete ? "partial" : "observed",
-      retry_confidence: "inferred",
-      content_retained: false,
-      usage: usageEvents > 0 ? "turn_completed.usage" : "unavailable",
-      cost: hasCompleteProviderCost ? "provider_reported" : "model_pricing",
-    },
   });
 }
 
@@ -1289,6 +925,8 @@ async function readOpencodeSessionInputs(dbPath) {
     messages.push(...await query(`SELECT id, session_id, time_created, time_updated, ${role} AS role,
       CASE WHEN ${role} = 'assistant' THEN json_object(
         'tokens', json_extract(data, '$.tokens'),
+        'failed', CASE WHEN json_extract(data, '$.error') IS NOT NULL OR
+          json_extract(data, '$.finish') IN ('error', 'aborted', 'cancelled') THEN 1 ELSE 0 END,
         'modelID', json_extract(data, '$.modelID'),
         'providerID', json_extract(data, '$.providerID'),
         'model', json_extract(data, '$.model'),
@@ -1367,7 +1005,7 @@ async function scanOpencodeSessions(dbPaths) {
       if (!sessionId) continue;
       let group = groups.get(sessionId);
       if (!group) {
-        group = { bounds: emptyBounds(), tokens: emptyTotals(), models: new Map(), buckets: new Map(), spans: [], turns: 0, calls: 0, cwd: null };
+        group = { bounds: emptyBounds(), tokens: emptyTotals(), models: new Map(), buckets: new Map(), spans: [], timing: createRequestTimingAccumulator(), turns: 0, calls: 0, cwd: null };
         groups.set(sessionId, group);
       }
       if (delta && delta.total_tokens > 0) {
@@ -1389,6 +1027,13 @@ async function scanOpencodeSessions(dbPaths) {
           bucket.usage_events += 1;
           group.buckets.set(key, bucket);
         }
+        // Only the API-created and completed timestamps bound a request.
+        // A DB row's insertion/update time can reflect an import or repair.
+        const created = coerceEpochMs(data.time?.created);
+        const completed = coerceEpochMs(data.time?.completed);
+        if (row.role === "assistant" && !data.failed && created > 0 && completed > created) {
+          group.timing.request(model, delta.output_tokens + delta.reasoning_output_tokens, created, completed);
+        }
         if (!group.cwd && typeof data.path?.cwd === "string") group.cwd = data.path.cwd.trim() || null;
       }
       if (row.role === "user") group.turns += 1;
@@ -1406,7 +1051,10 @@ async function scanOpencodeSessions(dbPaths) {
     for (const [sessionId, group] of groups) {
       const row = sessionRows.get(sessionId) || {};
       const cwd = typeof row.directory === "string" && row.directory.trim() ? row.directory.trim() : group.cwd;
-      const modelUsage = [...group.models.values()];
+      const performance = group.timing.finish();
+      const modelUsage = [...group.models.values()].map((usage) => ({
+        ...usage, performance: performance.byModel.get(usage.model) || normalizePerformance(),
+      }));
       let activeMs = 0;
       let interval = null;
       for (const span of group.spans.sort((a, b) => a[0] - b[0])) {
@@ -1422,7 +1070,8 @@ async function scanOpencodeSessions(dbPaths) {
         title: cleanSessionTitle(row.title), source: "opencode",
         project_key: projectKey(cwd && cwd.replace(/\\/g, "/"), paths[0]), project_ref: cwd || null,
         model: modelUsage.length > 1 ? "mixed" : (modelUsage[0]?.model || "unknown"),
-        model_usage: modelUsage, usage_buckets: [...group.buckets.values()],
+        model_usage: modelUsage, usage_buckets: attachBucketPerformance([...group.buckets.values()], performance),
+        performance: performance.performance,
         ...group.bounds, active_ms: activeMs, tokens: group.tokens,
         turns: group.turns, edit_turns: 0, retry_turns: 0,
         usage_events: group.calls, model_calls: group.calls,
@@ -1655,7 +1304,8 @@ function buildZcodeSessionRecords(inputs, displayPath) {
     }
     if (row.query_source === "compact") signals.compactionCount += 1;
     signals.apiDurationMs += finite(row.duration_ms);
-    signals.collector.consumeUsage({
+    if (requestStartMs > 0) signals.collector.consumeUsage({
+      at: requestStartMs,
       model: normalizeSessionModel(row.model_id) || "unknown",
       outputTokens: finite(row.output_tokens),
       durationMs: finite(row.duration_ms),
@@ -1670,7 +1320,7 @@ function buildZcodeSessionRecords(inputs, displayPath) {
   }
 
   // ZCode writes Capitalized tool names (Edit/Write); EDIT_TOOLS is lowercase.
-  // An edit turn is a turn that used an edit tool, matching the Grok definition.
+  // An edit turn is a turn that used an edit tool, matching the Claude definition.
   const editTurnsBySession = new Map();
   const editTurnIds = new Map();
   for (const row of toolRows) {
@@ -1801,7 +1451,7 @@ function buildZcodeSessionRecords(inputs, displayPath) {
       session_id: sessionId,
       // Local-only lineage: ZCode's own parent_id (subagent/workflow children).
       parent_session_id: typeof row?.parent_id === "string" && row.parent_id.trim() ? row.parent_id.trim() : null,
-      // Local-only: stripped in summarizeSessions before any cloud/CSV export.
+      // Local-only: stripped in summarizeSessions before any CSV export.
       title: cleanSessionTitle(row?.title),
       source: "zcode",
       // A database copied between Windows and POSIX retains its original cwd.
@@ -1809,7 +1459,7 @@ function buildZcodeSessionRecords(inputs, displayPath) {
       project_ref: cwd || null,
       model: modelUsage.length > 1 ? "mixed" : (modelUsage[0]?.model || "unknown"),
       model_usage: modelUsage,
-      usage_buckets: [...usageBuckets.values()],
+      usage_buckets: attachBucketPerformance([...usageBuckets.values()], finished),
       ...bounds,
       turns: turnsBySession.get(sessionId) || 0,
       edit_turns: editTurnsBySession.get(sessionId) || 0,
@@ -1836,233 +1486,6 @@ function buildZcodeSessionRecords(inputs, displayPath) {
     }));
   }
   return records;
-}
-
-// Multi-root discovery: on Windows a native install and a WSL one both count.
-// `sync` already walks both Claude homes (src/commands/sync.js), so without this
-// the WSL work lands in the token totals but is invisible in the session browser
-// and its project list. TOKENTRACKER_WSL_MODE gates which sides are probed;
-// duplicated files synced between environments collapse via the Codex session-id
-// pass below and claudeMessageDedupKey downstream.
-function providerRoots(home, providerDir, env, deps = {}) {
-  const platform = deps.platform || process.platform;
-  const homedir = deps.homedir || os.homedir;
-  const discoverWslHome = deps.discoverWslHome || wsl.discoverWslHome;
-  const roots = [];
-  if (platform !== "win32" || wsl.shouldProbeNative(env)) {
-    const useProcessCodexHome = providerDir === ".codex"
-      && path.resolve(home) === path.resolve(homedir())
-      && typeof env?.CODEX_HOME === "string"
-      && env.CODEX_HOME.trim();
-    // Same normalization as sync / the cursor store (scan-roots.expandHome):
-    // a relative CODEX_HOME is anchored to home, never to process.cwd(), so
-    // the browser walks the exact root the cursors were keyed under.
-    const nativeRoot = useProcessCodexHome
-      ? expandHome(env.CODEX_HOME, home)
-      : path.join(home, providerDir);
-    roots.push(nativeRoot);
-  }
-  // Only the machine's own home has a WSL sibling worth probing.
-  // discoverWslHome resolves \\wsl$ independently of `home`, so probing for an
-  // injected home (tests, a custom HOME) would splice the machine's live WSL
-  // sessions into what the caller expects to be an isolated tree.
-  //
-  // This defaults rather than hard-codes: the whole reason to thread a
-  // non-default home is to scan a tree that is not os.homedir(), and such a
-  // caller would otherwise lose WSL discovery silently, with nothing failing.
-  // `probeWsl` is the deliberate opt-in for that case.
-  const probeWsl = deps.probeWsl !== undefined
-    ? Boolean(deps.probeWsl)
-    : path.resolve(home) === path.resolve(homedir());
-  if (platform === "win32" && probeWsl && wsl.shouldProbeWsl(env)) {
-    const wslRoot = discoverWslHome(providerDir, { env });
-    if (wslRoot) roots.push(wslRoot);
-  }
-  // Extra roots (#657), mirroring src/commands/sync.js: CLAUDE_CONFIG_DIR is
-  // the spawning process's implicit Claude root (additive — ~/.claude stays
-  // scanned), and config.scanRoots.<provider> arrives as deps.extraRoots from
-  // discoverSessionFiles. Extras are realpath-deduped against the roots above
-  // so one directory listed under two spellings is walked once.
-  const extras = [];
-  const useProcessClaudeConfigDir = providerDir === ".claude"
-    && path.resolve(home) === path.resolve(homedir())
-    && typeof env?.CLAUDE_CONFIG_DIR === "string"
-    && env.CLAUDE_CONFIG_DIR.trim();
-  if (useProcessClaudeConfigDir) extras.push(expandHome(env.CLAUDE_CONFIG_DIR, home));
-  for (const extra of Array.isArray(deps.extraRoots) ? deps.extraRoots : []) {
-    if (typeof extra === "string" && extra) extras.push(path.resolve(extra));
-  }
-  return appendUniqueDirs([...new Set(roots)], extras);
-}
-
-// Group one logical session discovered under more than one root. A group is
-// scanned as a unit so identical prefixes count once while divergent tails are
-// both retained. Same-UUID siblings inside one Claude root stay separate: the
-// path alone cannot prove which one a file in another root mirrors.
-//
-// Codex gets this from its session-id pass below; Claude only ever had per-file
-// message dedup (`claudeMessageDedupKey` inside `scanClaudeSession`), which
-// cannot see a second copy of the same file under a different path spelling.
-// Every discovered path becomes its own row keyed by the resolved file path, so
-// a WSL `$HOME` pointing at the Windows profile — the same files reachable as
-// both `C:\Users\dev\.claude\...` and `\\wsl$\Ubuntu\home\dev\.claude\...` —
-// duplicated sessions in the browser, the project list and the CSV export.
-//
-// Cross-root only, on purpose: a single root is passed through verbatim, so
-// single-install machines are unaffected, and two same-named files inside one
-// tree stay distinct (unproven identity must not delete a session). A basename
-// without a session UUID never participates either.
-function groupClaudeFilesAcrossRoots(groups) {
-  const rootGroups = (groups || []).filter((group) => Array.isArray(group) && group.length > 0);
-  if (rootGroups.length <= 1) return [...new Set(rootGroups[0] || [])].map((filePath) => [filePath]);
-  const sessionIdOf = (filePath) =>
-    path.basename(filePath).match(/^([0-9a-f-]{36})\.jsonl$/i)?.[1] || null;
-
-  // A UUID appearing twice inside ONE root has no resolvable identity: nothing
-  // in the paths says which sibling a copy in another root mirrors. Collapsing
-  // by mtime there would evict a genuinely distinct transcript — and, when the
-  // other root mirrors the sibling rather than the first file, keep that content
-  // twice. Such UUIDs opt out of dedup entirely; an ambiguous duplicate is
-  // cheap, a deleted session is not.
-  const ambiguous = new Set();
-  for (const group of rootGroups) {
-    const seenHere = new Set();
-    for (const filePath of group) {
-      const id = sessionIdOf(filePath);
-      if (!id) continue;
-      if (seenHere.has(id)) ambiguous.add(id);
-      seenHere.add(id);
-    }
-  }
-
-  const groupedBySession = new Map();
-  for (const group of rootGroups) {
-    for (const filePath of group) {
-      const id = sessionIdOf(filePath);
-      if (!id || ambiguous.has(id)) continue;
-      if (!groupedBySession.has(id)) groupedBySession.set(id, []);
-      const paths = groupedBySession.get(id);
-      if (!paths.includes(filePath)) paths.push(filePath);
-    }
-  }
-
-  // Preserve root order and the first path as the representative cache key.
-  const ordered = [];
-  const emitted = new Set();
-  for (const group of rootGroups) {
-    for (const filePath of group) {
-      const id = sessionIdOf(filePath);
-      if (!id || ambiguous.has(id)) {
-        if (!emitted.has(filePath)) {
-          ordered.push([filePath]);
-          emitted.add(filePath);
-        }
-        continue;
-      }
-      if (emitted.has(id)) continue;
-      ordered.push(groupedBySession.get(id) || [filePath]);
-      emitted.add(id);
-    }
-  }
-  return ordered;
-}
-
-function sameFileContent(filePaths) {
-  if (!Array.isArray(filePaths) || filePaths.length <= 1) return true;
-  try {
-    const first = fs.readFileSync(filePaths[0]);
-    return filePaths.slice(1).every((filePath) => {
-      const candidate = fs.readFileSync(filePath);
-      return candidate.length === first.length && candidate.equals(first);
-    });
-  } catch {
-    return false;
-  }
-}
-
-// Compatibility helper used by focused discovery tests and callers that only
-// need a flat list. Only byte-identical mirrors collapse; divergent copies are
-// all returned so no transcript tail is discarded.
-function dedupeClaudeFilesAcrossRoots(groups) {
-  const mtimeOf = (filePath) => {
-    try { return fs.statSync(filePath).mtimeMs; } catch { return -Infinity; }
-  };
-  const out = [];
-  for (const filePaths of groupClaudeFilesAcrossRoots(groups)) {
-    if (filePaths.length <= 1 || !sameFileContent(filePaths)) {
-      out.push(...filePaths);
-      continue;
-    }
-    out.push(filePaths.reduce((winner, candidate) => (
-      mtimeOf(candidate) > mtimeOf(winner) ? candidate : winner
-    )));
-  }
-  return [...new Set(out)];
-}
-
-function groupCodexFiles(filePaths) {
-  const ordered = [];
-  const bySession = new Map();
-  for (const filePath of [...new Set(filePaths || [])]) {
-    const id = path.basename(filePath).match(/([0-9a-f-]{36})\.jsonl(?:\.zstd?)?$/i)?.[1] || filePath;
-    let group = bySession.get(id);
-    if (!group) {
-      group = [];
-      bySession.set(id, group);
-      ordered.push(group);
-    }
-    group.push(filePath);
-  }
-  return ordered;
-}
-
-async function scanKimiSessions(filePaths) {
-  const rows = await readKimiSessions(Array.isArray(filePaths) ? filePaths : [filePaths]);
-  return rows.map(({ identity, files, ...row }) => finalizeRecord({
-    ...row, version: SIDECAR_VERSION, source: "kimi", session_hash: sessionHash("kimi", identity),
-    project_key: projectKey(row.project_ref, files[0]), ...sessionStorageUsage(files),
-  }));
-}
-
-async function scanOmpSessions(filePaths) {
-  // Batch the whole OMP inventory so fork copies that reuse entry ids are
-  // counted once across sessions (same contract as the hourly seenIds set).
-  const rows = await readOmpSessions(Array.isArray(filePaths) ? filePaths : [filePaths]);
-  return rows.map(({ identity, files, title, ...row }) => finalizeRecord({
-    ...row,
-    title: cleanSessionTitle(title),
-    version: SIDECAR_VERSION,
-    source: "omp",
-    session_hash: sessionHash("omp", identity),
-    project_key: projectKey(row.project_ref, files[0]),
-    ...sessionStorageUsage(files),
-  }));
-}
-
-async function scanOmpSession(filePath) {
-  const rows = await scanOmpSessions([filePath]);
-  return rows[0] || null;
-}
-
-async function scanPiSessions(filePaths) {
-  // Batch the whole pi inventory so `pi --fork` copies, which replay their
-  // parent's entry ids, are counted once across sessions (same contract as the
-  // hourly pi reader's seenIds set).
-  const rows = await readPiSessions(Array.isArray(filePaths) ? filePaths : [filePaths]);
-  return rows.map(({ identity, files, title, ...row }) => finalizeRecord({
-    ...row,
-    title: cleanSessionTitle(title),
-    version: SIDECAR_VERSION,
-    source: "pi",
-    session_hash: sessionHash("pi", identity),
-    project_key: projectKey(row.project_ref, files[0]),
-    ...sessionStorageUsage(files),
-  }));
-}
-
-async function scanPiSession(filePath) {
-  const rows = await scanPiSessions([filePath]);
-  return rows[0] || null;
 }
 
 async function scanDshSessions(filePaths) {
@@ -2127,175 +1550,6 @@ async function scanAntigravitySessions(filePaths) {
   return defineSkippedFileCount(scanned, rows.skippedFiles);
 }
 
-async function discoverSessionFiles(home, env = process.env, deps = {}) {
-  const grokHome = resolveGrokHome(home);
-  // config.scanRoots (#657): read from the tracker config unless the caller
-  // injects it (tests). A missing or malformed config yields no extras.
-  const scanRootsConfig = deps.scanRootsConfig !== undefined
-    ? normalizeScanRootsConfig(deps.scanRootsConfig)
-    : await loadScanRootsConfig({ home });
-  // expandHome resolves `~` and relative entries against `home` (never cwd);
-  // only readable directories are walked, absence and stat errors alike.
-  const extraRootsFor = (provider) => scanRootsConfig[provider]
-    .map((root) => expandHome(root, home))
-    .filter((root) => root && scanRootDirState(root).exists);
-  const claudeRoots = providerRoots(home, ".claude", env, { ...deps, extraRoots: extraRootsFor("claude") });
-  const codexRoots = providerRoots(home, ".codex", env, { ...deps, extraRoots: extraRootsFor("codex") });
-  // Two distinct roots may share one projects/ dir through a symlink; dedupe
-  // the derived projects dirs by realpath (as sync does) so the browser never
-  // lists the same transcript twice under two spellings.
-  const claudeProjectsDirs = dedupeDirsByRealpath(claudeRoots.map((r) => path.join(r, "projects")));
-  // listClaudeProjectFiles / listRolloutFilesDeep turn a listing error into an
-  // empty result, so a root whose projects/ (or sessions/) exists but cannot be
-  // read would look like "no sessions" and get cached as such. Report those
-  // directories as incomplete discovery instead; the caller decides not to
-  // persist a partial inventory (sync defers its repair on the same state).
-  const incomplete = [];
-  for (const dir of [
-    ...claudeProjectsDirs,
-    ...codexRoots.map((r) => path.join(r, "sessions")),
-  ]) {
-    const state = scanRootDirState(dir);
-    if (state.error !== null) incomplete.push({ path: dir, error: state.error });
-  }
-  const [claudeGroups, codexGroups, archivedGroups, grok] = await Promise.all([
-    Promise.all(claudeProjectsDirs.map((dir) => listClaudeProjectFiles(dir))),
-    Promise.all(codexRoots.map((r) => listRolloutFilesDeep(path.join(r, "sessions")))),
-    Promise.all(codexRoots.map((r) => listRolloutFilesDeep(path.join(r, "archived_sessions")))),
-    listGrokSessionFiles(path.join(grokHome, "sessions")),
-  ]);
-  const allClaude = groupClaudeFilesAcrossRoots(claudeGroups);
-  const codex = [...new Set(codexGroups.flat())];
-  const archived = [...new Set(archivedGroups.flat())];
-  // Claude Memory stores thousands of background observer transcripts beside
-  // real Claude Code sessions. They contain <synthetic>/haiku bookkeeping and
-  // no user coding outcome, so scanning them both slows the card dramatically
-  // and dilutes its efficiency metrics.
-  const claude = allClaude.filter((filePaths) => !filePaths.some((filePath) => filePath
-    .split(path.sep)
-    .some((segment) => segment.endsWith(CLAUDE_MEM_OBSERVER_PROJECT_SUFFIX))));
-  // ZCode has no sessions directory tree — one SQLite db per install. Resolve
-  // it like the usage sync does (src/commands/sync.js): native candidate first
-  // (ZCODE_HOME, home, win32 APPDATA fallback), then the WSL install when the
-  // WSL mode probes it, picked with the same mode priority (default wsl-first)
-  // so the browser reads the same install the usage card counts. "both"
-  // preserves both paths; the scanner merges shared session/event identities.
-  const zcodePlatform = deps.platform || process.platform;
-  const zcodeNativeDbPath = (deps.resolveZcodeNativeDbPath || resolveZcodeNativeDbPath)({ home, env, platform: zcodePlatform });
-  // Same WSL gate as providerRoots(): discoverWslHome resolves \\wsl$
-  // independently of `home`, so a custom/injected home must not splice the
-  // machine's live WSL db into an isolated scan. `probeWsl` is the deliberate
-  // opt-in (defaults to true only for the machine's own home).
-  const zcodeProbeWsl = deps.probeWsl !== undefined
-    ? Boolean(deps.probeWsl)
-    : path.resolve(home) === path.resolve((deps.homedir || os.homedir)());
-  const zcodeWslHome = zcodePlatform === "win32" && zcodeProbeWsl && wsl.shouldProbeWsl(env)
-    ? (deps.discoverWslHome || wsl.discoverWslHome)(".zcode", { env })
-    : null;
-  const zcodeExisting = (dbPath) => (dbPath && fs.existsSync(dbPath) ? dbPath : null);
-  const zcodeWslDbPath = zcodeWslHome ? path.join(zcodeWslHome, "cli", "db", "db.sqlite") : null;
-  const zcodeNativeExisting = zcodeExisting(zcodeNativeDbPath);
-  const { cursors } = zcodePlatform === "win32"
-    ? await readCursorStateSummary({ trackerDir: path.join(home, ".tokentracker", "tracker") })
-    : {};
-  const zcodePaths = resolveZcodeInstallPaths({
-    nativeValue: zcodePlatform === "win32" ? zcodeNativeDbPath : zcodeNativeExisting,
-    wslValue: zcodeWslDbPath,
-  }, env, { platform: zcodePlatform, cursors });
-  const zcode = [...new Set(Object.values(zcodePaths).filter(Boolean))];
-  const opencodeNativeDir = env.OPENCODE_HOME || path.join(env.XDG_DATA_HOME || path.join(home, ".local", "share"), "opencode");
-  const opencodeWslDir = zcodePlatform === "win32" && zcodeProbeWsl && wsl.shouldProbeWsl(env)
-    ? (deps.discoverWslHome || wsl.discoverWslHome)(".local/share/opencode", { env }) : null;
-  const opencodePaths = resolveInstallPaths({ nativeValue: opencodeNativeDir, wslValue: opencodeWslDir }, env, { platform: zcodePlatform });
-  const opencode = [...new Set(Object.values(opencodePaths).filter(Boolean)
-    .map((dir) => path.join(dir, "opencode.db")).filter((dbPath) => fs.existsSync(dbPath)))];
-  // DeepSeek Harness keeps one directory per session under ~/.dsh/sessions.
-  // Reuse the hourly reader's resolver so the Usage and Sessions views always
-  // agree: an explicit TOKENTRACKER_DSH_HOME/$DSH_HOME replaces the home
-  // outright (a user who pointed the harness elsewhere is not also running the
-  // default, so an override never gets a WSL sibling spliced in), and only the
-  // machine home probes WSL. A private harness home therefore needs no
-  // config.scanRoots entry: the variable itself is the override.
-  // An override describes where the *machine* keeps its harness home, so it only
-  // applies when the caller asked about that same home: a test or a fixture
-  // home must never pick up the logged-in user's transcripts. Same gate as the
-  // kimi roots below.
-  const usingMachineHome = path.resolve(home) === path.resolve((deps.homedir || os.homedir)());
-  const dshRoots = usingMachineHome
-    ? resolveDshHomes(env, { nativeHome: path.join(home, ".dsh") })
-    : [path.join(home, ".dsh")];
-  const dsh = discoverDshSessionFiles(dedupeDirsByRealpath(dshRoots), incomplete);
-  const kimiRoots = [".kimi", ".kimi-code"].flatMap((directory) => {
-    const roots = providerRoots(home, directory, env, deps);
-    const override = env[directory === ".kimi" ? "KIMI_HOME" : "KIMI_CODE_HOME"];
-    if (override && path.resolve(home) === path.resolve((deps.homedir || os.homedir)())) {
-      const native = path.join(home, directory);
-      return roots.map((root) => root === native ? expandHome(override, home) : root);
-    }
-    return roots;
-  });
-  const kimi = discoverKimiWireFiles(dedupeDirsByRealpath(kimiRoots), incomplete);
-  const ompEnv = usingMachineHome
-    ? { ...env, HOME: home }
-    : { HOME: home, OMP_HOME: path.join(home, ".omp") };
-  const omp = discoverOmpSessionFiles(ompEnv, incomplete);
-  // pi keeps the same gate as omp: a caller-supplied fixture home must never
-  // pick up the logged-in user's transcripts through PI_CODING_AGENT_DIR, which
-  // pi itself also honors. Pointing the resolver at the asked-for home keeps
-  // Usage and Sessions agreeing on one inventory.
-  const piEnv = usingMachineHome
-    ? { ...env, HOME: home }
-    : { HOME: home, TOKENTRACKER_PI_AGENT_DIR: path.join(home, ".pi", "agent") };
-  const pi = discoverPiSessionFiles(piEnv, incomplete);
-  const antigravity = await discoverAntigravitySessionFiles({ home, env, deps, incomplete });
-  return { claude, codex: groupCodexFiles([...codex, ...archived]), grok, zcode, opencode, kimi, omp, dsh, pi, antigravity, incomplete };
-}
-
-// Warn once per unreadable directory per process: the dashboard polls this
-// path, and a line per poll would flood the serve log.
-const warnedIncompleteDiscovery = new Set();
-function warnIncompleteDiscovery(incomplete) {
-  for (const entry of incomplete) {
-    if (warnedIncompleteDiscovery.has(entry.path)) continue;
-    warnedIncompleteDiscovery.add(entry.path);
-    if (!process.env.NODE_TEST_CONTEXT) {
-      console.warn(`[session-analytics] session directory unreadable (${entry.error}), inventory incomplete: ${entry.path}`);
-    }
-  }
-}
-
-function filesSignature(files) {
-  const hash = crypto.createHash("sha256");
-  for (const filePath of files) {
-    try {
-      const stat = fs.statSync(filePath);
-      // Keep this in sync with sessionFileStatKey(): a size+mtime-only hash
-      // misses rewrites that preserve both (backup restore, mtime-preserving
-      // editors, atomic replace with identical size), while ctime changes.
-      hash.update(`${filePath}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}\n`);
-    } catch { /* vanished during discovery */ }
-  }
-  return hash.digest("hex");
-}
-
-function sessionFileCacheKey(source, filePath) {
-  const filePaths = (Array.isArray(filePath) ? filePath : [filePath]).filter(Boolean);
-  return crypto
-    .createHash("sha256")
-    .update(`${source}\0${filePaths.map((value) => path.resolve(value)).join("\0")}`)
-    .digest("hex")
-    .slice(0, 24);
-}
-
-function sessionFileStatKey(filePath) {
-  try {
-    const stat = fs.statSync(filePath);
-    return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-  } catch {
-    return null;
-  }
-}
-
 // Codex records its own per-thread title (thread_name) in
 // ~/.codex/session_index.jsonl (`{ id, thread_name, updated_at }`). We read it
 // once per build and memoize by the index's stat so repeated scans are cheap.
@@ -2336,400 +1590,55 @@ function loadCodexTitleIndex(filePath) {
   return titles;
 }
 
-// A Codex row also depends on session_index.jsonl, not just its rollout file.
-// Include that dependency in the incremental cache key so renaming a thread is
-// visible after the next refresh instead of leaving a stale title indefinitely.
-// Grok titles live in sibling summary.json (and signals can change without
-// touching updates.jsonl on some partial flushes).
-function analyticsEntryStatKey(source, filePath) {
-  const filePaths = (Array.isArray(filePath) ? filePath : [filePath]).filter(Boolean);
-  const sessionStats = filePaths.map((value) => sessionFileStatKey(value) || "missing");
-  if (sessionStats.every((value) => value === "missing")) return null;
-  const sessionStat = sessionStats.join("|");
-  if (source === "codex") {
-    const titleStats = filePaths.map((value) => (
-      sessionFileStatKey(codexTitleIndexPathFor(value)) || "missing"
-    ));
-    return `${sessionStat}|title-index:${titleStats.join("|")}`;
-  }
-  if (source === "kimi") {
-    return `${sessionStat}|metadata:${filesSignature(kimiSessionDependencies(filePaths))}`;
-  }
-  if (source === "omp") {
-    return `${sessionStat}|metadata:${filesSignature(ompSessionDependencies([filePaths].flat()))}`;
-  }
-  if (source === "pi") {
-    // The overall sidecar signature already covers piSessionDependencies, but
-    // the per-entry reuse below compares this key alone. Without the nested
-    // transcripts, a pi-subagents child that gained usage would leave the entry
-    // stat key unchanged and the previous pi rows would be reused.
-    //
-    // Traversal problems are part of the key for the same reason: a transcript
-    // that cannot be listed is invisible to the dependency list, so an unreadable
-    // child appearing would otherwise leave the key untouched and reuse stale
-    // totals. With the note in the key the batch is rescanned, where the strict
-    // read surfaces it as an incomplete scan and keeps the last complete rows.
-    const probe = piSessionProbe([filePaths].flat());
-    const issues = probe.issues.length > 0 ? `|issues:${digestIssues(probe.issues)}` : "";
-    return `${sessionStat}|metadata:${filesSignature(probe.deps)}${issues}`;
-  }
-  if (source === "grok") {
-    const primary = filePaths[0];
-    return `${sessionStat}|summary:${sessionFileStatKey(grokSummaryPathFor(primary)) || "missing"}|signals:${sessionFileStatKey(grokSignalsPathFor(primary)) || "missing"}`;
-  }
-  if (source === "antigravity") {
-    return antigravityEntryStatKey(filePaths[0], sessionFileStatKey);
-  }
-  if (source === "zcode" || source === "opencode") {
-    // A WAL-mode db can absorb writes without touching the main file's mtime,
-    // so the sidecar files are part of the db's identity for cache checks.
-    return `${sessionStat}|sidecars:${filePaths.map((filePath) =>
-      `wal:${sessionFileStatKey(`${filePath}-wal`) || "missing"}|shm:${sessionFileStatKey(`${filePath}-shm`) || "missing"}`).join("|")}`;
-  }
-  return sessionStat;
-}
+const databases = (paths) => paths.flatMap((file) => [file + "-wal", file + "-shm"]);
+const registry = createSessionRegistry([
+  { source: "codex", discover: discovery.codex, scan: scanCodexSession, resume: "codex resume",
+    dependencies: (paths) => paths.map(codexTitleIndexPathFor).filter(Boolean) },
+  { source: "dsh", discover: discovery.dsh, scan: scanDshSessions, batch: true, estimateChildren: true },
+  { source: "antigravity", discover: discovery.antigravity, scan: scanAntigravitySession,
+    statKey: (paths, stat) => antigravityEntryStatKey(paths[0], stat) },
+  { source: "claude", discover: discovery.claude, scan: scanClaudeSession,
+    resume: "claude --resume", estimateChildren: true, fragments: true },
+  { source: "zcode", discover: discovery.zcode, scan: scanZcodeSessions,
+    batch: true, dependencies: databases },
+  { source: "opencode", discover: discovery.opencode, scan: scanOpencodeSessions,
+    batch: true, dependencies: databases, resume: "opencode --session" },
+], { version: SIDECAR_VERSION, finalizeRecord, sessionHash, projectKey, normalizeSessionModel,
+  emptyBounds, updateBounds, emptyTotals, addTotals, cleanSessionTitle });
 
-// The sidecar is a local, append-only JSONL snapshot that can be several MB.
-// Re-reading and reparsing it on every cache-hit request showed up as ~150ms on
-// a real 7.5MB sidecar. Cache the parsed+repriced rows by file identity and
-// pricing revision; writeAtomic() replaces the file (new mtime/ctime), so a
-// sync invalidates this naturally.
-const SIDECAR_READ_CACHE_MAX = 4;
-const sidecarReadCache = new Map();
-
-function readSidecar(sidecarPath) {
-  let fd;
-  try {
-    // Open once and use that descriptor for both stat and read, so a file
-    // replacement between the two operations cannot mix identities.
-    fd = fs.openSync(sidecarPath, "r");
-    const stat = fs.fstatSync(fd);
-    const cacheKey = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${getPricingRevision()}`;
-    const cached = sidecarReadCache.get(sidecarPath);
-    if (cached?.key === cacheKey) return cached.rows.map((row) => ({ ...row }));
-    const rows = fs.readFileSync(fd, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => repriceSessionRecord(JSON.parse(line)));
-    sidecarReadCache.set(sidecarPath, { key: cacheKey, rows });
-    if (sidecarReadCache.size > SIDECAR_READ_CACHE_MAX) {
-      const oldest = sidecarReadCache.keys().next().value;
-      sidecarReadCache.delete(oldest);
-    }
-    return rows;
-  } catch {
-    const rows = [];
-    Object.defineProperty(rows, "sidecarReadFailed", { value: true, enumerable: false });
-    return rows;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+async function discoverSessionFiles(home, env = process.env, deps = {}) {
+  const scanRoots = deps.scanRootsConfig !== undefined
+    ? normalizeScanRootsConfig(deps.scanRootsConfig)
+    : await loadScanRootsConfig({ home });
+  // An injected profile must not reach the current user's external databases.
+  if (env === process.env && path.resolve(home) !== path.resolve((deps.homedir || os.homedir)())) {
+    env = { TOKENTRACKER_WSL_MODE: env.TOKENTRACKER_WSL_MODE };
   }
-}
-
-function readSidecarWithMeta(sidecarPath, meta) {
-  const rows = readSidecar(sidecarPath);
-  if (Number.isFinite(meta?.skipped_files)) {
-    Object.defineProperty(rows, "skippedFiles", { value: meta.skipped_files, enumerable: false });
-  }
-  return rows;
-}
-
-async function writeAtomic(filePath, content) {
-  await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(temp, content, { encoding: "utf8", mode: 0o600 });
-  await fsp.rename(temp, filePath);
-}
-
-// `force` rescans every session file. `recheck` (a user-triggered refresh)
-// only ignores the TTL: it still reuses every file whose stat key is unchanged
-// and rescans the rest, so Refresh costs one directory walk plus the delta
-// instead of a full re-parse of all transcripts.
-async function buildSessionAnalyticsInternal({ home = os.homedir(), force = false, recheck = false, cacheTtlMs = 5 * 60_000 } = {}) {
-  const sidecarPath = resolveSessionSidecarPath(home);
-  const metaPath = `${sidecarPath}.meta.json`;
-  // A lock/permission failure need not alter the database's stat signature.
-  // Keep a separate durable invalidation marker while preserving the complete
-  // sidecar and metadata. TTL, signature and per-file reuse must all retry it.
-  const incompleteZcodePath = `${metaPath}.zcode-incomplete`;
-  const retryZcodeScan = fs.existsSync(incompleteZcodePath);
-  const incompleteOpencodePath = `${metaPath}.opencode-incomplete`;
-  const retryOpencodeScan = fs.existsSync(incompleteOpencodePath);
-  const incompleteKimiPath = `${metaPath}.kimi-incomplete`;
-  const retryKimiScan = fs.existsSync(incompleteKimiPath);
-  const incompleteOmpPath = `${metaPath}.omp-incomplete`;
-  const retryOmpScan = fs.existsSync(incompleteOmpPath);
-  const incompleteDshPath = `${metaPath}.dsh-incomplete`;
-  const retryDshScan = fs.existsSync(incompleteDshPath);
-  const incompletePiPath = `${metaPath}.pi-incomplete`;
-  const retryPiScan = fs.existsSync(incompletePiPath);
-  const incompleteAntigravityPath = `${metaPath}.antigravity-incomplete`;
-  const retryAntigravityScan = fs.existsSync(incompleteAntigravityPath);
-  let provenanceMeta = null;
-  try { provenanceMeta = JSON.parse(fs.readFileSync(metaPath, "utf8")); } catch { /* first scan */ }
-  let previousMeta = null;
-  if (!force) {
+  const incomplete = [];
+  const entries = await Promise.all(registry.all().map(async (adapter) => {
     try {
-      previousMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      const checkedAt = Date.parse(previousMeta.checked_at || previousMeta.generated_at || "");
-      if (
-        // `recheck` deliberately skips the TTL so Refresh always re-walks the
-        // directories; the per-file stat reuse below still avoids re-parsing.
-        !recheck &&
-        !retryZcodeScan && !retryOpencodeScan && !retryKimiScan && !retryOmpScan && !retryDshScan && !retryPiScan && !retryAntigravityScan && previousMeta.version === SIDECAR_VERSION && previousMeta.codex_usage_version === CODEX_USAGE_VERSION &&
-        Number.isFinite(checkedAt) &&
-        Date.now() - checkedAt < Math.max(0, Number(cacheTtlMs) || 0)
-      ) {
-        return readSidecarWithMeta(sidecarPath, previousMeta);
-      }
-    } catch { /* first run */ }
-  }
-  const discovered = await discoverSessionFiles(home);
-  // Incomplete discovery (an unreadable projects/ or sessions/ dir): never let
-  // a partial inventory replace a complete snapshot. Serve the last complete
-  // sidecar when there is one; otherwise build from what is readable but do
-  // not persist it, so the next refresh tries again.
-  const incompleteDirs = Array.isArray(discovered.incomplete) ? discovered.incomplete : [];
-  if (incompleteDirs.length > 0) {
-    warnIncompleteDiscovery(incompleteDirs);
-    if (!force && previousMeta?.version === SIDECAR_VERSION) {
-      const cached = readSidecarWithMeta(sidecarPath, previousMeta);
-      Object.defineProperty(cached, "incompleteDirs", { value: incompleteDirs, enumerable: false });
-      return cached;
+      const files = await adapter.discover({ home, env, deps, scanRoots, incomplete });
+      if (!Array.isArray(files)) throw new TypeError("Invalid discovery result");
+      return [adapter.source, files];
+    } catch (error) {
+      incomplete.push({ source: adapter.source, error: error.code || "DISCOVERY_FAILED" });
+      return [adapter.source, []];
     }
-  }
-  // Codex thread titles are stored separately from rollout files. Include the
-  // index in the overall signature so an index-only rename reaches the
-  // per-file dependency check below on the next refresh. Grok titles/metadata
-  // live in sibling summary.json / signals.json next to updates.jsonl.
-  const signature = filesSignature([
-    ...discovered.claude.flat(),
-    ...discovered.codex.flat(),
-    ...discovered.codex.flat().map(codexTitleIndexPathFor).filter(Boolean),
-    ...discovered.kimi,
-    ...kimiSessionDependencies(discovered.kimi),
-    ...discovered.omp,
-    ...ompSessionDependencies(discovered.omp),
-    ...discovered.pi,
-    ...piSessionDependencies(discovered.pi),
-    ...discovered.dsh,
-    ...discovered.antigravity,
-    ...antigravitySessionDependencies(discovered.antigravity),
-    ...discovered.grok,
-    ...discovered.grok.map(grokSummaryPathFor),
-    ...discovered.grok.map(grokSignalsPathFor),
-    // db + its WAL sidecars: the trio is one logical file for change detection.
-    ...[...(discovered.zcode || []), ...(discovered.opencode || [])].flatMap((dbPath) => [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]),
-  ]);
-  // The signature covers every discovered file's stat key, so an identical
-  // signature proves the cached rows are current — refresh included. The one
-  // exception: an explicit refresh re-parses after a previous run skipped a
-  // transcript, so a transient read/parse failure can recover without waiting
-  // for the file itself to change.
-  const retrySkippedOnRecheck = recheck && Number(previousMeta?.skipped_files) > 0;
-  if (!force && !retrySkippedOnRecheck && !retryZcodeScan && !retryOpencodeScan && !retryKimiScan && !retryOmpScan && !retryDshScan && !retryPiScan && !retryAntigravityScan && previousMeta?.version === SIDECAR_VERSION && previousMeta.codex_usage_version === CODEX_USAGE_VERSION && previousMeta.signature === signature) {
-    const cached = readSidecarWithMeta(sidecarPath, previousMeta);
-    // A missing/corrupt sidecar reads as an empty list. The source signature
-    // can still match, so only an explicit refresh used to notice the loss;
-    // rebuild instead of returning an empty cache.
-    if (!cached.sidecarReadFailed) {
-      await writeAtomic(metaPath, `${JSON.stringify({ ...previousMeta, checked_at: new Date().toISOString() })}\n`);
-      return cached;
-    }
-  }
-
-  const previousRows = !force && previousMeta?.version === SIDECAR_VERSION
-    ? readSidecar(sidecarPath)
-    : [];
-  const previousRowsByFile = new Map(previousRows
-    .filter((row) => typeof row?._cache_key === "string")
-    .map((row) => [row._cache_key, row]));
-  const previousFiles = previousMeta?.version === SIDECAR_VERSION && previousMeta.files
-    ? previousMeta.files
-    : {};
-  const nextFiles = {};
-  const sessions = [];
-  const entries = [
-    ...discovered.claude.map((filePaths) => ({ source: "claude", filePath: filePaths, scan: scanClaudeSession })),
-    ...discovered.codex.map((filePaths) => ({ source: "codex", filePath: filePaths, scan: scanCodexSession })),
-    ...discovered.grok.map((filePath) => ({ source: "grok", filePath, scan: scanGrokSession })),
-    ...discovered.antigravity.map((filePath) => ({ source: "antigravity", filePath, scan: scanAntigravitySession })),
-    ...(discovered.zcode.length ? [{ source: "zcode", filePath: discovered.zcode, scan: scanZcodeSessions }] : []),
-    ...(discovered.opencode.length ? [{ source: "opencode", filePath: discovered.opencode, scan: scanOpencodeSessions }] : []),
-    ...(discovered.kimi.length ? [{ source: "kimi", filePath: discovered.kimi, scan: scanKimiSessions }] : []),
-    ...(discovered.omp.length ? [{ source: "omp", filePath: discovered.omp, scan: scanOmpSessions }] : []),
-    ...(discovered.dsh.length ? [{ source: "dsh", filePath: discovered.dsh, scan: scanDshSessions }] : []),
-    ...(discovered.pi.length ? [{ source: "pi", filePath: discovered.pi, scan: scanPiSessions }] : []),
-  ];
-  // Files we could not turn into a row (permission denied, half-written line,
-  // vanished mid-scan). Swallowing these silently made sessions disappear with
-  // no signal at all; count them so the API can say so.
-  let skippedFiles = 0;
-  let incompleteCodexUsage = false;
-  let incompleteZcodeScan = false;
-  let incompleteOpencodeScan = false;
-  let incompleteKimiScan = false;
-  let incompleteOmpScan = false;
-  let incompleteDshScan = false;
-  let incompletePiScan = false;
-  let incompleteAntigravityScan = false;
-  for (const entry of entries) {
-    const cacheKey = sessionFileCacheKey(entry.source, entry.filePath);
-    const statKey = analyticsEntryStatKey(entry.source, entry.filePath);
-    if (!statKey) {
-      skippedFiles += 1;
-      if (entry.source === "codex") incompleteCodexUsage = true;
-      if (entry.source === "zcode") incompleteZcodeScan = true;
-      if (entry.source === "opencode") incompleteOpencodeScan = true;
-      if (entry.source === "kimi") incompleteKimiScan = true;
-      if (entry.source === "omp") incompleteOmpScan = true;
-      if (entry.source === "dsh") incompleteDshScan = true;
-      if (entry.source === "pi") incompletePiScan = true;
-      if (entry.source === "antigravity") incompleteAntigravityScan = true;
-      continue;
-    }
-    let rows = null;
-    let scanFailed = false;
-    if (!force && !(entry.source === "codex" && previousMeta?.codex_usage_version !== CODEX_USAGE_VERSION) && !(entry.source === "zcode" && retryZcodeScan) && !(entry.source === "opencode" && retryOpencodeScan) && !(entry.source === "kimi" && retryKimiScan) && !(entry.source === "omp" && retryOmpScan) && !(entry.source === "dsh" && retryDshScan) && !(entry.source === "pi" && retryPiScan) && !(entry.source === "antigravity" && retryAntigravityScan) && previousFiles[cacheKey]?.stat_key === statKey) {
-      if (entry.source === "zcode" || entry.source === "opencode" || entry.source === "kimi" || entry.source === "omp" || entry.source === "dsh" || entry.source === "pi") {
-        // One db scans to many cached rows; recover them all from the previous
-        // pass. An empty recovery means the sidecar lost its rows — rescan.
-        const cached = previousRows.filter((row) => row?.source === entry.source);
-        rows = cached.length ? cached : null;
-      } else {
-        const row = previousRowsByFile.get(cacheKey) || null;
-        rows = row ? [row] : null;
-      }
-    }
-    if (!rows) {
-      try {
-        const legacyOffsets = {};
-        if (entry.source === "claude") {
-          const sizes = provenanceMeta?.files?.[cacheKey]?.stat_key?.split("|") || [];
-          entry.filePath.forEach((file, index) => { legacyOffsets[file] = Number(sizes[index]?.split(":")[0]) || 0; });
-        }
-        const scanned = await entry.scan(entry.filePath, { trackerDir: path.dirname(sidecarPath), legacyOffsets });
-        rows = Array.isArray(scanned) ? scanned.filter(Boolean) : (scanned ? [scanned] : []);
-        // Batch sources count the files they had to give up on themselves.
-        // A dsh batch is one deduplicated inventory, so a single unreadable log
-        // makes the whole batch partial: flag it incomplete and keep the last
-        // complete rows instead of caching a silently smaller inventory.
-        if (Array.isArray(scanned) && Number.isFinite(scanned.skippedFiles)) {
-          skippedFiles += scanned.skippedFiles;
-          if (entry.source === "dsh" && scanned.skippedFiles > 0) {
-            incompleteDshScan = true;
-            rows = [];
-          }
-        }
-      } catch (error) {
-        // One active/partial session must not poison the sidecar, but do not
-        // pretend it never existed either.
-        scanFailed = true;
-        skippedFiles += 1;
-        if (entry.source === "codex") incompleteCodexUsage = true;
-        if (entry.source === "zcode") incompleteZcodeScan = true;
-        if (entry.source === "opencode") incompleteOpencodeScan = true;
-        if (entry.source === "kimi") incompleteKimiScan = true;
-        if (entry.source === "omp") incompleteOmpScan = true;
-        if (entry.source === "dsh") incompleteDshScan = true;
-        if (entry.source === "pi") incompletePiScan = true;
-        if (entry.source === "antigravity") incompleteAntigravityScan = true;
-        if (!process.env.NODE_TEST_CONTEXT) {
-          console.warn(`[session-analytics] skipped ${entry.source} session file: ${error?.message || error}`);
-        }
-        const retained = entry.source === "antigravity" ? previousRowsByFile.get(cacheKey) || null : null;
-        rows = retained ? [retained] : [];
-      }
-    }
-    for (const row of rows) {
-      repriceSessionRecord(row);
-      // A one-way file hash enables incremental reuse without persisting or
-      // exposing the user's local session path. ZCode's rows all share one db,
-      // so key each by the db path plus its session id; a bare session id as a
-      // separate path element would be path.resolve()d against the process cwd
-      // and never match across runs.
-      row._cache_key = (entry.source === "zcode" || entry.source === "opencode" || entry.source === "kimi" || entry.source === "omp" || entry.source === "dsh" || entry.source === "pi") && (row.session_id || row.session_hash)
-        ? `${cacheKey}#${sessionHash(entry.source, row.session_id || row.session_hash)}`
-        : cacheKey;
-      sessions.push(row);
-    }
-    if (!scanFailed && rows.length > 0) nextFiles[cacheKey] = { stat_key: statKey };
-  }
-  if (incompleteZcodeScan) {
-    await writeAtomic(incompleteZcodePath, "1\n");
-    // ZCode databases form one deduplicated inventory. If any read fails, retain its last
-    // complete rows even on a forced refresh; skippedFiles still reports that
-    // these rows could not be refreshed. Older cache schemas must be rebuilt.
-    sessions.push(...readSidecar(sidecarPath).filter((row) =>
-      row.source === "zcode" && row.version === SIDECAR_VERSION));
-  }
-  if (incompleteOpencodeScan) {
-    await writeAtomic(incompleteOpencodePath, "1\n");
-    sessions.push(...readSidecar(sidecarPath).filter((row) =>
-      row.source === "opencode" && row.version === SIDECAR_VERSION));
-  }
-  if (incompleteKimiScan) {
-    await writeAtomic(incompleteKimiPath, "1\n");
-    sessions.push(...readSidecar(sidecarPath).filter((row) => row.source === "kimi" && row.version === SIDECAR_VERSION));
-  }
-  if (incompleteOmpScan) {
-    await writeAtomic(incompleteOmpPath, "1\n");
-    sessions.push(...readSidecar(sidecarPath).filter((row) => row.source === "omp" && row.version === SIDECAR_VERSION));
-  }
-  if (incompletePiScan) {
-    await writeAtomic(incompletePiPath, "1\n");
-    // pi forks replay their parent's entry ids, so ownership depends on the
-    // whole inventory: keep the last complete batch rather than mixing partial
-    // re-attribution with cached rows.
-    sessions.push(...readSidecar(sidecarPath).filter((row) =>
-      row.source === "pi" && row.version === SIDECAR_VERSION));
-  }
-  if (incompleteDshScan) {
-    await writeAtomic(incompleteDshPath, "1\n");
-    // Replay ownership depends on the entire inventory. A readable fork may
-    // claim an unreadable parent's events, so retain the complete batch rather
-    // than combining newly attributed rows with the parent's cached usage.
-    sessions.push(...readSidecar(sidecarPath).filter((row) =>
-      row.source === "dsh" && row.version === SIDECAR_VERSION));
-  }
-  if (incompleteAntigravityScan) {
-    await writeAtomic(incompleteAntigravityPath, "1\n");
-  }
-  sessions.sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || "")));
-  // A failed database scan is an incomplete inventory. Keep the last complete
-  // snapshot and signature so an unchanged database is retried next build.
-  if (incompleteDirs.length === 0 && !incompleteZcodeScan && !incompleteOpencodeScan && !incompleteKimiScan && !incompleteOmpScan && !incompleteDshScan && !incompletePiScan && !incompleteAntigravityScan) {
-    const content = sessions.map(serializeSessionRecord).join("\n") + (sessions.length ? "\n" : "");
-    await writeAtomic(sidecarPath, content);
-    const generatedAt = new Date().toISOString();
-    await writeAtomic(metaPath, `${JSON.stringify({
-      version: SIDECAR_VERSION,
-      codex_usage_version: incompleteCodexUsage ? 0 : CODEX_USAGE_VERSION,
-      signature,
-      generated_at: generatedAt,
-      checked_at: generatedAt,
-      skipped_files: skippedFiles,
-      files: nextFiles,
-    })}\n`);
-    await fsp.rm(incompleteZcodePath, { force: true });
-    await fsp.rm(incompleteOpencodePath, { force: true });
-    await fsp.rm(incompleteKimiPath, { force: true });
-    await fsp.rm(incompleteOmpPath, { force: true });
-    await fsp.rm(incompleteDshPath, { force: true });
-    await fsp.rm(incompletePiPath, { force: true });
-    await fsp.rm(incompleteAntigravityPath, { force: true });
-  }
-  // Non-enumerable so the array still behaves exactly like a plain row list
-  // for every existing caller (map/filter/JSON of the rows is unaffected).
-  Object.defineProperty(sessions, "skippedFiles", { value: skippedFiles, enumerable: false });
-  Object.defineProperty(sessions, "incompleteDirs", { value: incompleteDirs, enumerable: false });
-  return sessions;
+  }));
+  return { ...Object.fromEntries(entries), incomplete };
 }
 
-// A cold scan walks every local Claude/Codex/Grok session file. Period switches
-// can issue overlapping requests while that scan is still running; share the
-// promise per home so those requests wait for one scan instead of multiplying
-// the disk work and racing the atomic sidecar write.
+function analyticsEntryStatKey(source, files) {
+  const adapter = registry.get(source);
+  return adapter ? entryStatKey(adapter, files) : null;
+}
+
+const buildSessionAnalyticsInternal = createSessionIndex({
+  version: SIDECAR_VERSION, registry, discover: discoverSessionFiles,
+  reprice: repriceSessionRecord, serialize: serializeSessionRecord, resolvePath: resolveSessionSidecarPath,
+});
+
+// Coalesce overlapping dashboard requests and serialize publication per home.
 const sessionAnalyticsBuilds = new Map();
 
 function buildSessionAnalytics(options = {}) {
@@ -2765,22 +1674,10 @@ function buildSessionAnalytics(options = {}) {
 // exactly the long/resumed ones, which also sort to the top because the sort
 // key is ended_at. On real data a 7-day window lost 6 sessions, the largest
 // 224M tokens. Treat the window as an interval intersection instead.
-function sessionUsageDay(timestamp, { timeZone, offsetMinutes } = {}) {
-  const date = new Date(timestamp);
-  if (!Number.isFinite(date.getTime())) return "";
-  if (timeZone) {
-    try {
-      const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
-      const part = (name) => parts.find((p) => p.type === name)?.value;
-      return `${part("year")}-${part("month")}-${part("day")}`;
-    } catch { /* fall back to the caller's offset or UTC */ }
-  }
-  return new Date(date.getTime() + (Number.isFinite(offsetMinutes) ? offsetMinutes * 60_000 : 0)).toISOString().slice(0, 10);
-}
-
 function withinDayRange(row, from, to, context) {
-  const startDay = sessionUsageDay(row?.started_at || row?.ended_at || "", context);
-  const endDay = sessionUsageDay(row?.ended_at || row?.started_at || "", context);
+  if (!from && !to) return true;
+  const startDay = context(row?.started_at || row?.ended_at);
+  const endDay = context(row?.ended_at || row?.started_at);
   if (from && (!endDay || endDay < from)) return false;
   // A row whose only timestamp is unreadable keeps the old client's tolerant
   // behavior: it is dropped only when its known end day precedes the window.
@@ -2791,12 +1688,17 @@ function withinDayRange(row, from, to, context) {
 function scopeSessionUsage(row, from, to, context) {
   if ((!from && !to) || !Array.isArray(row.usage_buckets)) return { ...row };
   const buckets = row.usage_buckets.filter((bucket) => {
-    const day = sessionUsageDay(bucket.timestamp, context);
-    return (!from || day >= from) && (!to || day <= to);
+    const day = context(bucket.timestamp);
+    return day && (!from || day >= from) && (!to || day <= to);
   });
+  // Most rows fit entirely inside the selected range. Avoid repricing their
+  // minute buckets again. The token equality check still excludes undated use.
+  if (buckets.length === row.usage_buckets.length &&
+      buckets.reduce((sum, bucket) => sum + finite(bucket.total_tokens), 0) === row.total_tokens) return { ...row };
   const tokens = emptyTotals();
   const byModel = new Map();
-  // Grok reports its own cost per turn; keep the in-range subset so a single
+  let performance = normalizePerformance();
+  // When a provider reports cost per turn, keep the in-range subset so a single
   // day of a multi-day session does not inherit the lifetime total.
   let bucketProviderCost = 0;
   let bucketProviderCostEvents = 0;
@@ -2821,20 +1723,25 @@ function scopeSessionUsage(row, from, to, context) {
       ...Object.fromEntries(MODEL_USAGE_SUM_FIELDS.filter((field) => field !== "edit_turns").map((field) => [field, 0])),
       usage_events: 0,
     };
+    if (!byModel.has(modelName)) model.performance = normalizePerformance();
+    if (bucket.performance) {
+      model.performance = mergePerformance(model.performance, bucket.performance);
+      performance = mergePerformance(performance, bucket.performance);
+    }
     addTotals(model, bucket);
     mergeUsageMetadata(model, bucket);
     if (!bucket.usage_events) model.usage_events += 1;
     byModel.set(modelName, model);
   }
   const providerScoped = row.cost_source === "provider_reported" && bucketProviderCostEvents > 0;
-  return repriceSessionRecord({ ...row, tokens, total_tokens: tokens.total_tokens,
+  return repriceSessionRecord({ ...row, tokens, performance, total_tokens: tokens.total_tokens,
     model_usage: [...byModel.values()], usage_buckets: buckets, cost_usd: 0,
     ...(providerScoped ? { provider_cost_usd: bucketProviderCost } : {}),
     lifetime_total_tokens: row.total_tokens, lifetime_cost_usd: row.cost_usd });
 }
 
 function summarizeSessions(sessions, { from = "", to = "", includeSessions = true, timeZone, offsetMinutes } = {}) {
-  const context = { timeZone, offsetMinutes };
+  const context = dayResolver({ timeZone, offsetMinutes });
   const filtered = annotateThreadUsage((sessions || [])
     .filter((row) => withinDayRange(row, from, to, context))
     // Efficiency is a session-lifetime metric: both tokens and edit turns
@@ -2926,7 +1833,7 @@ function summarizeSessions(sessions, { from = "", to = "", includeSessions = tru
       if (key === primaryModel) agg.retries += finite(row.retry_turns);
       byModel.set(key, agg);
     }
-    if ((row.source === "codex" || row.source === "zcode" || row.source === "opencode" || row.source === "antigravity") && row.parent_session_hash) {
+    if (!registry.get(row.source)?.estimateChildren && row.parent_session_hash) {
       const name = row.agent_role || row.agent_nickname || "subagent";
       const sub = subagents.get(name) || {
         name,
@@ -2945,7 +1852,7 @@ function summarizeSessions(sessions, { from = "", to = "", includeSessions = tru
     }
     // Codex and ZCode children are first-class rows. A spawn call in the parent is
     // a control-plane event, not token usage, so do not mix in an estimate.
-    if (row.source === "codex" || row.source === "zcode" || row.source === "opencode" || row.source === "antigravity") continue;
+    if (!registry.get(row.source)?.estimateChildren) continue;
     for (const [name, calls] of Object.entries(row.subagent_types || {})) {
       const sub = subagents.get(name) || { name, calls: 0, sessions: 0, total_tokens: 0, cost_usd: 0 };
       sub.calls += finite(calls);
@@ -2990,7 +1897,7 @@ function summarizeSessions(sessions, { from = "", to = "", includeSessions = tru
         title: _title,
         _cache_key: _cacheKey,
         ...row
-      }) => row)
+      }) => ({ ...row, ...pricedBuckets(row) }))
       : [],
     session_count: filtered.length,
     summary: {
@@ -3027,18 +1934,8 @@ function resumeCommandFor(source, sessionId) {
   // the user's terminal. Claude also has a small set of legacy non-UUID ids,
   // so keep the accepted alphabet broader than UUID while still shell-safe.
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id)) return null;
-  if (source === "claude") return `claude --resume ${id}`;
-  if (source === "codex") return `codex resume ${id}`;
-  if (source === "opencode") return `opencode --session ${id}`;
-  if (source === "kimi") return `kimi --session ${id}`;
-  // Grok Build: `grok --resume <session-id>` (also accepts a title). The
-  // command must still be run from the session's project_ref cwd.
-  if (source === "grok") return `grok --resume ${id}`;
-  if (source === "omp") return `omp --resume ${id}`;
-  // pi: `--session` accepts a full or partial session id, unlike `--resume`,
-  // which opens an interactive picker and so is not copy-paste resumable.
-  if (source === "pi") return `pi --session ${id}`;
-  return null;
+  const command = registry.get(source)?.resume;
+  return command ? command + " " + id : null;
 }
 
 // The list page reads a model name plus a token/cost/performance triple per
@@ -3081,8 +1978,11 @@ function toSessionBrowserRow(row, { includeBuckets = true, includeModelDetail = 
     // browser can show where a session ran and compose a resume command.
     project_ref: row.project_ref || null,
     model: row.model,
-    model_usage: projectModelUsageForBrowser(modelUsageForAggregation(row), includeModelDetail),
-    ...(includeBuckets && Array.isArray(row.usage_buckets) ? { usage_buckets: row.usage_buckets } : {}),
+    model_usage: projectModelUsageForBrowser(
+      !includeModelDetail && row.model_usage?.length && row.model_usage.every((usage) => usage.pricing)
+        ? row.model_usage : modelUsageForAggregation(row), includeModelDetail,
+    ),
+    ...(includeBuckets ? pricedBuckets(row) : {}),
     performance: normalizePerformance(row.performance),
     started_at: row.started_at || null,
     ended_at: row.ended_at || null,
@@ -3141,12 +2041,14 @@ function mergeSessionFragments(rows) {
       byHash.set(key, {
         ...row,
         tokens: row.tokens && typeof row.tokens === "object" ? { ...row.tokens } : emptyTotals(),
-        model_usage: normalizeModelUsageRows(row.model_usage),
+        model_usage: row.model_usage || [],
+        _priced: pricedRecords.has(row),
         performance: normalizePerformance(row.performance),
         _repr_tokens: finite(row.total_tokens),
       });
       continue;
     }
+    cur._priced = false;
     cur.turns = finite(cur.turns) + finite(row.turns);
     cur.edit_turns = finite(cur.edit_turns) + finite(row.edit_turns);
     cur.retry_turns = finite(cur.retry_turns) + finite(row.retry_turns);
@@ -3219,8 +2121,9 @@ function mergeSessionFragments(rows) {
     // Only a complete per-model breakdown can reprice merged usage safely.
     // Claude fragments may use different models: their summed cost is exact,
     // while charging all tokens at the representative model changes that sum.
-    if (row.model_usage.length > 0) repriceSessionRecord(row);
+    if (row.model_usage.length > 0 && !row._priced) repriceSessionRecord(row);
     else row.cost_per_edit = row.edit_turns > 0 ? finite(row.cost_usd) / row.edit_turns : null;
+    delete row._priced;
     merged.push(row);
   }
   return merged;
@@ -3239,7 +2142,7 @@ function annotateThreadUsage(rows) {
   const identity = (row, id = row.session_id) => `${row.source}\u0000${id}`;
 
   for (const row of rows || []) {
-    if ((row?.source !== "codex" && row?.source !== "zcode" && row?.source !== "opencode" && row?.source !== "dsh" && row?.source !== "antigravity") || typeof row.session_id !== "string" || !row.session_id) continue;
+    if (registry.get(row?.source)?.fragments || typeof row.session_id !== "string" || !row.session_id) continue;
     const existing = byId.get(identity(row));
     if (existing && existing !== row) {
       existing.parent_link_conflict = true;
@@ -3317,8 +2220,7 @@ function annotateThreadUsage(rows) {
   }
 
   for (const row of rows || []) {
-    const threadAware = (row.source === "codex" || row.source === "zcode"
-      || row.source === "opencode" || row.source === "dsh" || row.source === "antigravity")
+    const threadAware = !registry.get(row.source)?.fragments
       && typeof row.session_id === "string" && row.session_id;
     row.own_total_tokens = finite(row.total_tokens);
     row.own_cost_usd = finite(row.cost_usd);
@@ -3355,7 +2257,7 @@ function buildSessionBrowserFacets(rows) {
     // Bucket-only models are deliberately excluded — an unscoped row reports
     // them as its label, so offering the bucket model would let the user filter
     // out the very row that introduced the option.
-    const usageRows = normalizeModelUsageRows(row.model_usage);
+    const usageRows = row.model_usage || [];
     if (usageRows.length === 0) {
       if (typeof row.model === "string" && row.model) models.add(row.model);
       continue;
@@ -3365,40 +2267,58 @@ function buildSessionBrowserFacets(rows) {
     }
   }
   return {
+    sources: registry.sources(),
     projects: [...projects].sort((a, b) => String(a).localeCompare(String(b))),
     models: [...models].sort((a, b) => String(a).localeCompare(String(b))),
   };
 }
 
 // Local-only session list for the dashboard session browser. Unlike
-// summarizeSessions (cloud/CSV safe), this retains session_id + project_ref so
+// summarizeSessions (CSV safe), this retains session_id + project_ref so
 // the UI can offer one-click resume. Callers must only expose it over the
 // local API.
-function listSessionsForBrowser(sessions, { from = "", to = "", limit = 0, includeBuckets = true, includeModelDetail = true, timeZone, offsetMinutes } = {}) {
-  const context = { timeZone, offsetMinutes };
-  // Only sessions that actually spent tokens are worth listing. This drops
-  // two kinds of noise: non-session logs under ~/.claude/projects
-  // (skill-injections.jsonl, journal.jsonl, …), and sessions abandoned before
-  // the model replied. Both render as "unknown · 0 tokens · $0.00" rows with
-  // no model, no cost and nothing to analyze.
-  const merged = mergeSessionFragments(sessions)
-    .filter((row) => finite(row.total_tokens) > 0);
+function prepareBrowserWindow(sessions, { from, to, timeZone, offsetMinutes }) {
+  const snapshot = sessions?.[SNAPSHOT];
+  const key = JSON.stringify([from, to, timeZone, offsetMinutes, registry.revision(), getPricingRevision()]);
+  if (snapshot?.view?.key === key) return snapshot.view;
+  const context = dayResolver({ timeZone, offsetMinutes });
+  // Drop housekeeping files with no tokens. Compute the lifetime facets once
+  // before narrowing the window, then resolve the complete graph before paging.
+  const merged = mergeSessionFragments(sessions).filter((row) => finite(row.total_tokens) > 0);
   const facets = buildSessionBrowserFacets(merged);
-  const filtered = annotateThreadUsage(merged
+  const rows = annotateThreadUsage(merged
     .filter((row) => withinDayRange(row, from, to, context))
     .map((row) => scopeSessionUsage(row, from, to, context))
     .filter((row) => !Array.isArray(row.usage_buckets) || finite(row.total_tokens) > 0));
-  filtered.sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || "")));
+  rows.sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || "")));
+  const view = { key, rows, lifetime: merged.length, facets, summaries: new WeakMap() };
+  // One view per live snapshot. Pages and detail requests share the same
+  // immutable selection, arbitrary filter changes cannot grow an unbounded cache.
+  if (snapshot) snapshot.view = view;
+  return view;
+}
+
+function listSessionsForBrowser(sessions, options = {}) {
+  const { limit, offset, sessionHash, includeBuckets = true, includeModelDetail = true } = options;
+  const { rows, lifetime, facets, summaries } = prepareBrowserWindow(sessions, options);
+  const filtered = sessionHash ? rows.filter((row) => row.session_hash === sessionHash) : rows;
+  const start = Number.isSafeInteger(Number(offset)) && Number(offset) > 0 ? Number(offset) : 0;
   const cap = Number(limit) > 0 ? Number(limit) : 0;
-  const limited = cap > 0 ? filtered.slice(0, cap) : filtered;
+  const limited = filtered.slice(start, cap ? start + cap : undefined);
   return {
     available: filtered.length > 0,
     session_count: filtered.length,
-    lifetime_session_count: merged.length,
+    lifetime_session_count: lifetime,
     returned_count: limited.length,
-    skipped_files: finite(sessions?.skippedFiles),
+    skipped_files: finite(sessions?.skippedFiles) + finite(sessions?.incompleteDirs?.length),
     facets,
-    sessions: limited.map((row) => toSessionBrowserRow(row, { includeBuckets, includeModelDetail })),
+    sessions: limited.map((row) => {
+      const compact = !includeBuckets && !includeModelDetail;
+      if (compact && summaries.has(row)) return summaries.get(row);
+      const projected = toSessionBrowserRow(row, { includeBuckets, includeModelDetail });
+      if (compact) summaries.set(row, projected);
+      return projected;
+    }),
     provenance: {
       source: "local-session-log",
       confidence: "observed",
@@ -3418,20 +2338,17 @@ function sessionsToCsv(rows) {
 }
 
 module.exports = {
+  summarizeGenerationSpeed,
+  registerSessionAdapter: registry.register,
+  sessionSources: registry.sources,
   resolveSessionSidecarPath,
   sessionHash,
   scanClaudeSession,
   scanCodexSession,
-  scanGrokSession,
   scanZcodeSessions,
   scanOpencodeSessions,
-  scanKimiSessions,
-  scanOmpSessions,
-  scanOmpSession,
   scanDshSessions,
   scanDshSession,
-  scanPiSessions,
-  scanPiSession,
   scanAntigravitySessions,
   scanAntigravitySession,
   buildSessionAnalytics,

@@ -240,7 +240,7 @@ test("real local API previews and commits imports, filters existing usage endpoi
   const snapshot = await a.service.exportSnapshot();
   const headers = { "Content-Type": "application/json", "x-tokentracker-local-auth": token };
   const post = (body, extra = {}) => fetch(origin + "/api/local-usage", { method: "POST", headers: { ...headers, ...extra }, body: JSON.stringify(body) });
-  assert.equal((await post({ action: "preview", snapshot }, { origin: "https://foreign.example" })).status, 401);
+  assert.equal((await post({ action: "preview", snapshot }, { origin: "https://foreign.example" })).status, 403);
   assert.equal((await fetch(origin + "/api/local-usage")).status, 401);
   const previewResponse = await post({ action: "preview", snapshot });
   assert.equal(previewResponse.status, 200);

@@ -1,15 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   buildActivityHeatmap,
   computeActiveStreakDays,
   getHeatmapRangeLocal,
 } from "../lib/activity-heatmap";
-import { isAccessTokenReady, resolveAuthAccessToken } from "../lib/auth-token";
-import { isMockEnabled } from "../lib/mock-data";
 import { getTimeZoneCacheKey } from "../lib/timezone";
 import {
-  fetchCloudUsageDaily,
-  fetchCloudUsageHeatmap,
   getUsageDaily,
   getUsageHeatmap,
 } from "../lib/api";
@@ -17,22 +13,15 @@ import { useLatestRequestGuard } from "./use-latest-request-guard";
 
 export function useActivityHeatmap({
   baseUrl,
-  accessToken,
-  guestAllowed = false,
   weeks = 52,
   weekStartsOn = "sun",
   cacheKey,
   timeZone,
   tzOffsetMinutes,
   now,
-  accountView = false,
-  accountAccessToken = null,
-  accountRevision = 0,
-  accountViewResolving = false,
+  localRevision = 0,
   deviceId = null,
 }: any = {}) {
-  const useCloud = Boolean(accountView && accountAccessToken);
-  const scopeKey = useCloud ? "cloud" : "local";
   const range = useMemo(() => {
     return getHeatmapRangeLocal({ weeks, weekStartsOn, now });
   }, [now, weeks, weekStartsOn]);
@@ -41,12 +30,7 @@ export function useActivityHeatmap({
   const [source, setSource] = useState("edge");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const mockEnabled = isMockEnabled();
-  const tokenReady = isAccessTokenReady(accessToken);
-  const cacheAllowed = !guestAllowed;
-
-  const isLocalMode = typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+  const cacheAllowed = Boolean(cacheKey);
 
   // A manual refresh, visibility refresh, and a scope/range change can all
   // overlap.  Heatmap responses are often considerably slower than the other
@@ -59,29 +43,18 @@ export function useActivityHeatmap({
     range.to,
     weeks,
     weekStartsOn,
-    scopeKey,
-    accessToken,
-    accountAccessToken,
-    accountRevision,
-    accountViewResolving,
+    localRevision,
     deviceId,
     timeZone,
     tzOffsetMinutes,
-    // Include source/rendering gates in the request identity. This prevents
-    // an old authenticated/local response from painting after a guest,
-    // mock, or cloud-scope transition.
-    guestAllowed,
-    mockEnabled,
     cacheAllowed,
-    tokenReady,
-    isLocalMode,
   ]);
 
   const storageKey = useMemo(() => {
     if (!cacheKey) return null;
     const tzKey = getTimeZoneCacheKey({ timeZone, offsetMinutes: tzOffsetMinutes });
-    return `tokentracker.heatmap.${cacheKey}.${scopeKey}.${weeks}.${weekStartsOn}.${tzKey}.${deviceId || "all"}${useCloud || !accountRevision ? "" : `.r${accountRevision}`}`;
-  }, [cacheKey, deviceId, scopeKey, timeZone, tzOffsetMinutes, weeks, weekStartsOn, useCloud, accountRevision]);
+    return `tokentracker.heatmap.${cacheKey}.local.${weeks}.${weekStartsOn}.${tzKey}.${deviceId || "all"}${!localRevision ? "" : `.r${localRevision}`}`;
+  }, [cacheKey, deviceId, timeZone, tzOffsetMinutes, weeks, weekStartsOn, localRevision]);
 
   const readCache = useCallback(() => {
     if (!storageKey || typeof window === "undefined") return null;
@@ -117,41 +90,17 @@ export function useActivityHeatmap({
     }
   }, [storageKey]);
 
-  // Wipe state when the scope flips so cached local heatmap doesn't show
-  // through while the cloud fetch is in flight (and vice versa). Both
-  // heatmap and daily buffers feed the rendered grid, so both must clear.
-  const lastScopeRef = useRef(scopeKey);
-  useEffect(() => {
-    if (lastScopeRef.current === scopeKey) return;
-    lastScopeRef.current = scopeKey;
-    setDaily([]);
-    setHeatmap(null);
-    setSource("edge");
-    setError(null);
-    setLoading(true);
-  }, [scopeKey]);
-
   const refresh = useCallback(async () => {
     const isCurrent = beginRequest();
-    const resolvedToken = await resolveAuthAccessToken(accessToken);
-    const cloudToken = useCloud ? await resolveAuthAccessToken(accountAccessToken) : null;
     if (!isCurrent()) return;
-    if (!resolvedToken && !mockEnabled && !isLocalMode && !useCloud) return;
-    if (useCloud && !cloudToken) {
-      setError("Your session expired. Please sign in again to view account data.");
-      setLoading(false);
-      return;
-    }
-    const tokenForFetch = useCloud ? cloudToken : resolvedToken;
-    const heatmapFetcher = useCloud ? fetchCloudUsageHeatmap : getUsageHeatmap;
-    const dailyFetcher = useCloud ? fetchCloudUsageDaily : getUsageDaily;
+    const heatmapFetcher = getUsageHeatmap;
+    const dailyFetcher = getUsageDaily;
     setLoading(true);
     setError(null);
     try {
       try {
         const res = await heatmapFetcher({
           baseUrl,
-          accessToken: tokenForFetch,
           weeks,
           to: range.to,
           weekStartsOn,
@@ -258,7 +207,6 @@ export function useActivityHeatmap({
 
       const dailyRes = await dailyFetcher({
         baseUrl,
-        accessToken: tokenForFetch,
         from: range.from,
         to: range.to,
         device: deviceId,
@@ -328,42 +276,23 @@ export function useActivityHeatmap({
       if (isCurrent()) setLoading(false);
     }
   }, [
-    accessToken,
     baseUrl,
-    mockEnabled,
-    guestAllowed,
     cacheAllowed,
     range.from,
     range.to,
     readCache,
-    tokenReady,
     timeZone,
     tzOffsetMinutes,
     weekStartsOn,
     weeks,
     clearCache,
     writeCache,
-    isLocalMode,
-    useCloud,
-    accountAccessToken,
-    accountRevision,
+    localRevision,
     deviceId,
     beginRequest,
   ]);
 
   useEffect(() => {
-    if (accountViewResolving) {
-      setLoading(true);
-      return;
-    }
-    if (!tokenReady && !guestAllowed && !mockEnabled && !isLocalMode && !useCloud) {
-      setDaily([]);
-      setLoading(false);
-      setError(null);
-      setHeatmap(null);
-      setSource("edge");
-      return;
-    }
     if (!cacheAllowed) {
       clearCache();
       setDaily([]);
@@ -380,19 +309,13 @@ export function useActivityHeatmap({
     }
     refresh();
   }, [
-    accessToken,
-    mockEnabled,
     readCache,
     refresh,
-    tokenReady,
-    guestAllowed,
     cacheAllowed,
     clearCache,
-    isLocalMode,
-    accountViewResolving,
   ]);
 
-  const normalizedSource = mockEnabled ? "mock" : source === "client" ? "edge" : source;
+  const normalizedSource = source === "client" ? "edge" : source;
 
   return { range, daily, heatmap, source: normalizedSource, loading, error, refresh };
 }

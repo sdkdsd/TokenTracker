@@ -22,11 +22,11 @@ const SIGNAL_ROWS = [
   { key: "edit_turns", label: () => copy("sessions.col.edits") },
   { key: "retry_turns", label: () => copy("sessions.detail.retries") },
   { key: "subagent_calls", label: () => copy("sessions.card.subagents") },
-  { key: "tool_calls", grokOnly: true, label: () => copy("sessions.detail.tools") },
-  { key: "tool_failures", grokOnly: true, label: () => copy("sessions.detail.tool_failures") },
-  { key: "error_count", grokOnly: true, label: () => copy("sessions.detail.errors") },
-  { key: "model_calls", grokOnly: true, label: () => copy("sessions.detail.model_calls") },
-  { key: "compaction_count", grokOnly: true, label: () => copy("sessions.detail.compactions") },
+  { key: "tool_calls", optional: true, label: () => copy("sessions.detail.tools") },
+  { key: "tool_failures", optional: true, label: () => copy("sessions.detail.tool_failures") },
+  { key: "error_count", optional: true, label: () => copy("sessions.detail.errors") },
+  { key: "model_calls", optional: true, label: () => copy("sessions.detail.model_calls") },
+  { key: "compaction_count", optional: true, label: () => copy("sessions.detail.compactions") },
 ];
 
 function costSourceLabel(source) {
@@ -64,7 +64,7 @@ function Kpi({ label, title, className = "", children }) {
   );
 }
 
-export function SessionDetailModal({ session, subagents = [], onClose }) {
+export function SessionDetailModal({ session, detailError, subagents = [], onClose }) {
   const closeRef = useRef(null);
   const dialogRef = useRef(null);
   const { currency, rate } = useCurrency();
@@ -86,8 +86,7 @@ export function SessionDetailModal({ session, subagents = [], onClose }) {
     count: performance.first_response_sample_count,
   } : null;
   const hasReasoning = Number(session.reasoning_output_tokens) > 0;
-  const isGrok = session.source === "grok";
-  const contextAvailable = isGrok && Number(session.context_window_tokens) > 0;
+  const contextAvailable = Number(session.context_window_tokens) > 0;
 
   useEffect(() => {
     const previousFocus = document.activeElement;
@@ -150,7 +149,6 @@ export function SessionDetailModal({ session, subagents = [], onClose }) {
         tabIndex={-1}
         className="flex h-full w-full max-w-[36rem] flex-col border-l border-oai-gray-200 bg-white dark:border-oai-gray-800 dark:bg-oai-gray-950"
       >
-        {/* A div, not a header element: the macOS app pads every header element by 36px. */}
         <div className="flex shrink-0 items-start gap-3 border-b border-oai-gray-200 px-5 py-4 dark:border-oai-gray-800">
           <span className="shrink-0 pt-0.5 text-oai-gray-600 dark:text-oai-gray-300">
             <ProviderIcon provider={String(session.source || "").toUpperCase()} size={20} />
@@ -165,6 +163,7 @@ export function SessionDetailModal({ session, subagents = [], onClose }) {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5">
+          {detailError && <p role="alert" className="mb-3 text-sm text-amber-700 dark:text-amber-300">{copy("sessions.detail.error")}</p>}
           <section aria-label={copy("sessions.detail.consumption")}>
             <dl className="grid grid-cols-2 overflow-hidden rounded-lg border border-oai-gray-200 dark:border-oai-gray-800">
               <Kpi label={copy("sessions.col.tokens")}>{formatCompactNumber(ownTokens + subagentTokens)}</Kpi>
@@ -234,6 +233,13 @@ export function SessionDetailModal({ session, subagents = [], onClose }) {
                           <span className="underline decoration-dotted underline-offset-4 group-open:no-underline">{copy("sessions.detail.pricing_details")}</span>
                         </summary>
                         <div className="space-y-1 pt-1.5 leading-5">
+                          {model.input_tokens != null && (
+                            <dl>
+                              {TOKEN_ROWS.map(({ key, label }) => (
+                                <Stat key={key} label={label()}>{model[key] == null ? "—" : formatCompactNumber(model[key])}</Stat>
+                              ))}
+                            </dl>
+                          )}
                           {unpriced ? <p>{copy("sessions.detail.pricing_unpriced")}</p> : null}
                           {model.pricing.status === "free" ? <p>{copy("sessions.detail.pricing_free")}</p> : null}
                           {model.pricing.status === "priced" ? <p>{copy("sessions.detail.pricing_rates", { input: model.pricing.input, output: model.pricing.output, cacheRead: model.pricing.cache_read, cacheWrite: model.pricing.cache_write })}</p> : null}
@@ -250,12 +256,11 @@ export function SessionDetailModal({ session, subagents = [], onClose }) {
           <details className="mt-5 border-t border-oai-gray-200 dark:border-oai-gray-800">
             <summary className="flex min-h-11 cursor-pointer items-center rounded text-sm font-medium text-oai-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-oai-brand-500 dark:text-white">{copy("sessions.detail.signals")}</summary>
             <dl className="grid grid-cols-1 gap-x-8 gap-y-1.5 pb-4 sm:grid-cols-2">
-              {SIGNAL_ROWS.map(({ key, label, grokOnly }) => (
-                <Stat key={key} label={label()}>{typeof session[key] === "number" && (!grokOnly || isGrok) ? formatCompactNumber(session[key]) : copy("sessions.detail.not_recorded")}</Stat>
+              {SIGNAL_ROWS.map(({ key, label, optional }) => (
+                <Stat key={key} label={label()}>{typeof session[key] === "number" && (!optional || session[key] > 0) ? formatCompactNumber(session[key]) : copy("sessions.detail.not_recorded")}</Stat>
               ))}
             </dl>
-            {isGrok && session.usage_precision ? <p className="pb-3 text-xs leading-5 text-oai-gray-500 dark:text-oai-gray-400">{copy("sessions.grok.runtime_breakdown", { calls: formatCompactNumber(session.model_calls), seconds: (Number(session.api_duration_ms || 0) / 1000).toFixed(1), tools: formatCompactNumber(session.tool_calls), errors: formatCompactNumber(session.error_count) })}</p> : null}
-            {contextAvailable ? <p className="pb-3 text-xs leading-5 text-oai-gray-500 dark:text-oai-gray-400">{copy("sessions.grok.context_breakdown", { used: formatCompactNumber(session.context_tokens_used), window: formatCompactNumber(session.context_window_tokens), percent: Number(session.context_usage_percent || 0).toFixed(0) })}</p> : null}
+            {contextAvailable ? <p className="pb-3 text-xs leading-5 text-oai-gray-500 dark:text-oai-gray-400">{copy("sessions.detail.context_breakdown", { used: formatCompactNumber(session.context_tokens_used), window: formatCompactNumber(session.context_window_tokens), percent: Number(session.context_usage_percent || 0).toFixed(0) })}</p> : null}
           </details>
 
           <details className="border-t border-oai-gray-200 dark:border-oai-gray-800">

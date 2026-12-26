@@ -4,7 +4,6 @@ import { getProjectUsageDetail } from "../lib/api";
 import { useProjectUsageDetail } from "./use-project-usage-detail";
 
 vi.mock("../lib/api", () => ({ getProjectUsageDetail: vi.fn() }));
-vi.mock("../lib/mock-data", () => ({ isMockEnabled: () => false }));
 
 afterEach(() => { vi.clearAllMocks(); });
 

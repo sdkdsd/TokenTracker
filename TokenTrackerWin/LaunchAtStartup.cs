@@ -4,7 +4,7 @@ using Microsoft.Win32;
 namespace TokenTrackerWin;
 
 /// <summary>
-/// Windows counterpart of <c>LaunchAtLoginManager.swift</c>. Uses the per-user
+/// Uses the per-user
 /// HKCU Run key (no admin rights, no scheduled task) so toggling never elevates.
 /// </summary>
 internal static class LaunchAtStartup
@@ -67,7 +67,7 @@ internal static class LaunchAtStartup
     public static void Disable()
     {
         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
-        if (key?.GetValue(Constants.StartupRegistryValueName) is not null)
+        if (key is not null && IsEnabled)
             key.DeleteValue(Constants.StartupRegistryValueName, throwOnMissingValue: false);
     }
 

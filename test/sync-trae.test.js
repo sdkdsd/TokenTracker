@@ -9,7 +9,6 @@ const test = require("node:test");
 const initSqlJs = require("sql.js");
 
 const { cmdSync } = require("../src/commands/sync");
-const { cmdStatus } = require("../src/commands/status");
 
 // Preserve only process-launch essentials. Provider-specific paths, credentials,
 // and upload configuration must never leak into these integration tests.
@@ -256,35 +255,6 @@ test("auto TRAE sync reports a failed install while importing the other and retr
     } finally {
       stderrMock.mock.restore();
     }
-  });
-});
-
-test("status detects TRAE usage databases with the application key and no login storage", async (t) => {
-  await withIsolatedTrae(t, async ({ dbPath }) => {
-    let output = "";
-    const originalWrite = process.stdout.write.bind(process.stdout);
-    const stdoutMock = t.mock.method(process.stdout, "write", (...args) => {
-      const [chunk, encoding, callback] = args;
-      // The test runner also writes binary IPC here; preserve those frames.
-      if (typeof chunk === "string" && chunk.startsWith("{")) {
-        output += chunk;
-        if (typeof encoding === "function") encoding();
-        else if (typeof callback === "function") callback();
-        return true;
-      }
-      return originalWrite(...args);
-    });
-    try {
-      await cmdStatus(["--json"]);
-    } finally {
-      stdoutMock.mock.restore();
-    }
-    const status = JSON.parse(output);
-    assert.equal(status.providers.trae.installed, true);
-    assert.equal(status.providers.trae.usage_databases, 1);
-    assert.equal(status.providers.trae.detail, dbPath);
-    assert.equal(status.providers.trae.usage_key_source, "application");
-    assert.equal(status.providers.trae.entitlement, undefined);
   });
 });
 

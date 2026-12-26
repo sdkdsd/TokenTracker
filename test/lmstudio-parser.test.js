@@ -305,7 +305,7 @@ test("LM Studio bounds long-history state and resumes without duplicate rows", a
   }
 });
 
-test("sync and status commands expose the LM Studio integration", () => {
+test("sync command collects the LM Studio integration", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lmstudio-command-"));
   try {
     const lmstudioHome = path.join(dir, "lmstudio");
@@ -366,17 +366,6 @@ test("sync and status commands expose the LM Studio integration", () => {
       "third sync must not change the LM Studio cursor state",
     );
 
-    const status = cp.spawnSync(process.execPath, [TRACKER, "status", "--json"], {
-      env,
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-    assert.equal(status.status, 0, `status failed: ${status.stderr || status.stdout}`);
-    assert.deepEqual(JSON.parse(status.stdout).providers.lmstudio, {
-      installed: true,
-      files: 1,
-      detail: path.join(lmstudioHome, "server-logs"),
-    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

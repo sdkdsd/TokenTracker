@@ -6,8 +6,7 @@ const http = require("node:http");
 const { test } = require("node:test");
 const { runSql } = require("./helpers/sqlite-write");
 const { resolveDumateDbPaths, parseDumateIncremental } = require("../src/lib/dumate");
-const { cmdSync, readQueueBatch, drainQueueToCloud } = require("../src/commands/sync");
-const { compactPendingQueue } = require("../src/lib/upload-queue");
+const { cmdSync } = require("../src/commands/sync");
 const { readOpencodeDbMessages } = require("../src/lib/rollout");
 
 async function buildDb(root, install, rows) {
@@ -41,7 +40,7 @@ test("DuMate discovers every Windows install and pins explicit overrides", async
   } finally { await fs.rm(tmp, { recursive: true, force: true }); }
 });
 
-test("DuMate SQLite downward and zero corrections survive compaction and HTTP upload exactly once", async () => {
+test("DuMate SQLite downward and zero corrections remain idempotent in the local queue", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-dumate-zero-upload-"));
   let server;
   try {
@@ -61,7 +60,7 @@ test("DuMate SQLite downward and zero corrections survive compaction and HTTP up
     };
     correct({ total: 1000, input: 500, output: 400, reasoning: 300, cache: { read: 100, write: 0 } }, 1791443004000);
     await parse();
-    assert.equal((await readQueueBatch(queuePath, offset, 200)).buckets[0].total_tokens, 1000);
+    assert.equal(JSON.parse((await fs.readFile(queuePath, "utf8")).slice(offset)).total_tokens, 1000);
     correct({ total: 0, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, 1791443005000);
     await parse();
     const latest = (await fs.readFile(queuePath, "utf8")).trim().split("\n").map(JSON.parse).at(-1);
@@ -71,33 +70,7 @@ test("DuMate SQLite downward and zero corrections survive compaction and HTTP up
     assert.equal((await parse()).eventsAggregated, 0);
     assert.equal(await fs.readFile(queuePath, "utf8"), before);
     assert.equal(readOpencodeDbMessages(dbPath).length, 0, "default OpenCode reads still omit zero-token records");
-    assert.equal((await compactPendingQueue({ queuePath, offset, minPendingBytes: 0 })).removedRecords, 1);
-    const compacted = await fs.readFile(queuePath, "utf8");
-    assert.ok(compacted.startsWith(prefix), "uploaded history is unchanged");
-    assert.equal((await readQueueBatch(queuePath, offset, 200)).buckets[0].total_tokens, 0);
-    let calls = 0;
-    let payload;
-    server = http.createServer((request, response) => {
-      let body = "";
-      request.on("data", (bytes) => { body += bytes; });
-      request.on("end", () => {
-        calls += 1;
-        payload = JSON.parse(body);
-        response.writeHead(200, { "Content-Type": "application/json" });
-        response.end(JSON.stringify({ ok: true, inserted: 1, upload_scope: "cloud" }));
-      });
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const upload = () => drainQueueToCloud({ baseUrl: `http://127.0.0.1:${server.address().port}`, deviceToken: "fixture-token", queuePath, queueStatePath });
-    assert.equal((await upload()).batches, 1);
-    assert.equal(payload.hourly[0].source, "dumate");
-    assert.equal(payload.hourly[0].total_tokens, 0);
-    assert.equal(payload.hourly[0].total_cost_usd, 0);
-    assert.equal((await upload()).batches, 0);
-    assert.equal(calls, 1);
-    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, Buffer.byteLength(compacted));
   } finally {
-    if (server) await new Promise((resolve) => server.close(resolve));
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });

@@ -8,7 +8,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { createDshPerformanceCollector, normalizePerformance } = require("./session-performance");
+const { createDshPerformanceCollector, normalizePerformance, attachBucketPerformance } = require("./session-performance");
 const {
   isDshSessionLogName,
   parseDshVersion,
@@ -526,7 +526,8 @@ function buildRow(transcript, owners) {
       addUsage(modelRow, delta);
       modelRow.usage_events += 1;
       modelUsage.set(model, modelRow);
-      if (event.timing) performanceCollector.consumeUsage({
+      if (event.timing && event.ts != null) performanceCollector.consumeUsage({
+        at: event.ts,
         model, outputTokens: delta.output_tokens + delta.reasoning_output_tokens, ...event.timing,
       });
       if (event.ts != null) {
@@ -576,7 +577,7 @@ function buildRow(transcript, owners) {
     project_ref: typeof header.cwd === "string" && header.cwd.trim() ? header.cwd.trim() : null,
     model: models.length === 1 ? models[0].model : "unknown",
     model_usage: models,
-    usage_buckets: [...buckets.values()],
+    usage_buckets: attachBucketPerformance([...buckets.values()], performance),
     tokens,
     turns,
     edit_turns: edits,

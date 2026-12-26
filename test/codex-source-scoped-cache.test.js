@@ -7,7 +7,6 @@ const { test } = require("node:test");
 const {
   cmdSync,
   isCodexColdScanAuditDue,
-  scheduleAutoRetry,
 } = require("../src/commands/sync");
 const { listRolloutFiles } = require("../src/lib/rollout");
 
@@ -270,63 +269,6 @@ test("OpenClaw auto sync does not enumerate Codex sessions", async () => {
   });
 });
 
-test("auto retry refreshes stale source scope without rescheduling later retry", async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-auto-retry-"));
-  try {
-    const trackerDir = path.join(tmp, "tracker");
-    const retryPath = path.join(trackerDir, "auto.retry.json");
-    await fs.mkdir(trackerDir, { recursive: true });
-
-    const laterRetryAtMs = Date.now() + 60_000;
-    await fs.writeFile(
-      retryPath,
-      JSON.stringify({
-        version: 1,
-        retryAtMs: laterRetryAtMs,
-        retryAt: new Date(laterRetryAtMs).toISOString(),
-        reason: "backlog",
-        pendingBytes: 5,
-        scheduledAt: new Date().toISOString(),
-        source: "auto-backlog",
-      }),
-      "utf8",
-    );
-
-    const scoped = await scheduleAutoRetry({
-      trackerDir,
-      retryAtMs: Date.now() + 30_000,
-      reason: "backlog",
-      pendingBytes: 11,
-      source: "gemini-backlog",
-      syncSource: "gemini",
-      autoRetryNoSpawn: true,
-    });
-
-    assert.equal(scoped.scheduled, false);
-    assert.equal(scoped.retryAtMs, laterRetryAtMs);
-    const scopedPayload = JSON.parse(await fs.readFile(retryPath, "utf8"));
-    assert.equal(scopedPayload.retryAtMs, laterRetryAtMs);
-    assert.equal(scopedPayload.syncSource, "gemini");
-
-    const full = await scheduleAutoRetry({
-      trackerDir,
-      retryAtMs: Date.now() + 30_000,
-      reason: "backlog",
-      pendingBytes: 13,
-      source: "auto-backlog",
-      syncSource: null,
-      autoRetryNoSpawn: true,
-    });
-
-    assert.equal(full.scheduled, false);
-    assert.equal(full.retryAtMs, laterRetryAtMs);
-    const fullPayload = JSON.parse(await fs.readFile(retryPath, "utf8"));
-    assert.equal(fullPayload.retryAtMs, laterRetryAtMs);
-    assert.equal(Object.hasOwn(fullPayload, "syncSource"), false);
-  } finally {
-    await fs.rm(tmp, { recursive: true, force: true });
-  }
-});
 
 test("non-Grok notify auto sync leaves pending Grok hook signal untouched", async () => {
   await withTempSyncEnv(async (home) => {
@@ -402,7 +344,7 @@ test("source-scoped notify sync does not run project purge reconciliation", asyn
   });
 });
 
-test("full sync still runs project purge reconciliation", async () => {
+test("full sync preserves existing projects despite a retired purge marker", async () => {
   await withTempSyncEnv(async (home) => {
     const trackerDir = path.join(home, ".tokentracker", "tracker");
     const cursorsPath = path.join(trackerDir, "cursors.json");
@@ -464,11 +406,11 @@ test("full sync still runs project purge reconciliation", async () => {
     await cmdSync(["--auto"]);
 
     const cursors = JSON.parse(await fs.readFile(cursorsPath, "utf8"));
-    assert.equal(cursors.projectHourly.projects["project-1"].purge_pending, false);
-    assert.ok(!cursors.projectHourly.buckets["project-1|gemini|2026-06-30T00:00:00.000Z"]);
+    assert.equal(cursors.projectHourly.projects["project-1"].purge_pending, true);
+    assert.ok(cursors.projectHourly.buckets["project-1|gemini|2026-06-30T00:00:00.000Z"]);
     assert.ok(cursors.projectHourly.buckets["project-2|gemini|2026-06-30T00:00:00.000Z"]);
     const projectQueue = await fs.readFile(projectQueuePath, "utf8");
-    assert.doesNotMatch(projectQueue, /"project_key":"project-1"/);
+    assert.match(projectQueue, /"project_key":"project-1"/);
     assert.match(projectQueue, /"project_key":"project-2"/);
   });
 });

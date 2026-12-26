@@ -64,8 +64,6 @@ describe("formatProviderDisplayName", () => {
   it("formats pi as Pi without swallowing the routed pi-<provider> sources", () => {
     expect(formatProviderDisplayName("pi")).toBe("Pi");
     expect(formatProviderDisplayName("PI")).toBe("Pi");
-    // Router sources must keep naming the backend, or the pi filter would read
-    // as one provider on the leaderboard.
     expect(formatProviderDisplayName("pi-anthropic")).toBe("Pi · Anthropic");
     expect(formatProviderDisplayName("pi-github-copilot")).not.toBe(formatProviderDisplayName("pi"));
   });

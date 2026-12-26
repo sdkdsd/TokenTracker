@@ -114,6 +114,7 @@ async function loadLitellmData({
   ttlMs = DEFAULT_TTL_MS,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   fetchImpl = fetchUpstream,
+  offline = false,
   url = LITELLM_PRICING_URL,
   logger = null,
 } = {}) {
@@ -137,7 +138,7 @@ async function loadLitellmData({
   }
 
   // 2. Fetch upstream
-  try {
+  if (!offline) try {
     const upstream = await fetchImpl({ url, timeoutMs: fetchTimeoutMs });
     const slim = await writeCache(cachePath, upstream);
     return { data: slim, source: "upstream" };

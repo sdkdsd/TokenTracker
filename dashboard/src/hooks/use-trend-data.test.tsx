@@ -1,29 +1,16 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchCloudUsageMonthly, getUsageDaily, getUsageHourly, getUsageMonthly } from "../lib/api";
+import { getUsageDaily, getUsageHourly, getUsageMonthly } from "../lib/api";
 import { useTrendData } from "./use-trend-data";
 
 vi.mock("../lib/api", () => ({
-  fetchCloudUsageDaily: vi.fn(),
-  fetchCloudUsageHourly: vi.fn(),
-  fetchCloudUsageMonthly: vi.fn(),
   getUsageDaily: vi.fn(),
   getUsageHourly: vi.fn(),
   getUsageMonthly: vi.fn(),
 }));
 
-vi.mock("../lib/auth-token", () => ({
-  isAccessTokenReady: vi.fn(() => true),
-  resolveAuthAccessToken: vi.fn(async (token) => token || "test-token"),
-}));
-
-vi.mock("../lib/mock-data", () => ({
-  isMockEnabled: vi.fn(() => false),
-}));
-
 describe("useTrendData", () => {
   beforeEach(() => {
-    vi.mocked(fetchCloudUsageMonthly).mockReset();
     vi.mocked(getUsageDaily).mockReset();
     vi.mocked(getUsageHourly).mockReset();
     vi.mocked(getUsageMonthly).mockReset();
@@ -44,8 +31,8 @@ describe("useTrendData", () => {
     return `tokentracker.trend.${cacheKey}.${scopeKey}.localhost:7680.hourly.${day}.tz:${timeZone}.${deviceScope}`;
   }
 
-  it.each(["local", "cloud"])("fills monthly gaps across years for %s responses", async (scope) => {
-    const fetcher = scope === "cloud" ? fetchCloudUsageMonthly : getUsageMonthly;
+  it("fills monthly gaps across years", async () => {
+    const fetcher = getUsageMonthly;
     vi.mocked(fetcher).mockResolvedValue({
       from: "2025-11", to: "2026-03",
       data: [{ month: "2025-12", total_tokens: 100, models: { test: 100 } },
@@ -55,7 +42,6 @@ describe("useTrendData", () => {
     const { result } = renderHook(() => useTrendData({
       period: "total", from: "2025-11-01", to: "2026-03-01",
       accessToken: "test-token", timeZone: "UTC", now,
-      accountView: scope === "cloud", accountAccessToken: scope === "cloud" ? "cloud-token" : null,
     }));
     await waitFor(() => expect(result.current.rows).toHaveLength(5));
     expect(result.current.rows.map((row) => row.month)).toEqual([

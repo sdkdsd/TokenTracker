@@ -187,7 +187,7 @@ for (const linkedPart of ["app root", "globalStorage"]) {
   });
 }
 
-for (const command of ["sync", "status"]) {
+for (const command of ["sync"]) {
   test(`TRAE CN inaccessible storage is reported by ${command}`, async (t) => {
     await withTempTraeEnv(async ({ home, traeCnHome }) => {
       writeTraeCnStorage(traeCnHome);
@@ -226,9 +226,6 @@ for (const command of ["sync", "status"]) {
         assert.match(stderr, /TRAE Work CN sync: Trae CN storage.json could not be read/);
         assert.equal(readQueueRows(home).some((row) => row.source === "trae-cn"), false);
         assert.equal(readCursors(home).traeCn, undefined);
-      } else {
-        await require("../src/commands/status").cmdStatus([]);
-        assert.match(stdout, /Trae SOLO CN:.*auth unreadable/);
       }
       assert.doesNotMatch(stderr + stdout, /private-jwt-canary/);
     });

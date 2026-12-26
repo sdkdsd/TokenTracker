@@ -1,134 +1,106 @@
+"use strict";
+// Earlier releases retracted every Mimo row before checking if the database
+// was still available. Upgrading must preserve this machine's only history.
+const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs/promises");
-const { test } = require("node:test");
+const { spawnSync } = require("node:child_process");
 
-const { repairMimoClaudeMislabel } = require("../src/commands/sync");
-
-// One-time repair for the 0.57.0 mimo mislabel bug: purge all source=mimo data
-// (the mislabeled Claude mirror) from the local queues + cursor state so the
-// next sync rebuilds source=mimo correctly with the providerID-filtered reader.
-
-function row(source, model, hour, total) {
-  return JSON.stringify({
-    hour_start: hour,
-    source,
-    model,
-    input_tokens: 0,
-    output_tokens: 0,
-    cached_input_tokens: 0,
-    cache_creation_input_tokens: 0,
-    reasoning_output_tokens: 0,
-    total_tokens: total,
-    conversation_count: 1,
-  });
+async function fixture(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tt-upgrade-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const tracker = path.join(dir, ".tokentracker", "tracker");
+  await fs.mkdir(tracker, { recursive: true });
+  const stamp = "2026-11-01T08:00:00.000Z";
+  const entries = ["mimo", "codex", "every-code", "claude", "cursor", "workbuddy", "zcode"].map((source, i) => ({
+    source, model: "sample", hour_start: stamp, output_tokens: i+5, total_tokens: i+5,
+  }));
+  const queue = entries.map(row => JSON.stringify(row) + "\n").join("");
+  const cursors = { version: 1, files: {}, hourly: {
+    buckets: Object.fromEntries(entries.map(r => [`${r.source}|${r.model}|${stamp}`, { totals: r }])),
+    groupQueued: {},
+  }};
+  const config = { machineId: "sample-local-identity", scanRoots: { codex: [], claude: [] },
+    deviceToken: "synthetic-token", legacy: { untouched: true } };
+  const file = name => path.join(tracker, name);
+  await fs.writeFile(file("config.json"), JSON.stringify(config));
+  await fs.writeFile(file("cursors.json"), JSON.stringify(cursors));
+  await fs.writeFile(file("queue.jsonl"), queue);
+  await fs.writeFile(file("session.queue.jsonl"), "old-sidecar\n");
+  const run = (...args) => spawnSync(process.execPath, [path.resolve(__dirname, "../bin/tracker.js"), "sync", ...args],
+    { env: { ...process.env, HOME: dir, USERPROFILE: dir, APPDATA: path.join(dir, "roaming"),
+      LOCALAPPDATA: path.join(dir, "local"), TOKENTRACKER_WSL_MODE: "native-only" },
+      timeout: 30000, encoding: "utf8" });
+  return { file, dir, run, queue, entries, config };
 }
 
-test("repairMimoClaudeMislabel: purges source=mimo from queue + state, keeps others, resets offset, idempotent", async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-mimo-repair-"));
-  try {
-    const queuePath = path.join(tmp, "queue.jsonl");
-    const queueStatePath = path.join(tmp, "queue.state.json");
-    const projectQueuePath = path.join(tmp, "project.queue.jsonl");
-    const projectQueueStatePath = path.join(tmp, "project.queue.state.json");
-
-    const H = "2026-06-22T10:00:00Z";
-    await fs.writeFile(
-      queuePath,
-      [
-        row("claude", "claude-opus-4-8", H, 100), // keep
-        row("mimo", "claude-opus-4-8", H, 999), // mislabeled — drop
-        row("mimo", "mimo-auto", H, 50), // also dropped (rebuilt fresh next sync)
-        row("codex", "gpt-5", H, 200), // keep
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    await fs.writeFile(
-      projectQueuePath,
-      [
-        JSON.stringify({ hour_start: H, source: "mimo", project: "p1", total_tokens: 999 }),
-        JSON.stringify({ hour_start: H, source: "claude", project: "p1", total_tokens: 100 }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    await fs.writeFile(queueStatePath, JSON.stringify({ offset: 4096 }) + "\n", "utf8");
-    await fs.writeFile(projectQueueStatePath, JSON.stringify({ offset: 2048 }) + "\n", "utf8");
-
-    const cursors = {
-      version: 1,
-      mimo: { messages: { "s|m": { lastTotals: {} } } },
-      hourly: {
-        version: 3,
-        buckets: {
-          [`mimo|claude-opus-4-8|${H}`]: { total_tokens: 999 },
-          [`mimo|mimo-auto|${H}`]: { total_tokens: 50 },
-          [`claude|claude-opus-4-8|${H}`]: { total_tokens: 100 },
-        },
-        groupQueued: { [`mimo|${H}`]: "k", [`claude|${H}`]: "k2" },
-      },
-      projectHourly: {
-        buckets: { [`p1|mimo|${H}`]: { total_tokens: 999 }, [`p1|claude|${H}`]: { total_tokens: 100 } },
-      },
-      migrations: {},
-    };
-
-    const changed = await repairMimoClaudeMislabel({
-      cursors,
-      queuePath,
-      queueStatePath,
-      projectQueuePath,
-      projectQueueStatePath,
-    });
-    assert.equal(changed, true);
-
-    // Queue: all source=mimo rows gone; claude + codex preserved.
-    const q = (await fs.readFile(queuePath, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
-    assert.deepEqual([...new Set(q.map((r) => r.source))].sort(), ["claude", "codex"]);
-    const pq = (await fs.readFile(projectQueuePath, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
-    assert.deepEqual([...new Set(pq.map((r) => r.source))], ["claude"]);
-
-    // Cursor state: mimo buckets cleared, others kept; cursors.mimo dropped.
-    assert.ok(!Object.keys(cursors.hourly.buckets).some((k) => k.startsWith("mimo|")));
-    assert.ok(cursors.hourly.buckets[`claude|claude-opus-4-8|${H}`]);
-    assert.ok(!Object.keys(cursors.hourly.groupQueued).some((k) => k.startsWith("mimo|")));
-    assert.ok(!Object.keys(cursors.projectHourly.buckets).some((k) => k.includes("|mimo|")));
-    assert.equal(cursors.mimo, undefined);
-
-    // Upload offsets reset for full replay.
-    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, 0);
-    assert.equal(JSON.parse(await fs.readFile(projectQueueStatePath, "utf8")).offset, 0);
-
-    // Backup of the main queue was written.
-    const files = await fs.readdir(tmp);
-    assert.ok(files.some((f) => f.startsWith("queue.jsonl.bak.")));
-
-    // Migration sentinel set with counts.
-    assert.equal(cursors.migrations.mimoClaudeMislabelRepair_2026_06.removedMain, 2);
-
-    // Idempotent: second run is a no-op.
-    const changed2 = await repairMimoClaudeMislabel({
-      cursors, queuePath, queueStatePath, projectQueuePath, projectQueueStatePath,
-    });
-    assert.equal(changed2, false);
-  } finally {
-    await fs.rm(tmp, { recursive: true, force: true });
+test("upgrade with missing Mimo, Codex, Claude, Cursor and other logs retains queue, settings and sidecar", async t => {
+  const { file, run, entries, config, queue } = await fixture(t);
+  for (const args of [[], ["--auto", "--background", "--all-local-sources"], []]) {
+    const sync = run(...args);
+    assert.equal(sync.status, 0, sync.stderr);
+    const after = (await fs.readFile(file("queue.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    assert.ok((await fs.readFile(file("queue.jsonl"), "utf8")).startsWith(queue));
+    for (const row of entries) assert.partialDeepStrictEqual(after.findLast(r => r.source === row.source), row);
+    assert.equal(await fs.readFile(file("session.queue.jsonl"), "utf8"), "old-sidecar\n");
+    assert.deepEqual(JSON.parse(await fs.readFile(file("config.json"))), config);
+    assert.doesNotMatch(sync.stdout + sync.stderr, /synthetic-token/);
   }
 });
 
-test("repairMimoClaudeMislabel: no mimo data → marks done without touching files", async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-mimo-repair-noop-"));
-  try {
-    const queuePath = path.join(tmp, "queue.jsonl");
-    await fs.writeFile(queuePath, row("claude", "claude-opus-4-8", "2026-06-22T10:00:00Z", 100) + "\n", "utf8");
-    const cursors = { version: 1, hourly: { buckets: {} }, migrations: {} };
-    const changed = await repairMimoClaudeMislabel({ cursors, queuePath, queueStatePath: path.join(tmp, "queue.state.json") });
-    assert.equal(changed, false);
-    assert.ok(cursors.migrations.mimoClaudeMislabelRepair_2026_06); // sentinel set
-    // Queue untouched (no backup created).
-    const files = await fs.readdir(tmp);
-    assert.ok(!files.some((f) => f.includes(".bak.")));
-  } finally {
-    await fs.rm(tmp, { recursive: true, force: true });
+for (const target of ["config.json", "cursors.json", "cursor-store-v2/manifest.json"]) {
+  test(`corrupt ${target} stops writes while the original ledger stays intact`, async t => {
+    const { file, run, queue } = await fixture(t);
+    await fs.mkdir(path.dirname(file(target)), { recursive: true });
+    await fs.writeFile(file(target), "{");
+    assert.equal(run().status, 1);
+    assert.equal(await fs.readFile(file(target), "utf8"), "{");
+    assert.equal(await fs.readFile(file("queue.jsonl"), "utf8"), queue);
+  });
+}
+
+test("all-local background scans include Prime Agent with no duplicate on restart", async t => {
+  const { file, run, dir } = await fixture(t);
+  const folder = path.join(dir, ".prime", "agent", "sessions");
+  await fs.mkdir(folder, { recursive: true });
+  const timestamp = "2026-11-02T00:03:00.000Z";
+  const events = [
+    { type:"session", id:"session-1", timestamp },
+    { type:"message", id:"synthetic", timestamp, message:{ role:"assistant", provider:"anthropic",
+      model:"claude-sonnet-4-6", timestamp:Date.parse(timestamp), usage:{ input:12, output:8, totalTokens:20 } } }
+  ];
+  await fs.writeFile(path.join(folder, "session.jsonl"), events.map(r => JSON.stringify(r)+"\n").join(""));
+  for (let i = 0; i < 2; i++) {
+    const sync = run("--auto", "--background", "--all-local-sources");
+    assert.equal(sync.status, 0, sync.stderr);
+    const rows = (await fs.readFile(file("queue.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    assert.deepEqual(rows.filter(r => r.source === "prime-agent-anthropic").map(r=>r.total_tokens), [20]);
+  }
+});
+
+test("a partial Codex rescan with new files cannot drop older queue-only hours or project history", async t => {
+  const { dir, file, run, entries } = await fixture(t);
+  const folder = path.join(dir, ".codex/sessions/2026/11/02");
+  await fs.mkdir(folder, { recursive:true });
+  const id = "88888888-8888-4888-8888-888888888888";
+  const timestamp = "2026-11-02T02:03:04.000Z";
+  const usage = { input_tokens:120, output_tokens:50, total_tokens:170 };
+  const logs = [
+    {type:"session_meta", timestamp, payload:{ id, originator:"codex_desktop" }},
+    {type:"turn_context", timestamp, payload:{model:"gpt-5"}},
+    {type:"event_msg", timestamp, payload:{type:"token_count",info:{last_token_usage:usage,total_token_usage:usage}}}
+  ].map(JSON.stringify).join("\n") + "\n";
+  await fs.writeFile(path.join(folder, "rollout-2026-11-02T02-03-04-" + id + ".jsonl"), logs);
+  const project = JSON.stringify({ ...entries.find(row => row.source === "claude"), project_key:"earlier-project" }) + "\n";
+  await fs.writeFile(file("project.queue.jsonl"), project);
+  for (let i = 0; i < 2; i++) {
+    const scan = run();
+    assert.equal(scan.status, 0, scan.stderr);
+    const rows = (await fs.readFile(file("queue.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    assert.partialDeepStrictEqual(rows.findLast(r => r.source === "codex" && r.hour_start.startsWith("2026-11-01")), entries[1]);
+    assert.equal(rows.findLast(r => r.source === "codex" && r.hour_start.startsWith("2026-11-02")).total_tokens, 170);
+    assert.ok((await fs.readFile(file("project.queue.jsonl"), "utf8")).startsWith(project));
   }
 });

@@ -44,6 +44,7 @@ function formatUpdatedAt(ts) {
 
 function buildSourceTooltip(rateSource, rateFetchedAt) {
   const source = copy(`settings.appearance.currency.rate_source.${rateSource}`);
+  if (!rateFetchedAt) return source;
   const updatedAt = formatUpdatedAt(rateFetchedAt);
   const when = updatedAt
     ? copy("settings.appearance.currency.rate_updated", { when: updatedAt })
@@ -109,7 +110,7 @@ function CurrencyHint({ currency, rate, rateSource, rateFetchedAt }) {
 export function AppearanceSection() {
   const { theme, setTheme } = useTheme();
   const { locale, setLocale } = useLocale();
-  const { currency, rate, rateSource, rateFetchedAt, setCurrency } = useCurrency();
+  const { currency, rate, rateSource, rateFetchedAt, setCurrency, setRate } = useCurrency();
   const {
     mode: tokenFormatMode,
     setMode: setTokenFormatMode,
@@ -143,6 +144,23 @@ export function AppearanceSection() {
         }
         control={<CurrencyDropdown currency={currency} setCurrency={setCurrency} />}
       />
+      {currency !== CURRENCY_USD && (
+        <SettingsRow
+          label={copy("local.rate", { currency })}
+          control={
+            <input type="number" min="0" step="any" key={currency} defaultValue={rate}
+              aria-label={copy("local.rate", { currency })}
+              className="w-32 rounded-md border border-oai-gray-200 bg-transparent px-3 py-1.5 text-sm dark:border-oai-gray-800"
+              onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+              onBlur={e => {
+                const next = e.target.valueAsNumber;
+                if (Number.isFinite(next) && next > 0) setRate(next);
+                else e.target.value = String(rate);
+              }}
+            />
+          }
+        />
+      )}
       <SettingsRow
         label={copy("settings.appearance.token_format.label")}
         hint={copy("settings.appearance.token_format.hint")}

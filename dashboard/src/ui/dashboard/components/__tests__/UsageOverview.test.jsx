@@ -18,94 +18,6 @@ vi.mock("../../../../hooks/useTheme.js", () => ({
 }));
 
 describe("UsageOverview", () => {
-  it("places the Cloud notice inside the usage card above the main number", () => {
-    render(<UsageOverview periods={[]} summaryLabel="Total tokens" summaryValue="42"
-      cloudNotice={<div role="status">{copy("cloud.notice.expired.title")}</div>} />);
-    const notice = screen.getByRole("status");
-    const label = screen.getByText("Total tokens");
-    expect(notice.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(notice.parentElement).toBe(label.parentElement.parentElement);
-  });
-  it("labels account-scope data on the usage card", () => {
-    render(
-      <UsageOverview
-        period="day"
-        periods={[]}
-        summaryLabel="Total"
-        summaryValue="0"
-        fleetData={[]}
-        from="2026-07-16"
-        to="2026-07-16"
-        accountView
-      />,
-    );
-
-    expect(screen.getByText(copy("usage.overview.scope_account"))).toBeVisible();
-    expect(screen.getByTitle(copy("usage.overview.scope_account_tip"))).toBeVisible();
-  });
-
-  it("keeps local-scope data unlabeled", () => {
-    render(
-      <UsageOverview
-        period="day"
-        periods={[]}
-        summaryLabel="Total"
-        summaryValue="0"
-        fleetData={[]}
-        from="2026-07-16"
-        to="2026-07-16"
-      />,
-    );
-
-    expect(screen.queryByText(copy("usage.overview.scope_account"))).toBeNull();
-  });
-
-  it("keeps the static badge when the scope switcher is unavailable", () => {
-    render(
-      <UsageOverview
-        period="day"
-        periods={[]}
-        summaryLabel="Total"
-        summaryValue="0"
-        fleetData={[]}
-        from="2026-07-16"
-        to="2026-07-16"
-        accountView
-      />,
-    );
-
-    expect(screen.queryByRole("group", { name: copy("usage.overview.scope_switch_aria") })).toBeNull();
-    expect(screen.getByTitle(copy("usage.overview.scope_account_tip"))).toBeVisible();
-  });
-
-  it("hides the segmented scope switcher when scopes fold into the device select", () => {
-    render(
-      <UsageOverview
-        period="day"
-        periods={[]}
-        summaryLabel="Total"
-        summaryValue="0"
-        fleetData={[]}
-        from="2026-07-16"
-        to="2026-07-16"
-        accountView
-        accountScopeSwitchable
-        deviceOptions={[
-          { value: "__scope:local__", label: copy("usage.overview.scope_local") },
-          { value: "d1", label: "MacBook" },
-          { value: "", label: copy("usage.overview.scope_account") },
-        ]}
-        selectedDevice=""
-        onDeviceChange={() => {}}
-      />,
-    );
-
-    expect(screen.queryByRole("group", { name: copy("usage.overview.scope_switch_aria") })).toBeNull();
-    // Badge is redundant when the select already lists Account-wide.
-    expect(screen.queryByTitle(copy("usage.overview.scope_account_tip"))).toBeNull();
-    expect(screen.getByLabelText(copy("usage.overview.scope_switch_aria"))).toBeVisible();
-  });
-
   it("closes stale session details when the local import ledger changes", async () => {
     const props = { period: "month", periods: [], summaryValue: "100", from: "2026-10-01", to: "2026-10-31",
       fleetData: [{ source: "codex", label: "CODEX", usage: 100, totalPercent: "100", usd: 0,
@@ -996,7 +908,6 @@ describe("UsageOverview", () => {
 
     expect(screen.getByText("Oct 1 — Oct 31")).toBeTruthy();
   });
-
 
   it("does not show a TRAE partial-cost notice on the usage overview", () => {
     render(

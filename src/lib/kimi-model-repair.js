@@ -65,11 +65,10 @@ async function writeJournal(file, journal) {
   } finally { await fs.rm(temp, { force: true }); }
 }
 
-// Caller holds sync.lock and commits cursors after this returns, before upload.
-// Only append to queue.jsonl; the caller compacts its pending suffix with
-// minPendingBytes:0 after cursor commit, preserving uploaded bytes and offset.
+// A repair only appends corrections. Protect the complete original ledger
+// against changes between preparation and replay after interruption.
 // Parsers are injected to keep rollout.js independent of its migration helper.
-async function repairKimiModelAttribution({ cursors, queuePath, queueStatePath, legacyFiles = [], officialFiles = [], parseLegacy, parseOfficial, env = process.env }) {
+async function repairKimiModelAttribution({ cursors, queuePath, legacyFiles = [], officialFiles = [], parseLegacy, parseOfficial, env = process.env }) {
   const journalPath = `${queuePath}.kimi-model-repair.json`;
   const migrations = cursors.migrations || {};
   const applied = migrations[KIMI_MODEL_REPAIR_KEY];
@@ -124,28 +123,25 @@ async function repairKimiModelAttribution({ cursors, queuePath, queueStatePath, 
     if (!sameTotals(live, corrected)) return { repaired: false, pendingCompaction: false, deferred: "totals-not-conserved" };
     const currentQueue = await readBytes(queuePath);
     if (!currentQueue.equals(rawQueue)) return { repaired: false, pendingCompaction: false, deferred: "queue-changed" };
-    const state = await readJson(queueStatePath) || {};
-    const offset = Number(state.offset || 0);
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset > rawQueue.length || (offset > 0 && rawQueue[offset - 1] !== 10)) {
-      return { repaired: false, pendingCompaction: false, deferred: "invalid-upload-offset" };
-    }
     const corrections = [];
     for (const [key, old] of live) {
       if (!corrected.has(key)) corrections.push({ source: "kimi", model: old.model, hour_start: old.hour_start,
         ...Object.fromEntries(TOKEN_FIELDS.map((field) => [field, 0])), billable_total_tokens: 0, conversation_count: 0 });
     }
     for (const [key, row] of corrected) if (!sameSnapshot(live.get(key), row)) corrections.push(row);
-    journal = { version: 1, uploadedOffset: offset, uploadedPrefixSha256: digest(rawQueue.subarray(0, offset)),
+    journal = { version: 2, originalBytes: rawQueue.length, originalSha256: digest(rawQueue),
       rows: corrections, kimi: rebuilt.kimi || {}, kimiCode: rebuilt.kimiCode || {}, hourly: rebuilt.hourly,
       preparedAt: new Date().toISOString() };
     await writeJournal(journalPath, journal);
   }
   const rawQueue = await readBytes(queuePath);
-  const state = await readJson(queueStatePath) || {};
-  if (journal.version !== 1 || !Number.isSafeInteger(journal.uploadedOffset) || journal.uploadedOffset < 0
-    || rawQueue.length < journal.uploadedOffset || Number(state.offset || 0) < journal.uploadedOffset
-    || digest(rawQueue.subarray(0, journal.uploadedOffset)) !== journal.uploadedPrefixSha256) {
-    return { repaired: false, pendingCompaction: false, deferred: "uploaded-prefix-changed" };
+  // Accept an interrupted migration written by the old client, validating
+  // only the original prefix digest it recorded. Never modify the old state.
+  const bytes = journal.version === 1 ? journal.uploadedOffset : journal.originalBytes;
+  const checksum = journal.version === 1 ? journal.uploadedPrefixSha256 : journal.originalSha256;
+  if (![1, 2].includes(journal.version) || !Number.isSafeInteger(bytes) || bytes < 0 ||
+      bytes > rawQueue.length || digest(rawQueue.subarray(0, bytes)) !== checksum) {
+    return { repaired: false, pendingCompaction: false, deferred: "queue-prefix-changed" };
   }
   if (journal.rows.length) {
     // A prior append can have stopped halfway through a JSON line. Preserve

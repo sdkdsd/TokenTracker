@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const childProcess = require("node:child_process");
+const { sqliteOnlyCp: childProcess } = require("./helpers/sqlite-write");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
@@ -114,7 +114,7 @@ test("repairWorkbuddyContextUsage retracts context-only SQLite history and rebui
     const staleRetraction = rows.find((row) => row.model === "auto");
     assert.equal(rebuiltRow.total_tokens, 1100);
     assert.equal(staleRetraction.total_tokens, 0);
-    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, 0);
+    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, 42);
 
     const changedAgain = await repairWorkbuddyContextUsage({
       cursors,

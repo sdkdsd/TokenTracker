@@ -2,11 +2,53 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 
-const { readJson } = require("./fs");
-const { readCursorConnection, normalizeCursorSubject } = require("./cursor-login");
 const { readSqliteFirstValue } = require("./sqlite-reader");
 
 // ── Path resolution ──
+
+function cursorSessionPath({ home = os.homedir(), trackerDir } = {}) {
+  return path.join(trackerDir || path.join(home, ".tokentracker", "tracker"), "cursor-session.json");
+}
+
+function normalizeCursorSubject(subject) {
+  if (typeof subject !== "string") return null;
+  const native = subject.match(/\|(user_[A-Za-z0-9_]+)$/);
+  if (native) return native[1];
+  return /^(google-oauth2|github|oidc|auth0)\|[^|\s;]+$/.test(subject) ? subject : null;
+}
+
+function cursorAuthFromToken(accessToken, nowMs = Date.now()) {
+  if (typeof accessToken !== "string" || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(accessToken)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(accessToken.split(".")[1], "base64url").toString());
+    const userId = normalizeCursorSubject(payload.sub);
+    if (!userId || !Number.isFinite(payload.exp) || payload.exp * 1000 <= nowMs + 60_000) return null;
+    return {
+      accessToken,
+      userId,
+      cookie: `WorkosCursorSessionToken=${userId}%3A%3A${accessToken}`,
+      expiresAt: new Date(payload.exp * 1000).toISOString(),
+      source: "browser",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readCursorConnection(options = {}) {
+  let raw;
+  try {
+    raw = fs.readFileSync(cursorSessionPath(options), "utf8");
+  } catch (error) {
+    return { status: error.code === "ENOENT" ? "disconnected" : "expired" };
+  }
+  try {
+    const auth = cursorAuthFromToken(JSON.parse(raw).accessToken);
+    return auth ? { status: "connected", auth } : { status: "expired" };
+  } catch {
+    return { status: "expired" };
+  }
+}
 
 function resolveCursorPaths({ home, platform = process.platform, env = process.env } = {}) {
   const h = home || os.homedir();
@@ -140,11 +182,6 @@ function extractUserIdFromJwt(jwt) {
 // ── API client ──
 
 const CURSOR_CSV_URL = "https://cursor.com/api/dashboard/export-usage-events-csv?strategy=tokens";
-const CURSOR_SUMMARY_URL = "https://cursor.com/api/usage-summary";
-const CURSOR_RPC_ORIGIN = "https://api2.cursor.sh";
-const CURSOR_SAND_ACCESS_URL = `${CURSOR_RPC_ORIGIN}/aiserver.v1.DashboardService/GetSandAccessStatus`;
-const CURSOR_SAND_USAGE_URL = `${CURSOR_RPC_ORIGIN}/aiserver.v1.DashboardService/GetSandUsageStatus`;
-const CURSOR_RPC_MAX_RESPONSE_BYTES = 64 * 1024;
 const CURSOR_SOURCE_SCOPE = "account";
 
 function isCursorFetchTimeout(err) {
@@ -214,195 +251,6 @@ function fetchCursorUsageCsv({ cookie, timeoutMs = 90000, fetchImpl = fetch }) {
     }
     return res.text();
   }).catch(remapCursorFetchTimeout);
-}
-
-/**
- * Fetch Cursor usage summary JSON.
- * Returns parsed JSON body or throws on error.
- */
-function fetchCursorUsageSummary({ cookie, timeoutMs = 30000, fetchImpl = fetch }) {
-  return fetchImpl(CURSOR_SUMMARY_URL, {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-      Cookie: cookie,
-      Referer: "https://www.cursor.com/settings",
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    },
-    redirect: "follow",
-    signal: AbortSignal.timeout(timeoutMs),
-  }).then(async (res) => {
-    if (res.status === 401 || res.status === 403) {
-      const error = new Error("Cursor session expired — re-login in Cursor to refresh");
-      error.code = "AUTH_EXPIRED";
-      throw error;
-    }
-    if (!res.ok) {
-      throw new Error(`Cursor API returned ${res.status}`);
-    }
-    return res.json();
-  });
-}
-
-function readProtoVarint(buffer, offset) {
-  let value = 0n;
-  let shift = 0n;
-  for (let i = offset; i < buffer.length && i < offset + 10; i += 1) {
-    const byte = buffer[i];
-    value |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value, offset: i + 1 };
-    shift += 7n;
-  }
-  throw new Error("Cursor API returned malformed protobuf");
-}
-
-function readProtoFields(input) {
-  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input);
-  const fields = [];
-  let offset = 0;
-  while (offset < buffer.length) {
-    const tag = readProtoVarint(buffer, offset);
-    offset = tag.offset;
-    const fieldNumber = Number(tag.value >> 3n);
-    const wireType = Number(tag.value & 0x07n);
-    if (!Number.isInteger(fieldNumber) || fieldNumber <= 0) {
-      throw new Error("Cursor API returned malformed protobuf");
-    }
-    if (wireType === 0) {
-      const decoded = readProtoVarint(buffer, offset);
-      fields.push({ fieldNumber, wireType, value: decoded.value });
-      offset = decoded.offset;
-    } else if (wireType === 1) {
-      if (offset + 8 > buffer.length) throw new Error("Cursor API returned malformed protobuf");
-      fields.push({ fieldNumber, wireType, value: buffer.subarray(offset, offset + 8) });
-      offset += 8;
-    } else if (wireType === 2) {
-      const decodedLength = readProtoVarint(buffer, offset);
-      offset = decodedLength.offset;
-      const length = Number(decodedLength.value);
-      if (!Number.isSafeInteger(length) || length < 0 || offset + length > buffer.length) {
-        throw new Error("Cursor API returned malformed protobuf");
-      }
-      fields.push({ fieldNumber, wireType, value: buffer.subarray(offset, offset + length) });
-      offset += length;
-    } else if (wireType === 5) {
-      if (offset + 4 > buffer.length) throw new Error("Cursor API returned malformed protobuf");
-      fields.push({ fieldNumber, wireType, value: buffer.subarray(offset, offset + 4) });
-      offset += 4;
-    } else {
-      throw new Error("Cursor API returned unsupported protobuf wire type");
-    }
-  }
-  return fields;
-}
-
-function protoTimestampToIso(input) {
-  let seconds = null;
-  let nanos = 0n;
-  for (const field of readProtoFields(input)) {
-    if (field.fieldNumber === 1 && field.wireType === 0) seconds = field.value;
-    if (field.fieldNumber === 2 && field.wireType === 0) nanos = field.value;
-  }
-  if (seconds === null || nanos < 0n || nanos > 999_999_999n) return null;
-  const milliseconds = Number(seconds) * 1000 + Number(nanos) / 1_000_000;
-  if (!Number.isFinite(milliseconds)) return null;
-  try {
-    return new Date(milliseconds).toISOString();
-  } catch {
-    return null;
-  }
-}
-
-function decodeCursorSandAccessStatus(input) {
-  let state = 0;
-  let blockReason = 0;
-  for (const field of readProtoFields(input)) {
-    if (field.fieldNumber === 1 && field.wireType === 0) state = Number(field.value);
-    if (field.fieldNumber === 3 && field.wireType === 0) blockReason = Number(field.value);
-  }
-  return { state, blockReason, granted: state === 1 };
-}
-
-function decodeCursorSandUsageStatus(input) {
-  const result = {
-    currentPeriodStart: null,
-    nextResetAt: null,
-    usagePercent: null,
-    includedLimitZero: false,
-    availableBankedResetCount: 0,
-    usesPooledEnterpriseAllowance: false,
-    hasAvailableUsage: false,
-    hasNonZeroIncludedLimit: false,
-  };
-  for (const field of readProtoFields(input)) {
-    if (field.fieldNumber === 1 && field.wireType === 2) {
-      result.currentPeriodStart = protoTimestampToIso(field.value);
-    } else if (field.fieldNumber === 2 && field.wireType === 2) {
-      result.nextResetAt = protoTimestampToIso(field.value);
-    } else if (field.fieldNumber === 3 && field.wireType === 1) {
-      result.usagePercent = field.value.readDoubleLE(0);
-    } else if (field.fieldNumber === 4 && field.wireType === 0) {
-      result.includedLimitZero = field.value !== 0n;
-    } else if (field.fieldNumber === 5 && field.wireType === 0) {
-      result.availableBankedResetCount = Number(field.value);
-    } else if (field.fieldNumber === 6 && field.wireType === 0) {
-      result.usesPooledEnterpriseAllowance = field.value !== 0n;
-    } else if (field.fieldNumber === 7 && field.wireType === 0) {
-      result.hasAvailableUsage = field.value !== 0n;
-    } else if (field.fieldNumber === 8 && field.wireType === 0) {
-      result.hasNonZeroIncludedLimit = field.value !== 0n;
-    }
-  }
-  if (!Number.isFinite(result.usagePercent)) result.usagePercent = null;
-  return result;
-}
-
-async function fetchCursorProtoRpc({ url, accessToken, timeoutMs = 15000, fetchImpl = fetch }) {
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/proto",
-      "Connect-Protocol-Version": "1",
-    },
-    body: Buffer.alloc(0),
-    redirect: "error",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (res.status === 401 || res.status === 403) {
-    throw new Error("Cursor session expired — re-login in Cursor to refresh");
-  }
-  if (res.status !== 200) throw new Error(`Cursor API returned ${res.status}`);
-  const contentType = String(res.headers?.get?.("content-type") || "").toLowerCase();
-  if (!contentType.startsWith("application/proto")) {
-    throw new Error("Cursor API returned an unexpected response type");
-  }
-  const body = Buffer.from(await res.arrayBuffer());
-  if (body.length > CURSOR_RPC_MAX_RESPONSE_BYTES) {
-    throw new Error("Cursor API returned an oversized response");
-  }
-  return body;
-}
-
-async function fetchCursorSandAccessStatus({ accessToken, timeoutMs, fetchImpl = fetch }) {
-  const body = await fetchCursorProtoRpc({
-    url: CURSOR_SAND_ACCESS_URL,
-    accessToken,
-    timeoutMs,
-    fetchImpl,
-  });
-  return decodeCursorSandAccessStatus(body);
-}
-
-async function fetchCursorSandUsageStatus({ accessToken, timeoutMs, fetchImpl = fetch }) {
-  const body = await fetchCursorProtoRpc({
-    url: CURSOR_SAND_USAGE_URL,
-    accessToken,
-    timeoutMs,
-    fetchImpl,
-  });
-  return decodeCursorSandUsageStatus(body);
 }
 
 function fetchUrlRaw({ urlStr, cookie, timeoutMs = 30000, fetchImpl = fetch }) {
@@ -602,11 +450,6 @@ module.exports = {
   extractCursorAuth,
   extractCursorSessionToken,
   fetchCursorUsageCsv,
-  fetchCursorUsageSummary,
-  decodeCursorSandAccessStatus,
-  decodeCursorSandUsageStatus,
-  fetchCursorSandAccessStatus,
-  fetchCursorSandUsageStatus,
   parseCursorCsv,
   isCursorBillableKind,
   normalizeCursorUsage,

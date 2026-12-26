@@ -18,6 +18,7 @@
  */
 "use strict";
 
+const { summarizeGenerationSpeed } = require("../src/lib/session-analytics");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -56,10 +57,7 @@ async function readRows(dshHome) {
 }
 
 async function zstdCompress(data) {
-  if (typeof zlib.zstdCompressSync === "function") {
-    return zlib.zstdCompressSync(data);
-  }
-  return Buffer.from(await require("@mongodb-js/zstd").compress(data));
+  return zlib.zstdCompressSync(data);
 }
 
 function fixture(t) {
@@ -248,6 +246,13 @@ test("DSH performance uses step boundaries, packed first deltas and once-counted
   const rows = await readRows(dshHome);
   const row = rows.find((item) => item.session_id === PARENT_ID);
   assert.equal(row.performance.estimated_request_count, 2);
+  const speeds = summarizeGenerationSpeed(rows).rows;
+  const pro = speeds.find((r) => r.model === "deepseek-v4-pro");
+  assert.equal(pro.kind, "end_to_end");
+  assert.equal(pro.tokens_per_second, 30);
+  assert.equal(pro.output_tokens, 300);
+  assert.equal(speeds.find((r) => r.model === "deepseek-v4-flash").tokens_per_second, 100);
+  assert.equal(speeds.reduce((sum, r) => sum + r.sample_count, 0), 2);
   assert.equal(row.performance.estimated_output_tokens, 700);
   assert.equal(row.performance.estimated_duration_ms, 14000);
   assert.equal(row.performance.estimated_tokens_per_second, 50);
@@ -412,7 +417,7 @@ test("a v29 sidecar that counted a failed v1 retry is rebuilt without force", as
   const sidecar = resolveSessionSidecarPath(home);
   const metaPath = sidecar + ".meta.json";
   const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-  assert.equal(meta.version, 32);
+  assert.equal(meta.version, 33);
   meta.version = 29;
   const stale = {
     ...fresh[0],
@@ -436,7 +441,7 @@ test("a v29 sidecar that counted a failed v1 retry is rebuilt without force", as
   assert.equal(warm[0].performance.estimated_request_count, 0);
   assert.equal(warm[0].performance.estimated_tokens_per_second, null);
   assert.equal(warm[0].tokens.total_tokens, 400);
-  assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).version, 32);
+  assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).version, 33);
 });
 
 test("a seeded fork is attributed to the transcript that created each message", async (t) => {

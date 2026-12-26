@@ -8,8 +8,6 @@ const { backendFromUrl, captureClaudeBackend, readCustomBackend } = require("../
 const { parseClaudeIncremental } = require("../src/lib/rollout");
 const { computeRowCost, getModelPricingInfo } = require("../src/lib/pricing");
 const { scanClaudeSession } = require("../src/lib/session-analytics");
-const { buildNotifyHandler } = require("../src/commands/init");
-const { getUsageLimits, resetUsageLimitsCache } = require("../src/lib/usage-limits");
 
 function fixtureStat(file) {
   const fd = fs.openSync(file, "r");
@@ -245,40 +243,6 @@ test("late Stop, current environment and resumed sessions never relabel earlier 
   assert.deepEqual(session.model_usage[0].backend_usage.map((p) => p.backend), ["unknown", "anthropic"]);
 });
 
-test("generated notify captures before throttle and stores only sanitized identity", (t) => {
-  const f = fixture(t);
-  const notify = path.join(f.home, "notify.cjs");
-  fs.writeFileSync(notify, buildNotifyHandler({ trackerDir: f.trackerDir }));
-  fs.writeFileSync(path.join(f.trackerDir, "sync.throttle"), String(Date.now() + 3600000));
-  const result = cp.spawnSync(process.execPath, [notify, "--source=claude"], {
-    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: f.file, prompt: "not-for-storage" }),
-    env: { ...process.env, ANTHROPIC_BASE_URL: B, ANTHROPIC_AUTH_TOKEN: "never-read-me" }, timeout: 5000,
-  });
-  assert.equal(result.status, 0, result.stderr.toString());
-  assert.deepEqual(readCustomBackend({ home: f.home, env: {} }), { backend: "custom", backend_origin: originB });
-});
-
-test("limits expose a custom backend without OAuth and do not request Anthropic quotas", async (t) => {
-  const f = fixture(t);
-  f.hook("SessionStart", B);
-  resetUsageLimitsCache();
-  t.after(resetUsageLimitsCache);
-  const result = await getUsageLimits({ home: f.home, platform: "linux", providerTimeoutMs: 50,
-    securityRunner: () => ({ status: 1, stdout: "" }), commandRunner: () => ({ status: 1, stdout: "" }),
-    fetchImpl: async (url) => {
-      const href = typeof url === "string" ? url : String(url?.url ?? url);
-      let host = "";
-      try { host = new URL(href).hostname; } catch { host = ""; }
-      assert.notEqual(host, "api.anthropic.com");
-      throw new Error("offline");
-    },
-  });
-  assert.equal(result.claude.configured, true);
-  assert.equal(result.claude.limits_status, "not_applicable");
-  assert.equal(result.claude.cost_status, "unknown");
-  assert.equal(result.claude.five_hour, undefined);
-});
-
 test("current config only affects limits; a pre-existing queue snapshot stays byte-identical", async (t) => {
   const f = fixture(t);
   f.turn(); await f.sync();
@@ -299,24 +263,6 @@ test("current config only affects limits; a pre-existing queue snapshot stays by
   assert.equal(newRow.backend_usage[0].total_tokens, 110);
   assert.equal(newRow.total_tokens, 220);
   assert.equal(computeRowCost(newRow), oldCost);
-});
-
-test("SessionStart joins existing usage hooks and uninstall preserves foreign commands", async (t) => {
-  const f = fixture(t);
-  const { upsertClaudeUsageHooks, removeClaudeUsageHooks, areClaudeUsageHooksConfigured } = require("../src/lib/claude-config");
-  const settingsPath = path.join(f.home, "settings.json");
-  const hookCommand = `node ${path.join(f.home, ".tokentracker/bin/notify.cjs")} --source=claude`;
-  fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo foreign" }] }] } }));
-  await upsertClaudeUsageHooks({ settingsPath, hookCommand });
-  assert.equal(await areClaudeUsageHooksConfigured({ settingsPath, hookCommand }), true);
-  const installed = JSON.parse(fs.readFileSync(settingsPath));
-  for (const event of ["SessionStart", "Stop", "SessionEnd"]) {
-    assert.ok(JSON.stringify(installed.hooks[event]).includes("notify.cjs"));
-  }
-  await removeClaudeUsageHooks({ settingsPath, hookCommand });
-  const removed = fs.readFileSync(settingsPath, "utf8");
-  assert.ok(removed.includes("echo foreign"));
-  assert.ok(!removed.includes("notify.cjs"));
 });
 
 test("concurrent resolvers agree on the first persisted decision even after a late hook", (t) => {
@@ -415,40 +361,6 @@ test("session scan preserves queue-only historical prefix before and after sync"
   assert.equal(mixed.model_usage[0].backend_usage[0].total_tokens, 110);
   assert.equal(computeRowCost(f.rows().at(-1)), old.cost_usd);
 });
-
-for (const cacheMode of ["live", "disk", "memory"]) {
-  test(`custom endpoint overrides OAuth and ${cacheMode} Anthropic limits`, async (t) => {
-    const f = fixture(t);
-    const claudeDir = path.join(f.home, ".claude");
-    fs.mkdirSync(claudeDir, { recursive: true });
-    fs.writeFileSync(path.join(claudeDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "test-oauth" } }));
-    resetUsageLimitsCache(); t.after(resetUsageLimitsCache);
-    let anthropicRequests = 0;
-    const options = { home: f.home, env: {}, platform: "linux", providerTimeoutMs: 50,
-      securityRunner: () => ({ status: 1, stdout: "" }), commandRunner: () => ({ status: 1, stdout: "" }),
-      fetchImpl: async (url) => {
-        if (new URL(url).hostname === "api.anthropic.com") {
-          anthropicRequests++;
-          return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: 25 }, seven_day: { utilization: 50 } }) };
-        }
-        throw new Error("offline");
-      } };
-    if (cacheMode !== "live") {
-      const initial = await getUsageLimits(options);
-      assert.equal(initial.claude.five_hour.utilization, 25);
-      assert.equal(anthropicRequests, 1);
-      if (cacheMode === "disk") resetUsageLimitsCache();
-    }
-    fs.writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: B } }));
-    const before = anthropicRequests;
-    const custom = await getUsageLimits(options);
-    assert.equal(anthropicRequests, before);
-    assert.equal(custom.claude.limits_status, "not_applicable");
-    assert.equal(custom.claude.backend_origin, originB);
-    assert.equal(custom.claude.five_hour, undefined);
-    assert.equal(custom.claude.service_status, undefined);
-  });
-}
 
 for (const missingMirror of [false, true]) {
 test(`sync-first upgrade preserves exact matched cross-root history (missing=${missingMirror})`, async (t) => {

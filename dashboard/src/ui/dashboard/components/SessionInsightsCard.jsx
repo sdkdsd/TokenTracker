@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useMemo, useState } from "react";
 import { Card } from "../../components";
-import { LeaderboardTableScroll } from "../../../components/LeaderboardTableScroll.jsx";
+import { TableScroll } from "../../../components/TableScroll.jsx";
 import { copy } from "../../../lib/copy";
 import { getContextHealth, getSessionInsights } from "../../../lib/api";
 import { useSessionEfficiencyPref } from "../../../hooks/use-session-efficiency-pref.js";
@@ -149,7 +149,7 @@ export function SessionInsightsCard({ from, to }) {
       </div>
 
       {Boolean(models.length) && (
-        <LeaderboardTableScroll wrapperClassName="w-full" label={copy("sessions.card.scroll")}>
+        <TableScroll wrapperClassName="w-full" label={copy("sessions.card.scroll")}>
           <table className="w-full text-xs">
             <thead className="text-[10px] uppercase tracking-wide text-oai-gray-400">
               <tr>
@@ -175,7 +175,7 @@ export function SessionInsightsCard({ from, to }) {
               ))}
             </tbody>
           </table>
-        </LeaderboardTableScroll>
+        </TableScroll>
       )}
 
       {state.context ? (

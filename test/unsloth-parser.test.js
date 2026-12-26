@@ -324,7 +324,7 @@ sqliteTest("Unsloth supports older databases without API usage events", async ()
   }
 });
 
-sqliteTest("sync and status commands expose the Unsloth Studio integration", () => {
+sqliteTest("sync command collects the Unsloth Studio integration", () => {
   const { dir, dbPath } = createUnslothDb();
   try {
     const metadata = JSON.stringify({
@@ -390,16 +390,6 @@ sqliteTest("sync and status commands expose the Unsloth Studio integration", () 
       "third sync must not change the Unsloth cursor state",
     );
 
-    const status = cp.spawnSync(process.execPath, [TRACKER, "status", "--json"], {
-      env,
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-    assert.equal(status.status, 0, `status failed: ${status.stderr || status.stdout}`);
-    assert.deepEqual(JSON.parse(status.stdout).providers.unsloth, {
-      installed: true,
-      detail: dbPath,
-    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

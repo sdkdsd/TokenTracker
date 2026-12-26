@@ -7,7 +7,6 @@ using System.Net.Sockets;
 namespace TokenTrackerWin;
 
 /// <summary>
-/// Windows counterpart of <c>TokenTrackerBar/Services/ServerManager.swift</c>.
 /// Resolves a Node runtime + the tracker CLI entry, then launches
 /// <c>tracker serve --port P</c> on a port this process picked as free, and
 /// keeps a lightweight health-check loop running.
@@ -19,12 +18,9 @@ namespace TokenTrackerWin;
 /// wouldn't know which port it landed on. Pre-selecting a free loopback port
 /// and passing it explicitly keeps the URL deterministic.
 ///
-/// Runtime resolution (mirrors the macOS "embedded first, dev fallback" logic):
-///   1. Embedded runtime bundled next to the exe (EmbeddedServer\node.exe + tokentracker\bin\tracker.js).
-///   2. Dev override via env vars TOKENTRACKER_NODE / TOKENTRACKER_ENTRY (local self-test against the repo).
-///   3. Dev auto-detect: walk up from the build output and use the repo's bin\tracker.js.
+/// Release builds accept only the runtime next to this executable.
 /// </summary>
-internal sealed class ServerManager : IDisposable
+internal sealed class ServerManager(string? installDirectory = null) : IDisposable
 {
     public enum ServerStatus { Idle, Starting, Running, Failed }
 
@@ -38,9 +34,7 @@ internal sealed class ServerManager : IDisposable
     public string BaseUrl => $"http://127.0.0.1:{Port}";
 
     private Process? _serverProcess;
-    private Process? _syncProcess;
-    private CancellationTokenSource? _backgroundSyncCts;
-    private bool _syncInFlight;
+    private CancellationTokenSource? _syncCts;
     private readonly object _syncLock = new();
     private readonly SemaphoreSlim _serverGate = new(1, 1);
     private readonly object _restartLock = new();
@@ -60,28 +54,12 @@ internal sealed class ServerManager : IDisposable
     // the health check routed through the proxy, which can't reach the local server — the
     // app then thinks startup failed even though the server is up. UseProxy=false = direct.
     private static readonly HttpClient Http =
-        new(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) };
+        new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(3) };
 
-    // The local API owns its configured network timeouts (which may be
-    // unbounded) and answers a sync request within its 120s wait window (the
-    // sync child itself keeps running to completion). Do not impose a finite
-    // native timeout that could release the single-flight slot while the
-    // server is still publishing; shutdown cancels this request and kills the
-    // server/child process instead.
+    // Loopback scans can run for minutes. Cancel on shutdown or a stalled connection.
     private static readonly HttpClient LocalSyncHttp =
-        new(new HttpClientHandler { UseProxy = false }) { Timeout = Timeout.InfiniteTimeSpan };
-
-    // An unbounded client timeout still needs a ceiling on the single-flight
-    // slot.  A loopback read can hang forever when the socket dies without an
-    // RST -- a suspended laptop overnight is the common case -- and the slot is
-    // only released in RunBackgroundSyncAsync's finally.  While it is held,
-    // TriggerBackgroundSync returns at the _syncInFlight guard and StartDirectSync
-    // returns at the _backgroundSyncCts guard, so the timer AND the "Sync Now"
-    // menu item both become silent no-ops until the app is restarted, even
-    // though `tracker sync` in a terminal still works.  Cancel well above the
-    // local API's own 120s response window so a slow but live publish is
-    // never cut short.
-    private static readonly TimeSpan BackgroundSyncDeadline = TimeSpan.FromMinutes(5);
+        new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly TimeSpan SyncDeadline = TimeSpan.FromMinutes(5);
 
     /// <summary>Raised on the thread-pool when the running state flips. UI must marshal to the UI thread.</summary>
     public event Action<ServerStatus>? StatusChanged;
@@ -141,16 +119,14 @@ internal sealed class ServerManager : IDisposable
     {
         if (_stopping) return;
 
-        var runtime = FindEmbeddedServer() ?? FindDevServer() ?? FindRepoDevServer();
+        var runtime = FindEmbeddedServer();
         if (runtime is null)
         {
-            Fail("No embedded server bundle found and no Node CLI available. "
-                 + "Run scripts\\bundle-node.ps1, or set TOKENTRACKER_NODE / TOKENTRACKER_ENTRY for dev.");
+            Fail("Missing EmbeddedServer. Extract the complete Windows package.");
             RequestRestart("runtime unavailable");
             return;
         }
 
-        Log($"runtime node={runtime.Value.NodePath} entry={runtime.Value.EntryPath}");
         StopServerProcessOnly();
         // StopServer can win while runtime discovery was in progress.  Do not
         // allocate a port or launch a child after the owner has begun closing.
@@ -203,137 +179,54 @@ internal sealed class ServerManager : IDisposable
         RequestRestart("startup timeout");
     }
 
-    /// <summary>Run a one-shot `tracker sync` against the resolved runtime.</summary>
-    public void TriggerSync()
+    public void TriggerStartupScan()
     {
-        StartDirectSync();
+        // A redirected profile may live on a slow volume. Do not delay
+        // showing the existing summary or starting the WebView.
+        _ = Task.Run(() =>
+        {
+            var profile = Environment.GetEnvironmentVariable("USERPROFILE")
+                ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            RequestSync(background: !StartupScan.NeedsFullScan(profile));
+        });
     }
 
-    /// <summary>Run a quiet, non-overlapping background sync for live tray totals.</summary>
-    public void TriggerBackgroundSync()
+    public void TriggerSync() => RequestSync(background: false);
+    public void TriggerBackgroundSync() => RequestSync(background: true);
+
+    // Both manual and timed requests use the managed service so session caches
+    // are invalidated by the same operation that updates the local usage ledger.
+    private void RequestSync(bool background)
     {
         CancellationTokenSource cts;
         lock (_syncLock)
         {
-            if (_stopping || Status != ServerStatus.Running || _syncInFlight) return;
-
-            cts = new CancellationTokenSource();
-            cts.CancelAfter(BackgroundSyncDeadline);
-            _backgroundSyncCts = cts;
-            _syncInFlight = true;
-            RaiseSyncStarted();
+            if (_stopping || Status != ServerStatus.Running || _syncCts != null) return;
+            cts = _syncCts = new CancellationTokenSource(SyncDeadline);
         }
-
-        // Keep the timer/UI thread free while the local API runs the sync child.
-        _ = RunBackgroundSyncAsync(cts);
+        RaiseSyncStarted();
+        _ = RunSyncAsync(cts, background);
     }
 
-    private bool StartDirectSync()
-    {
-        var runtime = FindEmbeddedServer() ?? FindDevServer() ?? FindRepoDevServer();
-        if (runtime is null) return false;
-
-        lock (_syncLock)
-        {
-            // A process callback disposes the handle as soon as it exits.  Reading
-            // HasExited through a property pattern can therefore throw in this
-            // critical section and leave a stale sync slot behind.  Treat a
-            // disposed/exited instance as idle and clear it before starting the
-            // replacement.
-            if (_stopping || _backgroundSyncCts is not null) return false;
-            if (_syncProcess is { } existing)
-            {
-                if (IsProcessAlive(existing)) return false;
-                _syncProcess = null;
-                _syncInFlight = false;
-                try { existing.Dispose(); } catch { }
-            }
-            if (_syncInFlight) return false;
-
-            var args = new[] { "sync" };
-            var proc = StartTrackerProcess(
-                runtime.Value.NodePath, runtime.Value.EntryPath,
-                false, args);
-            if (proc is null) return false;
-
-            _syncInFlight = true;
-            _syncProcess = proc;
-            // Attach the handler before enabling events.  A short-lived sync can
-            // exit between Process.Start and EnableRaisingEvents; subscribing
-            // afterwards loses the only cleanup notification and blocks every
-            // later refresh behind a permanently "running" process.
-            proc.Exited += (_, _) => OnSyncProcessExited(proc);
-            try
-            {
-                proc.EnableRaisingEvents = true;
-            }
-            catch
-            {
-                // If event registration itself fails, do not leave the process
-                // occupying the single-flight slot or leak the child.
-                if (ReferenceEquals(_syncProcess, proc))
-                {
-                    _syncProcess = null;
-                    _syncInFlight = false;
-                }
-                try { proc.Kill(entireProcessTree: true); } catch { }
-                try { proc.Dispose(); } catch { }
-                return false;
-            }
-            RaiseSyncStarted();
-            return true;
-        }
-    }
-
-    private void OnSyncProcessExited(Process process)
-    {
-        try { Log($"sync process exited code={process.ExitCode}"); }
-        catch { /* process may already be disposed */ }
-
-        bool wasCurrent;
-        lock (_syncLock)
-        {
-            wasCurrent = ReferenceEquals(_syncProcess, process);
-            if (wasCurrent)
-            {
-                _syncProcess = null;
-                _syncInFlight = false;
-            }
-        }
-        try { process.Dispose(); } catch { }
-        // EnableRaisingEvents may report an already-exited process immediately,
-        // and a defensive manual cleanup can race that callback.  Only the
-        // callback that owns the slot emits one completion notification.
-        if (wasCurrent) RaiseSyncCompleted();
-    }
-
-    private async Task RunBackgroundSyncAsync(CancellationTokenSource cts)
+    private async Task RunSyncAsync(CancellationTokenSource cts, bool background)
     {
         try
         {
-            await new LocalSyncPublisher(LocalSyncHttp, BaseUrl).PublishAsync(cts.Token);
+            await new LocalSyncClient(LocalSyncHttp, BaseUrl).ScanAsync(cts.Token, background);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-            // Shutdown and the BackgroundSyncDeadline watchdog land in the same
-            // catch; name them apart so a wedged loopback read is visible in the
-            // log instead of looking like an ordinary quit.
-            Log(_stopping ? "background sync cancelled" : "background sync deadline exceeded");
+            Log(_stopping ? "sync cancelled" : "sync interrupted");
         }
         catch (Exception ex)
         {
-            // Never include the local-auth response/header in diagnostics.
-            Log($"background sync failed ({ex.GetType().Name})");
+            Log($"local sync failed ({ex.GetType().Name})");
         }
         finally
         {
             lock (_syncLock)
             {
-                if (ReferenceEquals(_backgroundSyncCts, cts))
-                {
-                    _backgroundSyncCts = null;
-                    _syncInFlight = false;
-                }
+                if (ReferenceEquals(_syncCts, cts)) _syncCts = null;
             }
             cts.Dispose();
             RaiseSyncCompleted();
@@ -344,21 +237,7 @@ internal sealed class ServerManager : IDisposable
     {
         _stopping = true;
         StopServerProcessOnly();
-
-        lock (_syncLock)
-        {
-            if (_syncProcess is { } sync)
-            {
-                _syncProcess = null;
-                _syncInFlight = false;
-                try
-                {
-                    if (IsProcessAlive(sync)) sync.Kill(entireProcessTree: true);
-                }
-                catch { /* already gone */ }
-                try { sync.Dispose(); } catch { }
-            }
-        }
+        SetStatus(ServerStatus.Idle);
     }
 
     private void StopServerProcessOnly()
@@ -370,10 +249,10 @@ internal sealed class ServerManager : IDisposable
         var healthCts = Interlocked.Exchange(ref _healthCts, null);
         try { healthCts?.Cancel(); } catch { }
 
-        // Cancel publication when its owning server is stopped or replaced.
+        // Cancel a scan when its owning server is stopped or replaced.
         lock (_syncLock)
         {
-            _backgroundSyncCts?.Cancel();
+            _syncCts?.Cancel();
         }
 
         var process = Interlocked.Exchange(ref _serverProcess, null);
@@ -469,19 +348,9 @@ internal sealed class ServerManager : IDisposable
 
     // ── Port selection ─────────────────────────────────────────────────
 
-    // OAuth (Google/GitHub) redirects to http://127.0.0.1:<port>/auth/callback, which
-    // must be in InsForge's allowed-redirect-URL list. A dynamic port can't be, so we
-    // prefer this fixed port (registered in the InsForge allow-list alongside the macOS
-    // app's :7680). It sits in the IANA "registered" range (10000–49151), so Windows
-    // won't hand it out as an ephemeral port, and it avoids the DoSvc-held :7680.
+    // Retain the dashboard's localStorage origin across upgrades when available.
     private const int PreferredPort = 17680;
 
-    /// <summary>
-    /// Prefer the OAuth-allow-listed fixed port; fall back to an OS-assigned free
-    /// loopback port if it's taken (login still works for email; OAuth needs the fixed
-    /// port to match the redirect allow-list). The CLI re-binds the chosen port a moment
-    /// later; the race window is negligible on loopback.
-    /// </summary>
     private static int PickServerPort()
     {
         if (IsLoopbackPortBindable(PreferredPort)) return PreferredPort;
@@ -513,65 +382,14 @@ internal sealed class ServerManager : IDisposable
 
     // ── Runtime resolution ─────────────────────────────────────────────
 
-    private static (string NodePath, string EntryPath)? FindEmbeddedServer()
+    private (string NodePath, string EntryPath)? FindEmbeddedServer()
     {
-        var baseDir = AppContext.BaseDirectory;
+        var baseDir = installDirectory ?? AppContext.BaseDirectory;
         var nodePath = Path.Combine(baseDir, "EmbeddedServer", "node.exe");
         var entryPath = Path.Combine(baseDir, "EmbeddedServer", "tokentracker", "bin", "tracker.js");
         return File.Exists(nodePath) && File.Exists(entryPath)
             ? (nodePath, entryPath)
             : null;
-    }
-
-    /// <summary>Dev fallback: system Node + an explicit tracker.js, for self-test against the repo.</summary>
-    private static (string NodePath, string EntryPath)? FindDevServer()
-    {
-        var entry = Environment.GetEnvironmentVariable("TOKENTRACKER_ENTRY");
-        if (string.IsNullOrWhiteSpace(entry) || !File.Exists(entry)) return null;
-
-        var node = Environment.GetEnvironmentVariable("TOKENTRACKER_NODE");
-        if (string.IsNullOrWhiteSpace(node) || !File.Exists(node))
-        {
-            node = ResolveOnPath("node.exe");
-        }
-        return node is not null ? (node, entry) : null;
-    }
-
-    /// <summary>When running the Debug exe from this repo, find the repo CLI without extra env vars.</summary>
-    private static (string NodePath, string EntryPath)? FindRepoDevServer()
-    {
-        var node = ResolveOnPath("node.exe");
-        if (node is null) return null;
-
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null)
-        {
-            var entry = Path.Combine(dir.FullName, "bin", "tracker.js");
-            var packageJson = Path.Combine(dir.FullName, "package.json");
-            if (File.Exists(entry) && File.Exists(packageJson))
-            {
-                return (node, entry);
-            }
-            dir = dir.Parent;
-        }
-        return null;
-    }
-
-    private static string? ResolveOnPath(string exe)
-    {
-        var pathVar = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrEmpty(pathVar)) return null;
-        foreach (var dir in pathVar.Split(Path.PathSeparator))
-        {
-            if (string.IsNullOrWhiteSpace(dir)) continue;
-            try
-            {
-                var candidate = Path.Combine(dir.Trim(), exe);
-                if (File.Exists(candidate)) return candidate;
-            }
-            catch { /* malformed PATH entry */ }
-        }
-        return null;
     }
 
     // ── Process launch ─────────────────────────────────────────────────
@@ -584,7 +402,7 @@ internal sealed class ServerManager : IDisposable
             if (_stopping) return null;
             Log("LaunchServer start");
             process = StartTrackerProcess(
-                nodePath, entryPath, false,
+                nodePath, entryPath,
                 "serve", "--port", Port.ToString(), "--no-sync", "--no-open");
 
             if (process is null || _stopping)
@@ -677,7 +495,6 @@ internal sealed class ServerManager : IDisposable
     private static Process? StartTrackerProcess(
         string nodePath,
         string entryPath,
-        bool forceNativeOnlyWslMode,
         params string[] args)
     {
         var psi = new ProcessStartInfo
@@ -687,7 +504,7 @@ internal sealed class ServerManager : IDisposable
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            WorkingDirectory = Path.GetTempPath(),
+            WorkingDirectory = Path.GetDirectoryName(entryPath)!,
         };
         psi.ArgumentList.Add(entryPath);
         foreach (var a in args) psi.ArgumentList.Add(a);
@@ -696,17 +513,9 @@ internal sealed class ServerManager : IDisposable
         // The tray host owns the five-minute background sync timer and receives
         // completion events for the UI. Disable the embedded server's own
         // one-minute fallback to avoid sync.lock contention and stale totals.
-        if (!forceNativeOnlyWslMode && args.Length > 0 &&
+        if (args.Length > 0 &&
             string.Equals(args[0], "serve", StringComparison.OrdinalIgnoreCase))
             psi.Environment["TOKENTRACKER_NATIVE_SYNC_OWNER"] = "windows-host";
-        if (forceNativeOnlyWslMode)
-            psi.Environment["TOKENTRACKER_WSL_MODE"] = "native-only";
-
-        var proxySource = ChildProcessProxy.Configure(psi.Environment, HttpClient.DefaultProxy);
-        if (proxySource != ChildProcessProxySource.None)
-            Log($"node child proxy source={proxySource}");
-
-        Log($"StartTrackerProcess file={nodePath} entry={entryPath} args={string.Join(" ", args)}");
         Process? proc = null;
         try
         {
@@ -714,8 +523,8 @@ internal sealed class ServerManager : IDisposable
             if (proc is null) return null;
 
             // Drain pipes so the child never blocks on a full stdout/stderr buffer.
-            proc.OutputDataReceived += (_, e) => { if (e.Data is not null) Log($"node stdout: {e.Data}"); };
-            proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) Log($"node stderr: {e.Data}"); };
+            proc.OutputDataReceived += (_, _) => { };
+            proc.ErrorDataReceived += (_, _) => { };
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
             return proc;

@@ -62,36 +62,6 @@ describe("DeviceUsageCard", () => {
     expect(screen.getByText("Mac · 32fda7ee")).toBeTruthy();
   });
 
-  it("does not show a rename affordance without an onRenameDevice handler", () => {
-    render(<DeviceUsageCard devices={devices} selectedDeviceId="" onSelectDevice={() => {}} />);
-    expect(screen.queryByLabelText("Rename device")).toBeNull();
-  });
-
-  it("renames a device through inline edit and exits edit mode on success", async () => {
-    const onRenameDevice = vi.fn().mockResolvedValue({ ok: true });
-    render(
-      <DeviceUsageCard devices={devices} selectedDeviceId="" onSelectDevice={() => {}} onRenameDevice={onRenameDevice} />,
-    );
-    await userEvent.click(screen.getAllByLabelText("Rename device")[0]);
-    const input = screen.getByPlaceholderText("Device name");
-    await userEvent.clear(input);
-    await userEvent.type(input, "Work laptop");
-    await userEvent.click(screen.getByLabelText("Save name"));
-    expect(onRenameDevice).toHaveBeenCalledWith("d1", "Work laptop");
-  });
-
-  it("keeps edit mode and surfaces an error when rename fails", async () => {
-    const onRenameDevice = vi.fn().mockRejectedValue(new Error("HTTP 409"));
-    render(
-      <DeviceUsageCard devices={devices} selectedDeviceId="" onSelectDevice={() => {}} onRenameDevice={onRenameDevice} />,
-    );
-    await userEvent.click(screen.getAllByLabelText("Rename device")[0]);
-    await userEvent.type(screen.getByPlaceholderText("Device name"), "Dup");
-    await userEvent.click(screen.getByLabelText("Save name"));
-    expect(await screen.findByText(/Couldn't rename/i)).toBeTruthy();
-    expect(screen.getByPlaceholderText("Device name")).toBeTruthy();
-  });
-
   it("hides devices with zero usage in the selected range", () => {
     render(
       <DeviceUsageCard

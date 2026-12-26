@@ -101,7 +101,7 @@ function streak(weeks) {
   let mx=0,cur=0; for(const x of d){if((x.level||0)>0){cur++;if(cur>mx)mx=cur;}else cur=0;} return mx;
 }
 
-// Convert remote URL to same-origin data URL to avoid canvas CORS taint in html-to-image.
+// Convert bundled background to same-origin data URL to avoid canvas CORS taint in html-to-image.
 function useDataUrl(src) {
   const [dataUrl, setDataUrl] = useState(null);
   useEffect(() => {
@@ -147,8 +147,6 @@ export function AnnualReportCard({ data }) {
   const months = groupMonths(data.heatmapWeeks);
   const str = streak(data.heatmapWeeks);
   const top = data.topModels[0];
-  const rawUrl = data.avatarUrl || null;
-  const url = useDataUrl(rawUrl); // same-origin data URL, safe for html-to-image
   const bgUrl = useDataUrl("/neon_bg.png"); // inline bg for html-to-image capture
   const ini = (data.handle||"?")[0].toUpperCase();
   const GAP = 16;
@@ -171,8 +169,7 @@ export function AnnualReportCard({ data }) {
           </div>
           <div style={{display:"flex",alignItems:"center",gap:10}}>
             <div style={{width:48,height:48,borderRadius:"50%",background:"linear-gradient(135deg,#4c1d95,#7c3aed)",display:"flex",alignItems:"center",justifyContent:"center",border:"2px solid rgba(255,255,255,0.15)",overflow:"hidden",flexShrink:0}}>
-              {url?<img src={url} alt="" width={48} height={48} style={{width:48,height:48,objectFit:"cover",display:"block"}} crossOrigin="anonymous" referrerPolicy="no-referrer"/>
-                  :<span style={{fontSize:20,fontWeight:700,color:WHITE}}>{ini}</span>}
+              <span style={{fontSize:20,fontWeight:700,color:WHITE}}>{ini}</span>
             </div>
             <div style={{fontSize:32,fontWeight:700,color:WHITE}}>{data.handle}</div>
           </div>
@@ -231,7 +228,6 @@ export function AnnualReportCard({ data }) {
             <img src="/app-icon.png" alt="" width={44} height={44} style={{width:44,height:44,borderRadius:8,display:"block"}}/>
             <span style={{fontSize:22,fontWeight:600,color:WHITE}}>Token Tracker</span>
           </div>
-          <span style={{fontSize:22,fontWeight:600,color:ACCENT}}>tokentracker.cc</span>
         </div>
 
       </div>

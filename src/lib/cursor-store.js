@@ -38,7 +38,11 @@ async function openCursorStore({
   const manifestPath = path.join(storeRoot, MANIFEST_FILENAME);
   const normalizedCodexRoots = normalizeCodexRoots(codexRoots);
   const legacyFingerprint = await fingerprintFile(cursorsPath);
-  let manifest = await readJson(manifestPath);
+  const previous = await readJsonStrict(manifestPath);
+  if (previous.status !== "missing" && !isManifest(previous.value)) {
+    throw cursorStoreCorruption("Cannot safely resume an unreadable cursor store manifest", previous.error);
+  }
+  let manifest = previous.value;
   let migratedDuringOpen = false;
 
   if (isManifest(manifest)) {
@@ -81,7 +85,12 @@ async function openCursorStore({
     legacySize >= activationBytes
   );
   if (!shouldActivate) {
-    const cursors = (await readJson(cursorsPath)) || defaultCursorState();
+    const previous = await readJsonStrict(cursorsPath);
+    if (previous.status !== "missing" && (previous.status !== "ok" || !previous.value ||
+        typeof previous.value !== "object" || Array.isArray(previous.value))) {
+      throw cursorStoreCorruption("Cannot safely resume an unreadable cursor file", previous.error);
+    }
+    const cursors = previous.value || defaultCursorState();
     return new LegacyCursorStore({ cursorsPath, cursors });
   }
 

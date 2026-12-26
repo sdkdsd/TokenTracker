@@ -16,7 +16,6 @@ import { TrendMonitor, getModelColor } from "./TrendMonitor.jsx";
 import {
   ProjectAvatar,
   forgeKindFromHost,
-  githubOwnerFor,
   projectRefHost,
   splitProjectKey,
 } from "./project-usage-utils.jsx";
@@ -224,7 +223,6 @@ function ProjectDetailModalContent({ entry, query = {}, onClose }) {
             </div>
             <div className="mt-3 flex items-center gap-3 min-w-0">
               <ProjectAvatar
-                githubOwner={githubOwnerFor(projectRef, owner)}
                 letter={(repo?.[0] || projectKey?.[0] || "?").toUpperCase()}
                 size="w-10 h-10"
               />

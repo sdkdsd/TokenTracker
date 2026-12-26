@@ -1,17 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useAccountView } from "../contexts/AccountViewContext.jsx";
 import { useActivityHeatmap } from "../hooks/use-activity-heatmap.js";
 import { useDashboardCardOrder } from "../hooks/use-dashboard-card-order.js";
 import { useProjectUsageSummary } from "../hooks/use-project-usage-summary";
 import { useTrendData } from "../hooks/use-trend-data.js";
 import { useUsageData } from "../hooks/use-usage-data.js";
-import { useUsageLimits } from "../hooks/use-usage-limits.js";
 import { useUsageModelBreakdown } from "../hooks/use-usage-model-breakdown.js";
-import {
-  isAccessTokenReady,
-  normalizeAccessToken,
-  resolveAuthAccessToken,
-} from "../lib/auth-token";
 import { copy } from "../lib/copy";
 import { useLocale } from "../hooks/useLocale.js";
 import { useCurrency } from "../hooks/useCurrency.js";
@@ -22,16 +15,12 @@ import { getRangeForPeriod } from "../lib/date-range";
 import { DETAILS_PAGE_SIZE, paginateRows, trimLeadingZeroMonths } from "../lib/details";
 import {
   toDisplayNumber,
-  toFiniteNumber,
 } from "../lib/format";
 import { formatSummaryCost } from "../lib/summary-cost";
-import { shouldShowInstallCard } from "../lib/install-status";
-import { getMockNow, isMockEnabled } from "../lib/mock-data";
-import { publishUsageLimitsPreloadState } from "../lib/dashboard-preload.js";
+import { isNativeWindowsApp } from "../lib/native-bridge";
 import { startLocalUsageAutoRefresh } from "../lib/local-usage-auto-refresh";
 import { buildDailyBreakdownRange, selectDailyBreakdownRows } from "../lib/daily-breakdown";
 import { buildFleetData, buildTopModels, resolveDisplayTokens } from "../lib/model-breakdown";
-import { safeWriteClipboard } from "../lib/safe-browser";
 import { isScreenshotModeEnabled } from "../lib/screenshot-mode";
 import {
   formatTimeZoneLabel,
@@ -41,31 +30,20 @@ import {
   getLocalDayKey,
 } from "../lib/timezone";
 import {
-  getUserStatus,
-  invalidateAccountResponseCache,
   invalidateSessionInsightsCache,
   triggerLocalSync,
-  renameAccountDevice,
 } from "../lib/api";
 import { ActivityHeatmap } from "../ui/dashboard/components/ActivityHeatmap.jsx";
 import { DashboardView } from "../ui/dashboard/views/DashboardView.jsx";
-import { useAccountDevices } from "../hooks/use-account-devices.js";
+import { useLocalDevices } from "../hooks/use-local-devices.js";
 import { DeviceUsageCard } from "../ui/dashboard/components/DeviceUsageCard.jsx";
 import { formatDeviceLabel } from "../lib/device-label.js";
 import { localDeviceUsage } from "../lib/local-usage-transfer";
-import {
-  DEVICE_FILTER_LOCAL_SCOPE,
-  resolveUnifiedDeviceFilterChange,
-  unifiedDeviceFilterValue,
-} from "../lib/unified-device-filter.js";
-import { CLOUD_USAGE_SYNCED_EVENT, getCurrentDeviceId } from "../lib/cloud-sync-prefs";
-import { recordCloudPromptIntent } from "../lib/cloud-prompt-policy.js";
 import { ShareModal } from "../ui/share/ShareModal";
 import { useShareCardData } from "../ui/share/use-share-card-data";
 import { runSingleFlight } from "../lib/single-flight";
 import {
   LOCAL_DASHBOARD_REFRESH_OPTIONS,
-  refreshDashboardAggregates,
 } from "../lib/dashboard-refresh";
 
 const PERIODS = ["day", "week", "month", "total", "custom"];
@@ -75,16 +53,13 @@ const DETAILS_PAGED_PERIODS = new Set(["day", "total", "custom"]);
 // Default Overview card order — each column is dragged/persisted independently.
 const LEFT_CARD_ORDER_DEFAULTS = [
   "statsPanel",
-  "installCopy",
   "activityHeatmap",
   "deviceUsage",
   "trendMonitor",
   "qualityPerDollar",
   "sessionInsights",
 ];
-const RIGHT_CARD_ORDER_DEFAULTS = ["usageOverview", "dataDetails"];
-
-
+const RIGHT_CARD_ORDER_DEFAULTS = ["usageOverview", "generationSpeed", "dataDetails"];
 
 function hasUsageValue(value, level) {
   if (typeof level === "number" && level > 0) return true;
@@ -116,250 +91,31 @@ function getHeatmapValue(cell) {
   return cell?.billable_total_tokens ?? cell?.value ?? cell?.total_tokens;
 }
 
-function isProductionHost(hostname) {
-  if (!hostname) return false;
-  return hostname === "www.tokentracker.cc" || hostname === "tokentracker.cc";
-}
-
-function isForceInstallEnabled() {
-  if (typeof window === "undefined") return false;
-  const params = new URLSearchParams(window.location.search);
-  const raw = String(params.get("force_install") || "").toLowerCase();
-  if (raw !== "1" && raw !== "true") return false;
-  return !isProductionHost(window.location.hostname);
-}
-
-export function DashboardPage({
-  baseUrl,
-  auth,
-  signedIn,
-  sessionSoftExpired,
-  signOut,
-  publicMode = false,
-  publicToken = null,
-  signInUrl = "/sign-in",
-  signUpUrl = "/sign-up",
-  onMainContentVisible,
-  cloudNotice,
-}) {
+export function DashboardPage() {
+  const baseUrl = window.location.origin;
+  const cacheKey = "default";
+  const [revision, setRevision] = useState(0);
+  const [syncFailed, setSyncFailed] = useState(false);
+  // Keep presets and the daily breakdown aligned across local midnight.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const next = new Date();
+    next.setHours(24, 0, 0, 250);
+    const timer = setTimeout(() => setNow(new Date()), Math.max(1000, next.getTime() - Date.now()));
+    return () => clearTimeout(timer);
+  }, [now]);
   const { resolvedLocale } = useLocale();
   const { currency, rate } = useCurrency();
   const { mode: tokenFormatMode, setMode: setTokenFormatMode, formatTokens, formatTokensTooltip } = useTokenFormat();
   const [costModalOpen, setCostModalOpen] = useState(false);
-  const [linkCode, setLinkCode] = useState(null);
-  const [linkCodeExpiresAt, setLinkCodeExpiresAt] = useState(null);
-  const [linkCodeLoading, setLinkCodeLoading] = useState(false);
-  const [linkCodeError, setLinkCodeError] = useState(null);
-  const [linkCodeExpiryTick, setLinkCodeExpiryTick] = useState(0);
-  const [linkCodeRefreshToken, setLinkCodeRefreshToken] = useState(0);
-  const [userStatus, setUserStatus] = useState(null);
   const screenshotMode = useMemo(() => {
     if (typeof window === "undefined") return false;
     return isScreenshotModeEnabled(window.location.search);
   }, []);
-  const forceInstall = useMemo(() => isForceInstallEnabled(), []);
   const [shareModalOpen, setShareModalOpen] = useState(false);
-  const identityScrambleDurationMs = 2200;
-  const [coreIndexCollapsed, setCoreIndexCollapsed] = useState(true);
-  const [installCopied, setInstallCopied] = useState(false);
-  const [sessionExpiredCopied, setSessionExpiredCopied] = useState(false);
   const [manualSyncLoading, setManualSyncLoading] = useState(false);
-  const [dashboardContentShown, setDashboardContentShown] = useState(false);
-  const mainContentVisibleNotifiedRef = useRef(false);
-  const mockEnabled = isMockEnabled();
-  const authTokenAllowed = signedIn && !sessionSoftExpired;
-  const authAccessToken = useMemo(() => {
-    if (!authTokenAllowed) return null;
-    if (typeof auth === "function") return auth;
-    if (typeof auth === "string") return auth;
-    if (auth && typeof auth === "object") return auth;
-    return null;
-  }, [auth, authTokenAllowed]);
-  const effectiveAuthToken = authTokenAllowed ? authAccessToken : null;
-  const accessToken = publicMode ? normalizeAccessToken(publicToken) : effectiveAuthToken;
-  const accessEnabled = signedIn || mockEnabled || publicMode;
-  const authTokenReady = authTokenAllowed && isAccessTokenReady(effectiveAuthToken);
-  const guestAllowed = signedIn && sessionSoftExpired && !publicMode;
-
-  // Cloud (cross-device account view) — driven by Settings → Cloud sync toggle
-  // on localhost, mandatory on public hosts (www.tokentracker.cc et al.).
-  // publicMode (shared link) opts out of account view entirely.
-  const {
-    accountView: accountViewBase,
-    revision: cloudAccountRevision,
-    resolving: accountResolvingBase,
-    scopeSwitchable: accountScopeSwitchableBase,
-    setScopeOverride: setAccountScopeOverride,
-  } = useAccountView();
-  const accountView = accountViewBase && !publicMode;
-  // In-page scope switcher (issue 979 part 3): the override is view-only, so
-  // share views never offer it either.
-  const accountScopeSwitchable = accountScopeSwitchableBase && !publicMode;
-  const accountAccessToken = accountView ? effectiveAuthToken : null;
-  // While the resolved scope is still unknown (auth loading + cloud likely),
-  // hooks hold a loading state instead of painting local data that would be
-  // wiped on the flip to cloud (the local→cloud "double flash").
-  const accountViewResolving = accountResolvingBase && !publicMode;
-
-
-  useEffect(() => {
-    if (!signedIn || mockEnabled) {
-      setLinkCode(null);
-      setLinkCodeExpiresAt(null);
-      setLinkCodeLoading(false);
-      setLinkCodeError(null);
-      return;
-    }
-    if (publicMode) return;
-    if (!authTokenReady) {
-      setLinkCode(null);
-      setLinkCodeExpiresAt(null);
-      setLinkCodeLoading(false);
-      setLinkCodeError(null);
-      return;
-    }
-    let active = true;
-    const resetLinkCode = () => {
-      setLinkCode(null);
-      setLinkCodeExpiresAt(null);
-      setLinkCodeLoading(false);
-      setLinkCodeError(null);
-    };
-    setLinkCodeLoading(true);
-    setLinkCodeError(null);
-    (async () => {
-      let resolvedToken = null;
-      try {
-        resolvedToken = await resolveAuthAccessToken(effectiveAuthToken);
-      } catch (_err) {
-        resolvedToken = null;
-      }
-      if (!active) return;
-      if (!resolvedToken) {
-        resetLinkCode();
-        return;
-      }
-      try {
-        const data = { link_code: null, expires_at: null };
-        if (!active) return;
-        setLinkCode(typeof data?.link_code === "string" ? data.link_code : null);
-        setLinkCodeExpiresAt(typeof data?.expires_at === "string" ? data.expires_at : null);
-      } catch (err) {
-        if (!active) return;
-        setLinkCode(null);
-        setLinkCodeExpiresAt(null);
-        setLinkCodeError(err?.message || "Failed to load link code");
-      } finally {
-        if (!active) return;
-        setLinkCodeLoading(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [
-    baseUrl,
-    mockEnabled,
-    signedIn,
-    publicMode,
-    authTokenReady,
-    effectiveAuthToken,
-    linkCodeRefreshToken,
-  ]);
-
-  // 本地模式判断
-  const isLocalMode = typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-
-  useEffect(() => {
-    // 本地模式：跳过登录检查，直接获取 userStatus
-    if (!isLocalMode && (!signedIn || mockEnabled || publicMode)) {
-      setUserStatus(null);
-      return;
-    }
-    if (!isLocalMode && !authTokenReady) {
-      setUserStatus(null);
-      return;
-    }
-    let active = true;
-    (async () => {
-      let resolvedToken = null;
-      try {
-        resolvedToken = await resolveAuthAccessToken(effectiveAuthToken);
-      } catch (_err) {
-        resolvedToken = null;
-      }
-      if (!active) return;
-      // 本地模式允许空 token
-      if (!resolvedToken && !isLocalMode) {
-        setUserStatus(null);
-        return;
-      }
-      try {
-        const data = await getUserStatus({
-          baseUrl,
-          accessToken: resolvedToken,
-        });
-        if (!active) return;
-        setUserStatus(data && typeof data === "object" ? data : null);
-      } catch (_err) {
-        if (!active) return;
-        setUserStatus(null);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [authTokenReady, baseUrl, effectiveAuthToken, mockEnabled, publicMode, signedIn]);
-
-  const linkCodeExpired = useMemo(() => {
-    if (!linkCodeExpiresAt) return false;
-    const ts = Date.parse(linkCodeExpiresAt);
-    if (!Number.isFinite(ts)) return false;
-    const now = linkCodeExpiryTick || Date.now();
-    return ts <= now;
-  }, [linkCodeExpiresAt, linkCodeExpiryTick]);
-
-  useEffect(() => {
-    if (!signedIn || mockEnabled || publicMode) return;
-    if (!linkCodeExpiresAt || !linkCodeExpired) return;
-    if (linkCodeLoading) return;
-    setLinkCode(null);
-    setLinkCodeExpiresAt(null);
-    setLinkCodeError(null);
-    setLinkCodeRefreshToken((value) => value + 1);
-  }, [linkCodeExpired, linkCodeExpiresAt, linkCodeLoading, mockEnabled, signedIn]);
-
-  useEffect(() => {
-    if (!linkCodeExpiresAt || publicMode) return;
-    const ts = Date.parse(linkCodeExpiresAt);
-    if (!Number.isFinite(ts)) return;
-    const now = Date.now();
-    setLinkCodeExpiryTick(now);
-    if (ts <= now) return;
-    const timeoutId = window.setTimeout(() => setLinkCodeExpiryTick(Date.now()), ts - now);
-    const handleVisibilityChange = () => {
-      if (typeof document === "undefined") return;
-      if (document.visibilityState !== "visible") return;
-      setLinkCodeExpiryTick(Date.now());
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", handleVisibilityChange);
-    }
-    window.addEventListener("focus", handleVisibilityChange);
-    return () => {
-      window.clearTimeout(timeoutId);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-      }
-      window.removeEventListener("focus", handleVisibilityChange);
-    };
-  }, [linkCodeExpiresAt]);
-
   const timeZone = useMemo(() => getBrowserTimeZone(), []);
   const tzOffsetMinutes = useMemo(() => getBrowserTimeZoneOffsetMinutes(), []);
-  const mockNow = useMemo(() => getMockNow(), []);
-  const cacheKey = publicMode ? null : auth?.userId || auth?.email || "default";
   const [selectedPeriod, setSelectedPeriod] = useState("month");
   const [customFrom, setCustomFrom] = useState(null);
   const [customTo, setCustomTo] = useState(null);
@@ -372,55 +128,23 @@ export function DashboardPage({
     return getRangeForPeriod(period, {
       timeZone,
       offsetMinutes: tzOffsetMinutes,
-      now: mockNow,
+      now,
     });
-  }, [mockNow, period, timeZone, tzOffsetMinutes, customFrom, customTo]);
+  }, [now, period, timeZone, tzOffsetMinutes, customFrom, customTo]);
   const from = range.from;
   const to = range.to;
 
-  const [storedDevice, setSelectedDevice] = useState(null);
-  const selectedDevice = storedDevice && (storedDevice.startsWith("local:") !== accountView) ? storedDevice : null;
-  const [currentDeviceId, setCurrentDeviceId] = useState(() => getCurrentDeviceId());
-  useEffect(() => {
-    const refreshCurrentDevice = () => setCurrentDeviceId(getCurrentDeviceId());
-    window.addEventListener(CLOUD_USAGE_SYNCED_EVENT, refreshCurrentDevice);
-    window.addEventListener("storage", refreshCurrentDevice);
-    return () => {
-      window.removeEventListener(CLOUD_USAGE_SYNCED_EVENT, refreshCurrentDevice);
-      window.removeEventListener("storage", refreshCurrentDevice);
-    };
-  }, []);
-  const { devices: accountDevices, accountSources: accountDeviceSources, refresh: refreshAccountDevices,
-    loading: devicesLoading, revision: localUsageRevision } = useAccountDevices({
-    from,
-    to,
-    timeZone,
-    tzOffsetMinutes,
-    accountView,
-    accountAccessToken,
-    accountRevision: cloudAccountRevision,
-    localView: !publicMode && !mockEnabled,
+  const [selectedDevice, setSelectedDevice] = useState(null);
+  const { devices: activeDevices, accountSources, refresh: refreshDevices, currentDeviceId,
+    loading: devicesLoading, revision: localRevision } = useLocalDevices({
+    from, to, timeZone, tzOffsetMinutes,
   });
-  const accountRevision = accountView ? cloudAccountRevision : localUsageRevision;
-  // Hide idle cloud registrations, but keep local snapshots selectable even
-  // when the chosen period has no usage.
-  const activeDevices = useMemo(
-    () => accountDevices
-      .filter((d) => !accountView || (Number(d.total_tokens) || 0) > 0)
-      .map((d) => ({ ...d, isCurrent: d.isCurrent || d.id === currentDeviceId })),
-    [accountDevices, currentDeviceId, accountView],
-  );
   const accountSourceRows = useMemo(
-    () => accountDeviceSources.filter((s) => (Number(s.total_tokens) || 0) > 0),
-    [accountDeviceSources],
+    () => accountSources.filter((row) => Number(row.total_tokens) > 0),
+    [accountSources],
   );
-  // Dropdown filter: 2+ devices, OR the unified scope/device select when both
-  // local and account scopes are live (This device · devices · Account-wide).
-  const showDeviceFilter = accountScopeSwitchable || activeDevices.length >= 2;
-  // Breakdown card: needs 2+ rows; account-level sources count as rows.
-  const showDeviceCard = (accountView || activeDevices.length >= 2) && activeDevices.length + accountSourceRows.length >= 2;
-  // Reset the filter when no selector is visible, or when the selected device
-  // disappears (revoked / idle in the new range / not in the latest list).
+  const showDeviceFilter = activeDevices.length >= 2;
+  const showDeviceCard = showDeviceFilter;
   useEffect(() => {
     if (devicesLoading) return;
     if (!showDeviceFilter && !showDeviceCard) {
@@ -439,30 +163,13 @@ export function DashboardPage({
       const currentSuffix = d.isCurrent ? ` (${copy("dashboard.device_card.current")})` : "";
       return { value: d.id, label: `${deviceLabel}${currentSuffix}` };
     });
-    // Fold This device / Account-wide into the same Select that lists devices
-    // (replaces the PR 986 segmented control). View-only: uploads keep following
-    // the cloud-sync preference via AccountViewContext.scopeOverride.
-    if (accountScopeSwitchable) {
-      return [
-        { value: DEVICE_FILTER_LOCAL_SCOPE, label: copy("usage.overview.scope_local") },
-        ...deviceEntries,
-        { value: "", label: copy("usage.overview.scope_account") },
-      ];
-    }
     return [
       { value: "", label: copy("dashboard.device_filter.all") },
       ...deviceEntries,
     ];
-  }, [showDeviceFilter, accountScopeSwitchable, activeDevices, resolvedLocale]);
+  }, [showDeviceFilter, activeDevices, resolvedLocale]);
 
-  const deviceFilterValue = unifiedDeviceFilterValue({
-    accountScopeSwitchable,
-    accountView,
-    selectedDevice,
-  });
-
-  const deviceUsageData = accountView ? { devices: activeDevices, accountSources: accountSourceRows }
-    : localDeviceUsage(activeDevices, accountSourceRows, selectedDevice);
+  const deviceUsageData = localDeviceUsage(activeDevices, accountSourceRows, selectedDevice);
   const deviceUsageBlock = showDeviceCard ? (
     <DeviceUsageCard
       devices={deviceUsageData.devices}
@@ -470,11 +177,6 @@ export function DashboardPage({
       currentDeviceId={currentDeviceId}
       selectedDeviceId={selectedDevice || ""}
       onSelectDevice={(id) => setSelectedDevice(id || null)}
-      onRenameDevice={accountView ? async (id, name) => {
-        const token = await resolveAuthAccessToken(accountAccessToken);
-        await renameAccountDevice({ deviceId: id, name, accessToken: token });
-        await refreshAccountDevices();
-      } : undefined}
     />
   ) : null;
 
@@ -486,10 +188,6 @@ export function DashboardPage({
     () => formatTimeZoneShortLabel({ timeZone, offsetMinutes: tzOffsetMinutes }),
     [timeZone, tzOffsetMinutes],
   );
-  const timeZoneRangeLabel = useMemo(
-    () => `Local time (${timeZoneShortLabel})`,
-    [timeZoneShortLabel],
-  );
   const trendTimeZone = timeZone;
   const trendTzOffsetMinutes = tzOffsetMinutes;
   const trendTimeZoneLabel = timeZoneLabel;
@@ -498,9 +196,9 @@ export function DashboardPage({
       getLocalDayKey({
         timeZone,
         offsetMinutes: tzOffsetMinutes,
-        date: mockNow || new Date(),
+        date: now || new Date(),
       }),
-    [mockNow, timeZone, tzOffsetMinutes],
+    [now, timeZone, tzOffsetMinutes],
   );
   const dailyBreakdownRange = useMemo(() => {
     return buildDailyBreakdownRange({
@@ -515,25 +213,19 @@ export function DashboardPage({
     daily,
     summary,
     rolling,
-    source: usageSource,
     loading: usageLoading,
     error: usageError,
     refresh: refreshUsage,
   } = useUsageData({
     baseUrl,
-    accessToken,
-    guestAllowed,
     from,
     to,
     includeDaily: period !== "total",
     cacheKey,
     timeZone,
     tzOffsetMinutes,
-    now: mockNow,
-    accountView,
-    accountAccessToken,
-    accountRevision,
-    accountViewResolving,
+    now,
+    localRevision,
     deviceId: selectedDevice,
   });
   const {
@@ -542,25 +234,15 @@ export function DashboardPage({
     refresh: refreshDailyBreakdown,
   } = useUsageData({
     baseUrl,
-    accessToken,
-    guestAllowed,
     from: dailyBreakdownRange.from,
     to: dailyBreakdownRange.to,
     includeDaily: true,
-    // This card only renders daily rows. Avoid a second account-summary scan
-    // whose totals/rolling payload was fetched and then discarded.
     includeSummary: false,
     cacheKey: cacheKey ? `${cacheKey}.daily-breakdown` : "daily-breakdown",
     timeZone,
     tzOffsetMinutes,
-    now: mockNow,
-    accountView,
-    accountAccessToken,
-    accountRevision,
-    accountViewResolving,
-    // Keep the daily breakdown aligned with the selected device used by the
-    // main usage/detail cards. Without this, choosing a device only filtered
-    // some cards while the daily table continued to show account-wide rows.
+    now,
+    localRevision,
     deviceId: selectedDevice,
   });
 
@@ -570,17 +252,12 @@ export function DashboardPage({
     refresh: refreshModelBreakdown,
   } = useUsageModelBreakdown({
     baseUrl,
-    accessToken,
-    guestAllowed,
     from,
     to,
     cacheKey,
     timeZone,
     tzOffsetMinutes,
-    accountView,
-    accountAccessToken,
-    accountRevision,
-    accountViewResolving,
+    localRevision,
     deviceId: selectedDevice,
   });
 
@@ -591,7 +268,6 @@ export function DashboardPage({
     refresh: refreshProjectUsage,
   } = useProjectUsageSummary({
     baseUrl,
-    accessToken,
     from,
     to,
     timeZone,
@@ -615,8 +291,6 @@ export function DashboardPage({
     refresh: refreshTrend,
   } = useTrendData({
     baseUrl,
-    accessToken,
-    guestAllowed,
     period,
     from,
     to,
@@ -624,13 +298,10 @@ export function DashboardPage({
     cacheKey,
     timeZone: trendTimeZone,
     tzOffsetMinutes: trendTzOffsetMinutes,
-    now: mockNow,
+    now,
     sharedRows: shareDailyToTrend ? daily : null,
     sharedRange: shareDailyToTrend ? { from, to } : null,
-    accountView,
-    accountAccessToken,
-    accountRevision,
-    accountViewResolving,
+    localRevision,
     deviceId: selectedDevice,
   });
 
@@ -640,24 +311,16 @@ export function DashboardPage({
   const trendZoomConfig = useMemo(
     () => ({
       baseUrl,
-      accessToken,
-      guestAllowed,
       cacheKey,
       timeZone: trendTimeZone,
       tzOffsetMinutes: trendTzOffsetMinutes,
-      now: mockNow,
-      // Carry the account (cross-device cloud) scope into the zoom modal so its
-      // granularity drill-down reads the SAME source as the main trend chart —
-      // otherwise the zoom silently shows local/default-scope data in account view.
-      accountView,
-      accountAccessToken,
-      accountRevision,
-      accountViewResolving,
+      now,
+      localRevision,
       deviceId: selectedDevice,
     }),
     [
-      baseUrl, accessToken, guestAllowed, cacheKey, trendTimeZone, trendTzOffsetMinutes, mockNow,
-      accountView, accountAccessToken, accountRevision, accountViewResolving,
+      baseUrl, cacheKey, trendTimeZone, trendTzOffsetMinutes, now,
+      localRevision,
       selectedDevice,
     ],
   );
@@ -669,30 +332,14 @@ export function DashboardPage({
     refresh: refreshHeatmap,
   } = useActivityHeatmap({
     baseUrl,
-    accessToken,
-    guestAllowed,
     weeks: 52,
     cacheKey,
     timeZone,
     tzOffsetMinutes,
-    now: mockNow,
-    accountView,
-    accountAccessToken,
-    accountRevision,
-    accountViewResolving,
+    now,
+    localRevision,
     deviceId: selectedDevice,
   });
-
-  const {
-    data: usageLimits,
-    refresh: refreshUsageLimits,
-  } = useUsageLimits();
-
-  useEffect(() => {
-    if (usageLimits && typeof usageLimits === "object") {
-      publishUsageLimitsPreloadState(usageLimits);
-    }
-  }, [usageLimits]);
 
   const detailsDateKey = useMemo(() => {
     if (period === "day") return "hour";
@@ -855,8 +502,6 @@ export function DashboardPage({
   }
 
   const activeDays = useMemo(() => {
-    // 本地模式下跳过登录检查
-    if (!signedIn && !mockEnabled && !publicMode && !isLocalMode) return 0;
     const serverActive = Number(heatmap?.active_days);
     if (Number.isFinite(serverActive)) return serverActive;
 
@@ -885,11 +530,10 @@ export function DashboardPage({
     }
 
     return count;
-  }, [signedIn, mockEnabled, heatmap?.active_days, heatmap?.weeks, heatmapDaily]);
+  }, [heatmap?.active_days, heatmap?.weeks, heatmapDaily]);
 
   const [prevPeriod, setPrevPeriod] = useState("month");
   const handlePeriodChange = useCallback((p) => {
-    if (accountView && !publicMode) recordCloudPromptIntent(auth?.userId, "history");
     if (p === "custom") {
       setPrevPeriod((prev) => (prev === "custom" ? "month" : prev));
       setSelectedPeriod((cur) => {
@@ -903,15 +547,14 @@ export function DashboardPage({
       setPrevPeriod(p);
       setCustomRangeOpen(false);
     }
-  }, [customFrom, customTo, accountView, publicMode, auth?.userId]);
+  }, [customFrom, customTo]);
 
   const handleCustomRangeApply = useCallback((fromDate, toDate) => {
-    if (accountView && !publicMode) recordCloudPromptIntent(auth?.userId, "history");
     setCustomFrom(fromDate);
     setCustomTo(toDate);
     setSelectedPeriod("custom");
     setCustomRangeOpen(false);
-  }, [accountView, publicMode, auth?.userId]);
+  }, []);
 
   const handleCustomRangeOpenChange = useCallback((open) => {
     setCustomRangeOpen(open);
@@ -930,8 +573,7 @@ export function DashboardPage({
     () => [
       baseUrl || "",
       cacheKey || "",
-      accountView ? "cloud" : "local",
-      accountRevision ?? "",
+      localRevision ?? "",
       period || "",
       from || "",
       to || "",
@@ -941,8 +583,7 @@ export function DashboardPage({
       tzOffsetMinutes ?? "",
     ].join("\u001f"),
     [
-      accountRevision,
-      accountView,
+      localRevision,
       baseUrl,
       cacheKey,
       from,
@@ -957,8 +598,8 @@ export function DashboardPage({
 
   const refreshUsageStats = useCallback(async () => {
     return runSingleFlight(usageStatsFlightRef, refreshContextKey, async () => {
-      if (accountView) invalidateAccountResponseCache();
-      if (!accountView) invalidateSessionInsightsCache();
+      invalidateSessionInsightsCache();
+      setRevision((value) => value + 1);
       await Promise.all([
         refreshUsage(),
         refreshHeatmap(),
@@ -966,13 +607,12 @@ export function DashboardPage({
         refreshModelBreakdown(),
         refreshProjectUsage(),
         refreshDailyBreakdown(),
-        ...(!accountView ? [refreshAccountDevices()] : []),
+        refreshDevices(),
       ]);
     });
   }, [
-    accountView,
     refreshDailyBreakdown,
-    refreshAccountDevices,
+    refreshDevices,
     refreshHeatmap,
     refreshModelBreakdown,
     refreshProjectUsage,
@@ -980,16 +620,6 @@ export function DashboardPage({
     refreshUsage,
     refreshContextKey,
   ]);
-
-  const refreshAllFlightRef = useRef(null);
-  const refreshAll = useCallback(async () => {
-    return runSingleFlight(refreshAllFlightRef, refreshContextKey, async () => {
-      await refreshDashboardAggregates({
-        refreshUsageStats,
-        refreshUsageLimits,
-      });
-    });
-  }, [refreshContextKey, refreshUsageLimits, refreshUsageStats]);
 
   // Hold the latest aggregate refresher in a ref so the mount / auto-refresh
   // effects below can call it WITHOUT listing it as a dependency.
@@ -1003,15 +633,14 @@ export function DashboardPage({
     refreshUsageStatsRef.current = refreshUsageStats;
   }, [refreshUsageStats]);
 
-  // The DMG starts its embedded server with --no-sync, so a page reload used
-  // to fetch the same stale queue again. Refresh all local log/database sources
-  // (Claude, Gemini, OpenCode, Codex, etc.) without doing cloud upload, Cursor
-  // network access, or deep Codex archive work, then re-read local aggregates.
-  // Keep the promise in a ref so React Strict Mode can reattach to the first
-  // request instead of starting a duplicate sync.
   const localReloadSyncPromiseRef = useRef(null);
   useEffect(() => {
-    if (!isLocalMode || mockEnabled || accountView) return undefined;
+    // The tray owns startup scans and the scan lock in a packaged app.
+    if (isNativeWindowsApp()) {
+      const refresh = () => refreshUsageStatsRef.current().catch(() => setSyncFailed(true));
+      window.addEventListener("native:syncCompleted", refresh);
+      return () => window.removeEventListener("native:syncCompleted", refresh);
+    }
     if (!localReloadSyncPromiseRef.current) {
       localReloadSyncPromiseRef.current = triggerLocalSync({
         auto: true,
@@ -1031,35 +660,30 @@ export function DashboardPage({
     return () => {
       active = false;
     };
-  }, [isLocalMode, mockEnabled, accountView]);
+  }, []);
 
-  // Provider hooks update the queue quickly, while the native server also
-  // performs a once-per-minute all-source fallback scan. Re-read the local
-  // aggregates while this dashboard remains visible so those queue updates
-  // appear without requiring a click or a page reload.
+  // Pick up queue updates from other local processes while visible.
   useEffect(() => {
-    if (!isLocalMode || mockEnabled || accountView) return undefined;
     const autoRefresh = startLocalUsageAutoRefresh({
       refresh: () => refreshUsageStatsRef.current(),
       onError: (error) =>
         console.warn("[DashboardPage] Automatic usage refresh failed:", error),
     });
     return () => autoRefresh.stop();
-  }, [isLocalMode, mockEnabled, accountView]);
+  }, []);
 
   const handleUsageRefresh = useCallback(async () => {
     setManualSyncLoading(true);
     try {
-      if (isLocalMode) {
-        await triggerLocalSync(LOCAL_DASHBOARD_REFRESH_OPTIONS);
-      }
-      await refreshAll();
+      setSyncFailed(false);
+      await triggerLocalSync(LOCAL_DASHBOARD_REFRESH_OPTIONS);
+      await refreshUsageStats();
     } catch (error) {
-      console.error("[DashboardPage] Refresh failed:", error);
+      setSyncFailed(true);
     } finally {
       setManualSyncLoading(false);
     }
-  }, [isLocalMode, refreshAll]);
+  }, [refreshUsageStats]);
 
   const usageLoadingState =
     manualSyncLoading ||
@@ -1069,44 +693,6 @@ export function DashboardPage({
     trendLoading ||
     modelBreakdownLoading ||
     projectUsageLoading;
-  // Show the dashboard skeleton only on the *initial* cloud (account-view)
-  // load — while auth/cloud is resolving, or while the first account fetch is
-  // in flight and no detail rows exist yet. A later refresh keeps the rendered
-  // data (no skeleton, no flash); local mode loads fast and is left untouched.
-  const initialDashboardLoading =
-    !dashboardContentShown &&
-    (accountViewResolving ||
-      (accountView && usageLoadingState && !hasDetailsActual));
-  const usageSourceLabel = useMemo(
-    () =>
-      copy("shared.data_source", {
-        source: String(usageSource || "edge").toUpperCase(),
-      }),
-    [usageSource, resolvedLocale],
-  );
-  const identityRawName = useMemo(() => {
-    if (typeof auth?.name !== "string") return "";
-    return auth.name.trim();
-  }, [auth?.name]);
-  const publicIdentityName = "";
-
-  const identityLabel = useMemo(() => {
-    if (!identityRawName || identityRawName.includes("@")) {
-      return copy("dashboard.identity.fallback");
-    }
-    return identityRawName;
-  }, [identityRawName]);
-
-  const identityHandle = useMemo(() => {
-    return identityLabel.replace(/[^a-zA-Z0-9._-]/g, "_");
-  }, [identityLabel]);
-
-  const identityDisplayName = useMemo(() => {
-    if (publicMode) {
-      return publicIdentityName || copy("dashboard.identity.fallback");
-    }
-    return identityHandle;
-  }, [identityHandle, publicIdentityName, publicMode]);
   const identityStartDate = useMemo(() => {
     let earliest = null;
 
@@ -1136,38 +722,6 @@ export function DashboardPage({
 
     return earliest;
   }, [heatmap?.weeks, heatmapDaily]);
-  const identitySubscriptions = useMemo(() => {
-    if (publicMode) return [];
-    const rows = Array.isArray(userStatus?.subscriptions?.items)
-      ? userStatus.subscriptions.items
-      : [];
-    const normalized = rows
-      .map((row) => {
-        const tool = typeof row?.tool === "string" ? row.tool.trim() : "";
-        const planTypeRaw =
-          typeof row?.plan_type === "string"
-            ? row.plan_type
-            : typeof row?.planType === "string"
-              ? row.planType
-              : "";
-        const planType = planTypeRaw.trim();
-        if (!tool || !planType) return null;
-        return {
-          tool,
-          planType,
-          provider: typeof row?.provider === "string" ? row.provider.trim() : "",
-          product: typeof row?.product === "string" ? row.product.trim() : "",
-          rateLimitTier:
-            typeof row?.rate_limit_tier === "string"
-              ? row.rate_limit_tier.trim()
-              : typeof row?.rateLimitTier === "string"
-                ? row.rateLimitTier.trim()
-                : "",
-        };
-      })
-      .filter(Boolean);
-    return normalized.slice(0, 6);
-  }, [publicMode, userStatus]);
 
   const activityHeatmapBlock = (
     <ActivityHeatmap
@@ -1178,10 +732,6 @@ export function DashboardPage({
       defaultToLatestMonth={screenshotMode}
     />
   );
-
-  const rangeLabel = useMemo(() => {
-    return `${from}..${to}`;
-  }, [from, period, to]);
 
   const summaryLabel = copy("usage.summary.total");
   const hasSummary = summary != null;
@@ -1195,99 +745,8 @@ export function DashboardPage({
     );
   }, [setTokenFormatMode, tokenFormatMode]);
 
-  const coreIndexCollapseLabel = copy("dashboard.core_index.collapse_label");
-  const coreIndexExpandLabel = copy("dashboard.core_index.expand_label");
-  const coreIndexCollapseAria = copy("dashboard.core_index.collapse_aria");
-  const coreIndexExpandAria = copy("dashboard.core_index.expand_aria");
-  const allowBreakdownToggle = !screenshotMode;
-  const placeholderShort = copy("shared.placeholder.short");
-  const agentSummary = useMemo(() => {
-    const sources = Array.isArray(modelBreakdown?.sources) ? modelBreakdown.sources : [];
-    let topSource = null;
-    let topSourceTokens = 0;
-
-    for (const source of sources) {
-      const tokens = resolveDisplayTokens(source?.totals);
-      if (!Number.isFinite(tokens) || tokens <= 0) continue;
-      if (tokens > topSourceTokens) {
-        topSourceTokens = tokens;
-        topSource = source;
-      }
-    }
-
-    let agentName = placeholderShort;
-    let modelName = placeholderShort;
-    let modelPercent = "0.0";
-
-    if (topSource && topSourceTokens > 0) {
-      agentName = topSource?.source ? String(topSource.source).toUpperCase() : placeholderShort;
-      const models = Array.isArray(topSource?.models) ? topSource.models : [];
-      let topModelTokens = 0;
-      for (const model of models) {
-        const tokens = resolveDisplayTokens(model?.totals);
-        if (!Number.isFinite(tokens) || tokens <= 0) continue;
-        if (tokens > topModelTokens) {
-          topModelTokens = tokens;
-          modelName = model?.model ? String(model.model) : placeholderShort;
-        }
-      }
-      if (topModelTokens > 0) {
-        modelPercent = ((topModelTokens / topSourceTokens) * 100).toFixed(1);
-      }
-    }
-
-    return { agentName, modelName, modelPercent };
-  }, [modelBreakdown, placeholderShort]);
   const displayTotalTokens = toDisplayNumber(summaryTotalTokens);
-  const twitterTotalTokens = displayTotalTokens === "-" ? placeholderShort : displayTotalTokens;
-  const screenshotTwitterText = copy("dashboard.screenshot.twitter_text", {
-    total_tokens: twitterTotalTokens,
-    agent_name: agentSummary.agentName,
-    model_name: agentSummary.modelName,
-    model_percent: agentSummary.modelPercent,
-  });
   const periodsForDisplay = useMemo(() => (screenshotMode ? [] : PERIODS), [screenshotMode]);
-
-  const metricsRows = useMemo(
-    () => [
-      {
-        label: copy("usage.metric.total"),
-        value: hasSummary ? formatTokens(summaryTotalTokens) : "—",
-        title: hasSummary ? formatTokensTooltip(summaryTotalTokens) : undefined,
-        valueClassName: "text-white",
-      },
-      {
-        label: copy("usage.metric.input"),
-        value: hasSummary ? formatTokens(summary?.input_tokens) : "—",
-        title: hasSummary ? formatTokensTooltip(summary?.input_tokens) : undefined,
-      },
-      {
-        label: copy("usage.metric.output"),
-        value: hasSummary ? formatTokens(summary?.output_tokens) : "—",
-        title: hasSummary ? formatTokensTooltip(summary?.output_tokens) : undefined,
-      },
-      {
-        label: copy("usage.metric.cached_input"),
-        value: hasSummary ? formatTokens(summary?.cached_input_tokens) : "—",
-        title: hasSummary ? formatTokensTooltip(summary?.cached_input_tokens) : undefined,
-      },
-      {
-        label: copy("usage.metric.reasoning_output"),
-        value: hasSummary ? formatTokens(summary?.reasoning_output_tokens) : "—",
-        title: hasSummary ? formatTokensTooltip(summary?.reasoning_output_tokens) : undefined,
-      },
-    ],
-    [
-      summary?.cached_input_tokens,
-      summary?.input_tokens,
-      summary?.output_tokens,
-      summary?.reasoning_output_tokens,
-      summaryTotalTokens,
-      hasSummary,
-      formatTokens,
-      formatTokensTooltip,
-    ],
-  );
 
   const summaryCostValue = useMemo(
     () => formatSummaryCost(summary?.total_cost_usd, { modelBreakdown, currency, rate }),
@@ -1308,8 +767,7 @@ export function DashboardPage({
   );
 
   const shareCardData = useShareCardData({
-    enabled: shareModalOpen,
-    handle: identityDisplayName,
+    handle: copy("dashboard.identity.fallback"),
     startDate: identityStartDate,
     activeDays,
     summary,
@@ -1318,8 +776,6 @@ export function DashboardPage({
     periodFrom: from,
     periodTo: to,
     heatmap,
-    accessToken: typeof accessToken === "string" ? accessToken : null,
-    userId: auth?.userId || null,
     currency,
     exchangeRate: rate,
   });
@@ -1330,51 +786,7 @@ export function DashboardPage({
   const closeCostModal = useCallback(() => setCostModalOpen(false), []);
   const costInfoEnabled = summaryCostValue && summaryCostValue !== "-" && fleetData.length > 0;
 
-  const installInitCmdBase = copy("dashboard.install.cmd.init");
-  const resolvedLinkCode = !linkCodeExpired ? linkCode : null;
-  const installInitCmdCopy = resolvedLinkCode
-    ? copy("dashboard.install.cmd.init_link_code", {
-        link_code: resolvedLinkCode,
-      })
-    : installInitCmdBase;
-  const installInitCmdDisplay = installInitCmdBase;
   const installSyncCmd = copy("dashboard.install.cmd.sync");
-  const installCopyLabel = resolvedLinkCode
-    ? copy("dashboard.install.copy")
-    : copy("dashboard.install.copy_base");
-  const installCopiedLabel = copy("dashboard.install.copied");
-  const sessionExpiredCopyLabel = copy("dashboard.session_expired.copy_label");
-  const sessionExpiredCopiedLabel = copy("dashboard.session_expired.copied");
-  const hasActiveDeviceToken = Boolean(
-    userStatus?.install?.has_active_device_token ?? userStatus?.install?.hasActiveDeviceToken,
-  );
-  const shouldShowInstall = shouldShowInstallCard({
-    publicMode,
-    screenshotMode,
-    forceInstall,
-    accessEnabled,
-    heatmapLoading,
-    activeDays,
-    hasActiveDeviceToken,
-  });
-  const installPrompt = copy("dashboard.install.prompt");
-
-  const handleCopyInstall = useCallback(async () => {
-    if (!installInitCmdCopy) return;
-    const didCopy = await safeWriteClipboard(installInitCmdCopy);
-    if (!didCopy) return;
-    setInstallCopied(true);
-    window.setTimeout(() => setInstallCopied(false), 2000);
-  }, [installInitCmdCopy]);
-
-  const handleCopySessionExpired = useCallback(async () => {
-    if (!installInitCmdBase) return;
-    const didCopy = await safeWriteClipboard(installInitCmdBase);
-    if (!didCopy) return;
-    setSessionExpiredCopied(true);
-    window.setTimeout(() => setSessionExpiredCopied(false), 2000);
-  }, [installInitCmdBase]);
-
   const dailyEmptyTemplate = useMemo(
     () => copy("dashboard.daily.empty", { cmd: "{{cmd}}" }),
     [resolvedLocale],
@@ -1385,67 +797,26 @@ export function DashboardPage({
     return [parts[0], parts.slice(1).join("{{cmd}}")];
   }, [dailyEmptyTemplate]);
 
-  // Header 和 Footer 已简化，不显示登录/GitHub等
-  const headerStatus = null;
-  const headerRight = null;
-  const footerLeftContent = null;
-
-  const showExpiredGate = sessionSoftExpired && !publicMode;
-  // 使用上面定义的 isLocalMode
-  const requireAuthGate = !signedIn && !mockEnabled && !sessionSoftExpired && !isLocalMode;
-  const showAuthGate = requireAuthGate && !publicMode;
-
-  useEffect(() => {
-    if (showExpiredGate || showAuthGate || initialDashboardLoading) return;
-    setDashboardContentShown(true);
-  }, [initialDashboardLoading, showAuthGate, showExpiredGate]);
-
   const dashboardCardOrder = useDashboardCardOrder(
     LEFT_CARD_ORDER_DEFAULTS,
     RIGHT_CARD_ORDER_DEFAULTS,
   );
 
-  useEffect(() => {
-    if (mainContentVisibleNotifiedRef.current) return;
-    if (showExpiredGate || showAuthGate) return;
-    if (usageLoadingState) return;
-    mainContentVisibleNotifiedRef.current = true;
-    onMainContentVisible?.();
-  }, [onMainContentVisible, showAuthGate, showExpiredGate, usageLoadingState]);
-
   return (
     <>
+    {(syncFailed || usageError) && <p role="alert" className="mx-6 mt-4 text-sm text-amber-700 dark:text-amber-300">{copy("local.sync_failed")}</p>}
     <DashboardView
-      cloudNotice={cloudNotice}
+      revision={revision}
       copy={copy}
-      accountView={accountView}
-      accountScopeSwitchable={accountScopeSwitchable}
       onOpenShare={openShareModal}
       screenshotMode={screenshotMode}
-      showExpiredGate={showExpiredGate}
-      showAuthGate={showAuthGate}
-      identityDisplayName={identityDisplayName}
       identityStartDate={identityStartDate}
       activeDays={activeDays}
-      identitySubscriptions={identitySubscriptions}
-      identityScrambleDurationMs={identityScrambleDurationMs}
       projectUsageEntries={projectUsageEntries}
       projectUsageLimit={projectUsageLimit}
       setProjectUsageLimit={setProjectUsageLimit}
       projectDetailQuery={{ from, to, timeZone, tzOffsetMinutes }}
       topModels={topModels}
-      signedIn={signedIn}
-      publicMode={publicMode}
-      isLocalMode={isLocalMode}
-      shouldShowInstall={shouldShowInstall}
-      installPrompt={installPrompt}
-      handleCopyInstall={handleCopyInstall}
-      installCopied={installCopied}
-      installCopiedLabel={installCopiedLabel}
-      installCopyLabel={installCopyLabel}
-      installInitCmdDisplay={installInitCmdDisplay}
-      linkCodeLoading={linkCodeLoading}
-      linkCodeError={linkCodeError}
       trendRowsForDisplay={trendRowsForDisplay}
       trendFromForDisplay={trendFromForDisplay}
       trendToForDisplay={trendToForDisplay}
@@ -1462,7 +833,6 @@ export function DashboardPage({
       onCustomRangeApply={handleCustomRangeApply}
       customRangeOpen={customRangeOpen}
       onCustomRangeOpenChange={handleCustomRangeOpenChange}
-      metricsRows={metricsRows}
       summaryLabel={summaryLabel}
       summaryValue={summaryValue}
       hasSummary={hasSummary}
@@ -1470,27 +840,14 @@ export function DashboardPage({
       providersLoading={modelBreakdownLoading}
       summaryFullValue={displayTotalTokens}
       onToggleSummaryFormat={toggleSummaryFormat}
-      summaryTotalTokensRaw={toFiniteNumber(summaryTotalTokens) || 0}
       summaryCostValue={summaryCostValue}
       summaryConversationsValue={summaryConversationsValue}
       rollingUsage={rolling}
       costInfoEnabled={costInfoEnabled}
       openCostModal={openCostModal}
-      allowBreakdownToggle={allowBreakdownToggle}
-      coreIndexCollapsed={coreIndexCollapsed}
-      setCoreIndexCollapsed={setCoreIndexCollapsed}
-      coreIndexCollapseLabel={coreIndexCollapseLabel}
-      coreIndexExpandLabel={coreIndexExpandLabel}
-      coreIndexCollapseAria={coreIndexCollapseAria}
-      coreIndexExpandAria={coreIndexExpandAria}
       refreshAll={handleUsageRefresh}
       usageLoadingState={usageLoadingState}
       announceUsageLoading={manualSyncLoading}
-      initialDashboardLoading={initialDashboardLoading}
-      usageError={usageError}
-      rangeLabel={rangeLabel}
-      timeZoneRangeLabel={timeZoneRangeLabel}
-      usageSourceLabel={usageSourceLabel}
       fleetData={fleetData}
       hasDetailsActual={hasDetailsActual}
       dailyEmptyPrefix={dailyEmptyPrefix}
@@ -1517,23 +874,13 @@ export function DashboardPage({
       costModalOpen={costModalOpen}
       closeCostModal={closeCostModal}
       deviceOptions={deviceOptions}
-      selectedDevice={deviceFilterValue}
+      selectedDevice={selectedDevice || ""}
       onDeviceChange={(v) => {
-        if (accountScopeSwitchable) {
-          const next = resolveUnifiedDeviceFilterChange(v);
-          setAccountScopeOverride(next.scopeOverride);
-          if (next.scopeOverride === null && !publicMode) {
-            recordCloudPromptIntent(auth?.userId, "view");
-          }
-          setSelectedDevice(next.deviceId);
-          return;
-        }
-        if (accountView && !publicMode) recordCloudPromptIntent(auth?.userId, "view");
         setSelectedDevice(v || null);
       }}
       deviceUsageBlock={deviceUsageBlock}
-      localHistoryOnly={!accountView && activeDevices.some((device) => device.imported_at)}
-      localHistoryRevision={accountView ? 0 : localUsageRevision}
+      localHistoryOnly={activeDevices.some((device) => device.imported_at)}
+      localHistoryRevision={localRevision}
       leftCardOrder={dashboardCardOrder.left.order}
       onLeftReorder={dashboardCardOrder.left.reorder}
       rightCardOrder={dashboardCardOrder.right.order}
@@ -1543,7 +890,6 @@ export function DashboardPage({
       open={shareModalOpen}
       onClose={closeShareModal}
       data={shareCardData}
-      twitterText={screenshotTwitterText}
     />
     </>
   );

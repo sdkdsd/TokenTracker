@@ -1,5 +1,6 @@
 "use strict";
 
+const { summarizeGenerationSpeed } = require("../src/lib/session-analytics");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -22,7 +23,6 @@ const {
 const { readZcodeDbMessages, parseOpencodeDbIncremental, zcodeDbHasContent, hasZcodeCursorState, resolveZcodeInstallPaths } = require("../src/lib/rollout");
 const { multiInstallParse } = require("../src/lib/multi-install-parser");
 const { cmdSync } = require("../src/commands/sync");
-const { cmdStatus } = require("../src/commands/status");
 const { openCursorStore, readCursorStateSummary } = require("../src/lib/cursor-store");
 const { withHome } = require("./helpers/with-home");
 const { mockPlatform, mockMethod } = require("./helpers/mock");
@@ -204,6 +204,10 @@ sqliteTest("native ZCode session: disjoint tokens, priced cost, tokens/s and tur
   assert.equal(row.cost_is_partial, false);
   // Speed: (1000 + 300) tokens over (10000 + 8000) ms of completed requests;
   // the 50-token request and every blocked/failed row never become samples.
+  const [speed] = summarizeGenerationSpeed(rows).rows;
+  assert.equal(speed.kind, "end_to_end");
+  assert.equal(speed.tokens_per_second, 1300 / 18);
+  assert.equal(speed.coverage, 2 / 3);
   assert.equal(row.performance.estimated_output_tokens, 1300);
   assert.equal(row.performance.estimated_duration_ms, 18000);
   assert.equal(row.performance.estimated_request_count, 2);
@@ -625,7 +629,12 @@ sqliteTest("a forced scan under a real SQLite lock invalidates TTL and unchanged
   }
 });
 
-const wslTest = DatabaseSync && process.platform === "win32" ? test : test.skip;
+// Use real SQLite files in an isolated home. Simulate only platform dispatch
+// on POSIX so the install-selection and recovery cases still run in CI.
+const wslTest = (name, run) => sqliteTest(name, async (t) => {
+  if (process.platform !== "win32") mockPlatform(t, "win32");
+  await run(t);
+});
 
 function buildDualDbs(t) {
   const native = buildDb(t, (db) => {
@@ -797,18 +806,7 @@ for (const mode of ["wsl-first", "native-first"]) {
       const trackerDir = path.join(native.home, ".tokentracker", "tracker");
       const queuePath = path.join(trackerDir, "queue.jsonl");
       const projectQueuePath = path.join(trackerDir, "project.queue.jsonl");
-      const statusZcode = async () => {
-        // Let node:test flush the previous test's result before capturing CLI output.
-        await new Promise((resolve) => setImmediate(resolve));
-        let output = "";
-        const write = process.stdout.write;
-        process.stdout.write = (chunk) => { output += chunk; return true; };
-        try { await cmdStatus(); } finally { process.stdout.write = write; }
-        return output.split("\n").find((line) => line.startsWith("- ZCode:"));
-      };
       try {
-        // The diagnostic must use empty-shell fallback even before the first sync.
-        assert.ok((await statusZcode()).includes(populated.dbPath));
         await cmdSync(["--auto", "--source=zcode"], { cursorStoreOptions: { forceV2 } });
         const first = fs.readFileSync(queuePath, "utf8");
         const firstProject = fs.readFileSync(projectQueuePath, "utf8");
@@ -831,9 +829,6 @@ for (const mode of ["wsl-first", "native-first"]) {
           const sessions = await scanZcodeSessions(discovered.zcode);
           assert.deepEqual(sessions.map((row) => row.session_id), ["fallback"]);
           assert.equal(sessions[0].total_tokens, 900);
-          const status = await statusZcode();
-          assert.ok(status.includes(populated.dbPath));
-          assert.ok(!status.includes(empty.dbPath));
         }
         const fallbackDb = new DatabaseSync(populated.dbPath);
         insertModelUsage(fallbackDb, { id: "fallback-new-request", sessionId: "fallback", input: 100, output: 100 });
@@ -918,14 +913,6 @@ for (const mode of ["wsl-first", "native-first"]) {
       const cursorsPath = path.join(trackerDir, "cursors.json");
       const queuePath = path.join(trackerDir, "queue.jsonl");
       const projectQueuePath = path.join(trackerDir, "project.queue.jsonl");
-      const statusZcode = async () => {
-        await new Promise((resolve) => setImmediate(resolve));
-        let output = "";
-        const write = process.stdout.write;
-        process.stdout.write = (chunk) => { output += chunk; return true; };
-        try { await cmdStatus(); } finally { process.stdout.write = write; }
-        return output.split("\n").find((line) => line.startsWith("- ZCode:"));
-      };
       const queuedTotal = (content) => {
         const latest = new Map(content.trim().split("\n").filter(Boolean).map((line) => {
           const row = JSON.parse(line);
@@ -962,7 +949,6 @@ for (const mode of ["wsl-first", "native-first"]) {
         // Read-only commands also need the entire pre-marker cursor history,
         // before sync has had an opportunity to persist the marker.
         assert.deepEqual((await discoverSessionFiles(native.home, process.env, { probeWsl: true })).zcode, [preferred.dbPath]);
-        assert.ok((await statusZcode()).includes(preferred.dbPath));
         const diagnostics = {};
         await cmdSync(["--auto", "--from-retry", "--source=zcode"], {
           cursorStoreOptions: { forceV2 }, scanSources: ["zcode"], diagnostics,
@@ -978,9 +964,6 @@ for (const mode of ["wsl-first", "native-first"]) {
         const discovered = await discoverSessionFiles(native.home, process.env, { probeWsl: true });
         assert.deepEqual(discovered.zcode, [preferred.dbPath]);
         assert.deepEqual(await scanZcodeSessions(discovered.zcode), []);
-        const status = await statusZcode();
-        assert.ok(status.includes(preferred.dbPath));
-        assert.ok(!status.includes(alternate.dbPath));
 
         const restored = new DatabaseSync(preferred.dbPath);
         insertSession(restored, { id: "old-preferred", directory: "/repo/preferred" });

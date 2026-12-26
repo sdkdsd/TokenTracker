@@ -27,7 +27,7 @@ test("sessions response cache expires instead of pinning an empty result", async
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tt-sessions-response-cache-"));
   const trackerDir = path.join(tmp, ".tokentracker", "tracker");
   await fs.promises.mkdir(trackerDir, { recursive: true });
-  await fs.promises.writeFile(path.join(trackerDir, "session.queue.jsonl"), "");
+  await fs.promises.writeFile(path.join(trackerDir, "session.local.jsonl"), "");
   const originalHome = os.homedir;
   const originalBuild = sessionAnalytics.buildSessionAnalytics;
   const originalNow = Date.now;
@@ -69,7 +69,7 @@ test("refresh caches the response after creating the sidecar", async () => {
   sessionAnalytics.buildSessionAnalytics = async () => {
     buildCalls += 1;
     if (buildCalls === 1) {
-      await fs.promises.writeFile(path.join(trackerDir, "session.queue.jsonl"), "");
+      await fs.promises.writeFile(path.join(trackerDir, "session.local.jsonl"), "");
     }
     return [];
   };
@@ -90,7 +90,7 @@ test("include_buckets is part of the response cache key and omits usage buckets"
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tt-sessions-buckets-cache-"));
   const trackerDir = path.join(tmp, ".tokentracker", "tracker");
   await fs.promises.mkdir(trackerDir, { recursive: true });
-  await fs.promises.writeFile(path.join(trackerDir, "session.queue.jsonl"), "");
+  await fs.promises.writeFile(path.join(trackerDir, "session.local.jsonl"), "");
   const originalHome = os.homedir;
   const originalBuild = sessionAnalytics.buildSessionAnalytics;
   let buildCalls = 0;
@@ -135,7 +135,7 @@ test("include_model_detail is part of the response cache key and projects model 
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tt-sessions-model-detail-"));
   const trackerDir = path.join(tmp, ".tokentracker", "tracker");
   await fs.promises.mkdir(trackerDir, { recursive: true });
-  await fs.promises.writeFile(path.join(trackerDir, "session.queue.jsonl"), "");
+  await fs.promises.writeFile(path.join(trackerDir, "session.local.jsonl"), "");
   const originalHome = os.homedir;
   const originalBuild = sessionAnalytics.buildSessionAnalytics;
   let buildCalls = 0;
@@ -185,4 +185,63 @@ test("include_model_detail is part of the response cache key and projects model 
     sessionAnalytics.buildSessionAnalytics = originalBuild;
     await fs.promises.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("local browser API caches pages and detail separately and returns sample coverage for the selected day", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tt-session-http-"));
+  const saved = process.env;
+  process.env = { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
+    PATH: saved.PATH, SystemRoot: saved.SystemRoot, TOKENTRACKER_WSL_MODE: "native-only" };
+  const originalHome = os.homedir;
+  os.homedir = () => home;
+  t.after(() => {
+    os.homedir = originalHome;
+    process.env = saved;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const trackerDir = path.join(home, ".tokentracker", "tracker");
+  const dir = path.join(home, ".claude", "projects", "fixture");
+  fs.mkdirSync(trackerDir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true });
+  for (const id of ["a", "b", "c"]) {
+    const events = [
+      { type: "user", sessionId: id, uuid: "u", timestamp: "2026-09-14T16:01:00Z", message: { content: "private test text" } },
+      { type: "assistant", sessionId: id, uuid: "a", parentUuid: "u", timestamp: "2026-09-14T16:01:04Z",
+        message: { id: "m-" + id, model: "model-a", stop_reason: "end_turn", usage: { input_tokens: 40, output_tokens: 400 } } },
+    ];
+    fs.writeFileSync(path.join(dir, id + ".jsonl"), events.map(JSON.stringify).join("\n") + "\n");
+  }
+  const queuePath = path.join(trackerDir, "queue.jsonl");
+  fs.writeFileSync(queuePath, JSON.stringify({ source: "gemini", model: "model-b", hour_start: "2026-09-14T16:00:00Z",
+    input_tokens: 100, output_tokens: 150, total_tokens: 250 }) + "\n");
+  const handler = createLocalApiHandler({ queuePath, trackerDataDir: trackerDir });
+  const query = "?from=2026-09-15&to=2026-09-15&tz=Asia%2FShanghai";
+  const sessions = "/functions/tokentracker-sessions" + query;
+  const list = sessions + "&limit=1&include_buckets=0&include_model_detail=0";
+  const a = await callEndpoint(handler, list);
+  const b = await callEndpoint(handler, list + "&offset=1");
+  assert.equal(a.session_count, 3);
+  assert.equal(a.returned_count, 1);
+  assert.notEqual(a.sessions[0].session_hash, b.sessions[0].session_hash);
+  assert.equal(a.sessions[0].usage_buckets, undefined);
+  assert.equal(a.sessions[0].model_usage[0].input_tokens, undefined);
+  for (const page of [a, b, a]) {
+    const detail = await callEndpoint(handler, sessions + "&session_hash=" + page.sessions[0].session_hash);
+    assert.equal(detail.returned_count, 1);
+    assert.equal(detail.sessions[0].session_hash, page.sessions[0].session_hash);
+    assert.equal(detail.sessions[0].model_usage[0].input_tokens, 40);
+    assert.equal(detail.sessions[0].usage_buckets.length, 1);
+  }
+  const endpoint = "/functions/tokentracker-generation-speed" + query;
+  const speeds = await callEndpoint(handler, endpoint);
+  assert(!JSON.stringify(speeds).includes("private test text"));
+  assert.equal(speeds.rows.find((row) => row.source === "gemini").kind, "unknown");
+  const only = await callEndpoint(handler, endpoint + "&model=model-a&source=claude");
+  assert.equal(only.rows.length, 1);
+  assert.equal(only.rows[0].tokens_per_second, 100);
+  assert.equal(only.rows[0].sample_count, 3);
+  assert.equal(only.rows[0].coverage, 1);
+  assert.equal(only.rows[0].kind, "end_to_end");
+  const utc = await callEndpoint(handler, endpoint.replace("Asia%2FShanghai", "UTC"));
+  assert.deepEqual(utc.rows, []);
 });

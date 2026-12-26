@@ -1,5 +1,6 @@
 "use strict";
 
+const { summarizeGenerationSpeed } = require("../src/lib/session-analytics");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -259,4 +260,23 @@ sqliteTest("failed OpenCode rebuild retains complete cache and retries even with
 test("OpenCode resume commands reject flags and shell metacharacters", () => {
   assert.equal(resumeCommandFor("opencode", "ses_123"), "opencode --session ses_123");
   for (const id of ["--help", "abc;echo secret", "abc\nnode", "$(whoami)"]) assert.equal(resumeCommandFor("opencode", id), null);
+});
+
+sqliteTest("OpenCode speed uses completed API timestamps and disjoint generated tokens, never a delayed database update", async (t) => {
+  const f = fixture(t);
+  session(f, "ses_root");
+  const tokens = { input: 50000, output: 400, reasoning: 100, cache: { read: 90000, write: 5000 } };
+  message(f, { tokens });
+  message(f, { tokens, id: "incomplete", start: T0 + 30000, end: null });
+  message(f, { tokens, id: "error", start: T0 + 50000, end: T0 + 55000 });
+  f.db.exec("UPDATE message SET time_updated = time_created + 990000");
+  f.db.exec("UPDATE message SET data = json_set(data, '$.error', 'error') WHERE id = 'error'");
+  f.db.close();
+  const rows = await buildSessionAnalytics({ home: f.home });
+  const [speed] = summarizeGenerationSpeed(rows).rows;
+  assert.equal(speed.kind, "end_to_end");
+  assert.equal(speed.output_tokens, 500);
+  assert.equal(speed.duration_ms, 10000);
+  assert.equal(speed.tokens_per_second, 50);
+  assert.equal(speed.coverage, 1 / 3);
 });

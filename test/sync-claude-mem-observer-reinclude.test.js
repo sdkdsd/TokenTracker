@@ -83,7 +83,7 @@ test("reincludeClaudeMemObserverFiles resets observer cursors, removes hashes, a
   }
 });
 
-test("reincludeClaudeMemObserverFiles remaps the upload offset to a line boundary in the rewritten queue", async () => {
+test("reincludeClaudeMemObserverFiles preserves old upload state while correcting local rows", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-claude-mem-reinclude-offset-"));
   try {
     const queuePath = path.join(tmp, "queue.jsonl");
@@ -115,16 +115,7 @@ test("reincludeClaudeMemObserverFiles remaps the upload offset to a line boundar
     assert.deepEqual(rewritten.map((r) => r.input_tokens), [10, 5, 7]);
 
     const state = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-    // New offset must land exactly on the rewritten rows-1+2 boundary...
-    const newRow1 = JSON.stringify({ source: "claude", model: "claude-sonnet-4-5", input_tokens: 10 });
-    const expectedOffset = Buffer.byteLength(newRow1 + "\n" + row2 + "\n", "utf8");
-    assert.equal(state.offset, expectedOffset);
-    // ...so the unsent remainder is exactly the relabeled row3 — nothing lost.
-    const remainder = Buffer.from(rewrittenRaw, "utf8").subarray(state.offset).toString("utf8");
-    assert.deepEqual(
-      remainder.split("\n").filter(Boolean).map((l) => JSON.parse(l)),
-      [{ source: "claude", model: "claude-sonnet-4-5", input_tokens: 7 }],
-    );
+    assert.deepEqual(state, { offset: midRow3 });
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

@@ -46,7 +46,7 @@ export function resolvePreferredLocale(preference: any, languages = getBrowserLa
   const normalized = normalizeLocalePreference(preference);
   if (normalized !== SYSTEM_LOCALE) return normalized;
   // Use only the primary (most preferred) language, not any zh entry in the list.
-  // Many English macOS users keep zh-Hans-CN as a secondary language for input methods or
+  // Some users keep zh-Hans-CN as a secondary language for input methods or
   // fallback menus — scanning the whole array mis-resolves their primary "en" to Chinese.
   // See issue #54.
   const primary = languages

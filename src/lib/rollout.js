@@ -193,8 +193,6 @@ function isRolloutFileName(name) {
 // Compressed rollout archives cannot be tailed by byte offset: the cursor
 // stores compressed bytes while the parser consumes decompressed text. Treat
 // them as content-addressed snapshots — one parse per (inode, size) version —
-// reusing the DSH session's zstd machinery (built-in zlib first,
-// `@mongodb-js/zstd` fallback) including its multi-frame handling. Returns
 // null for a missing/non-file path; an empty archive yields no lines (the
 // same outcome as an empty uncompressed rollout).
 const CODEX_ROLLOUT_COMPRESSED_PATTERN = /^rollout-.*\.jsonl\.zstd?$/;
@@ -13496,8 +13494,6 @@ function resolveZedDbPath(env = process.env) {
 
 // Decode a row's BLOB payload into UTF-8 JSON text. Zed marks zstd-compressed
 // blobs with data_type="zstd"; older / smaller threads use data_type="json"
-// and store the bytes verbatim. Node 24+ has native zstd; Node 20 needs the
-// @mongodb-js/zstd fallback. Cap decoded size to mirror tokscale's safety net.
 async function decodeZedThreadBlob({ dataType, data }) {
   const type = (dataType || "").trim().toLowerCase();
   if (type === "json") {
@@ -13508,10 +13504,7 @@ async function decodeZedThreadBlob({ dataType, data }) {
   }
   if (type === "zstd") {
     const zlib = require("node:zlib");
-    const out =
-      typeof zlib.zstdDecompressSync === "function"
-        ? zlib.zstdDecompressSync(data)
-        : Buffer.from(await require("@mongodb-js/zstd").decompress(data));
+    const out = zlib.zstdDecompressSync(data, { maxOutputLength: MAX_ZED_THREAD_JSON_BYTES });
     if (out.length > MAX_ZED_THREAD_JSON_BYTES) {
       throw new Error(`decoded zstd blob exceeds ${MAX_ZED_THREAD_JSON_BYTES} bytes`);
     }
@@ -24492,7 +24485,7 @@ async function parseTraeCnApiIncremental({
 // Zstd artifacts are a concatenated-frame container: a single decompress call
 // decodes only the first frame (silently dropping every event line), so we
 // identify the frame boundaries and decode each frame independently —
-// built-in zlib zstd first, `@mongodb-js/zstd` as the Node 20 fallback —
+// the built-in Node 24 zstd decoder —
 // enforcing a cumulative plaintext bound as we go.
 // Dedup is a per-file `lastSeq` watermark — seq
 // is monotonic within an append-only session log, so a grow re-reads the file
@@ -24744,18 +24737,9 @@ function inspectDshZstdFrames(data, maxOutputBytes = DSH_SESSION_TEXT_MAX_BYTES)
   };
 }
 
-// Decode one already-isolated frame. Prefer Node's built-in zstd (22.15+):
-// the desktop bundles install dependencies with --ignore-scripts, so
-// @mongodb-js/zstd ships without its native binding there and the require()
-// would throw — silently skipping every compressed session (issue #465). The
-// MongoDB binding stays as the fallback for Node 20 CLI installs, where npm
-// runs install scripts normally.
+// Node 24 is shipped with the Windows application and includes zstd.
 async function decodeDshZstdFrame(frameBytes) {
-  const zlib = require("node:zlib");
-  if (typeof zlib.zstdDecompressSync === "function") {
-    return zlib.zstdDecompressSync(frameBytes);
-  }
-  return Buffer.from(await require("@mongodb-js/zstd").decompress(frameBytes));
+  return require("node:zlib").zstdDecompressSync(frameBytes);
 }
 
 // Decode one independent Harness append frame at a time; per-frame decoding

@@ -514,6 +514,7 @@ module.exports = {
   getRowPricing,
   computeRowCost,
   computeRowTierCosts,
+  reasoningFoldsIntoOutput,
   resetPricingForTests,
   MODEL_PRICING,
   ZERO_PRICING,

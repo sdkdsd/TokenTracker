@@ -3,6 +3,8 @@ const { test } = require("node:test");
 
 const { listSessionsForBrowser } = require("../src/lib/session-analytics");
 
+const sources = ["codex", "dsh", "antigravity", "claude", "zcode", "opencode"];
+
 const TOKEN_FIELDS = {
   input_tokens: 0,
   cached_input_tokens: 0,
@@ -74,6 +76,7 @@ test("session browser omits usage buckets on request and keeps lifetime facets",
   assert.equal(summary.sessions[0].total_tokens, 10);
   assert.equal(Object.hasOwn(summary.sessions[0], "usage_buckets"), false);
   assert.deepEqual(summary.facets, {
+    sources,
     projects: ["project-a", "project-b"],
     models: ["model-a", "model-b"],
   });
@@ -88,6 +91,7 @@ test("session browser keeps model performance while scoping", () => {
     first_response_sample_count: 1,
   };
   const scoped = row({
+    usage_buckets: [{ ...bucket("2026-07-18T01:10:00Z", 10), performance }, bucket("2026-07-19T01:10:00Z", 5)],
     model_usage: [{ model: "model-a", ...TOKEN_FIELDS, total_tokens: 15, cost_usd: 0.015, performance }],
   });
 
@@ -120,7 +124,7 @@ test("session browser facets only offer models the returned rows carry", () => {
     includeBuckets: false,
   });
 
-  assert.deepEqual(result.facets, { projects: ["project-a"], models: ["model-a"] });
+  assert.deepEqual(result.facets, { sources, projects: ["project-a"], models: ["model-a"] });
   assert.deepEqual(result.sessions[0].model_usage.map((usage) => usage.model), ["model-a"]);
   assert.equal(Object.hasOwn(result.sessions[0], "usage_buckets"), false);
 });

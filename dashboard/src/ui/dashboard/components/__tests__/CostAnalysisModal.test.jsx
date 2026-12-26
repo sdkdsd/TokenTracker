@@ -66,8 +66,6 @@ it("shows unpriced instead of a zero total when every model lacks a rate", () =>
 });
 
 it("keeps an exact total when the server sends no pricing metadata", () => {
-  // Older CLIs and the cloud function before deploy omit `pricing`; a free
-  // model's $0 must not turn the total into a lower bound.
   render(<CostAnalysisModal isOpen onClose={() => {}} fleetData={[{
     label: "CODEX", usd: 2, usage: 600,
     models: [

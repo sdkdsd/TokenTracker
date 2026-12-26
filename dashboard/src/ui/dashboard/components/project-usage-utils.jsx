@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 
 export function splitProjectKey(value) {
   if (typeof value !== "string" || !value) return { owner: "", repo: "" };
@@ -25,27 +25,7 @@ export function forgeKindFromHost(host) {
   return "generic";
 }
 
-// Only GitHub refs get an owner avatar — github.com/{owner}.png is a
-// static image URL (no API quota). Non-GitHub hosts (self-hosted GitLab
-// etc.) must NOT be mapped onto a same-named GitHub user's avatar.
-export function githubOwnerFor(projectRef, owner) {
-  if (!owner) return "";
-  return forgeKindFromHost(projectRefHost(projectRef)) === "github" ? owner : "";
-}
-
-export function ProjectAvatar({ githubOwner, letter, size = "w-8 h-8" }) {
-  const [imageFailed, setImageFailed] = useState(false);
-  if (githubOwner && !imageFailed) {
-    return (
-      <img
-        src={`https://github.com/${githubOwner}.png?size=80`}
-        alt=""
-        loading="lazy"
-        onError={() => setImageFailed(true)}
-        className={`${size} rounded-md object-cover bg-oai-gray-100 dark:bg-oai-gray-800 flex-shrink-0`}
-      />
-    );
-  }
+export function ProjectAvatar({ letter, size = "w-8 h-8" }) {
   return (
     <div
       className={`${size} rounded-md oai-bg-elevated flex items-center justify-center oai-text-caption font-medium text-oai-gray-500 dark:text-oai-gray-300 flex-shrink-0`}

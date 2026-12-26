@@ -2,10 +2,7 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs/promises");
 const fssync = require("node:fs");
-const cp = require("node:child_process");
 const readline = require("node:readline");
-const { functionUrlFor, fetchFunctionResponse } = require("../lib/function-url");
-const { cloudUsageResetBlocksUpload, finishCloudDeviceUsageReset } = require("../lib/cloud-usage-reset");
 const { KIMI_MODEL_REPAIR_KEY, repairKimiModelAttribution } = require("../lib/kimi-model-repair");
 const { readSqliteJsonRows } = require("../lib/sqlite-reader");
 
@@ -22,11 +19,10 @@ const {
 const {
   ensureDir,
   readJson,
+  readJsonStrict,
   writeJson,
-  chmod600IfPossible,
   openLock,
   inspectLock,
-  updateJsonLocked,
 } = require("../lib/fs");
 const { physicalJsonlRecords } = require("../lib/jsonl-lines");
 const { countRecordOnlyFiles, formatRecordOnlyWarning } = require("../lib/codex-usage-record");
@@ -164,31 +160,13 @@ const {
   resolveZcodeInstallPaths,
 } = require("../lib/rollout");
 const { computeClaudeGroundTruthBuckets } = require("../lib/claude-categorizer");
-const { createProgress, renderBar, formatNumber, formatBytes } = require("../lib/progress");
-const {
-  DEFAULTS: AUTO_UPLOAD_DEFAULTS,
-  normalizeState: normalizeUploadState,
-  decideAutoUpload,
-  recordUploadFailure,
-  recordUploadSuccess,
-  parseRetryAfterMs,
-} = require("../lib/upload-throttle");
-const { compactPendingQueue, iterateQueueLines, sessionSnapshotMs } = require("../lib/upload-queue");
-const AUTO_UPLOAD_CONFIG = {
-  intervalMs: 15 * 60_000,
-  batchSize: 200,
-  maxBatchesSmall: 5,
-  maxBatchesLarge: 100,
-};
-const UPLOAD_BUDGET_MS = 90_000;
-const { maybeSendHeartbeat } = require("../lib/telemetry");
+const { createProgress, renderBar, formatNumber } = require("../lib/progress");
 const {
   isCursorInstalled,
   extractCursorSessionToken,
   fetchCursorUsageCsv,
   parseCursorCsv,
 } = require("../lib/cursor-config");
-const { purgeProjectUsage } = require("../lib/project-usage-purge");
 const {
   fetchTraeCnUsageWithAuth,
   readTraeCnAuthFromStorage,
@@ -200,7 +178,6 @@ const {
   openCursorStore,
 } = require("../lib/cursor-store");
 const { resolveTrackerPaths } = require("../lib/tracker-paths");
-const { readCloudSyncEnabled } = require("../lib/cloud-sync-prefs");
 const {
   appendUniqueDirs,
   extraScanRootPaths,
@@ -209,19 +186,6 @@ const {
   resolveScanRoots,
   scanRootDirState,
 } = require("../lib/scan-roots");
-const { resolveRuntimeConfig, isLegacyInsforgeBaseUrl } = require("../lib/runtime-config");
-const { resolveDeviceTokenPresence } = require("../lib/cloud-device-token");
-
-function formatSyncUploadSummaryLine({ runtimeDeviceToken, uploadResult, tokenPresentOnDisk }) {
-  if (runtimeDeviceToken) {
-    return `- Uploaded: ${uploadResult.inserted} inserted, ${uploadResult.skipped} skipped`;
-  }
-  if (tokenPresentOnDisk) {
-    return "- Uploaded: skipped (handled by local server; device token is set)";
-  }
-  return "- Uploaded: skipped (no device token)";
-}
-
 const { extractTokenCount } = require("../lib/codex-rollout-parser");
 const {
   consumeUsageDelta,
@@ -245,53 +209,23 @@ const CLAUDE_MEM_OBSERVER_PATH_SEGMENT = "--claude-mem-observer-sessions";
 //       claude hour (even just a user-message conv-count++) would re-emit
 //       the entire hour as one aggregate row under model=DEFAULT_MODEL,
 //       causing a different inflation path. v3 leaves groupQueued alone.
-//   (b) v2 only repaired the main queue.jsonl. project.queue.jsonl still
-//       carried historical claude-mem observer rows (project_key=
-//       "claude-mem/observer-sessions") and the project totals on the
-//       Project Usage panel stayed inflated. v3 drops every claude /
-//       claude-mem row from project.queue.jsonl too, and resets the
-//       matching cursors.projectHourly + project.queue.state offset.
+// Project history is kept independently. A partial set of session logs
+// cannot safely reconstruct the project attribution of earlier entries.
 // v4 fixes the dedup short-circuit (issue #64): v3's ground-truth scan
 // itself used `if (msgId && reqId)` to build the dedup key, which silently
 // disabled dedup for any provider whose jsonl entries lack `requestId`
 // (DeepSeek/Kimi/Mimo/MiniMax anthropic-compatible endpoints, plus Claude
 // Code's sub-agent / thinking transport paths). The repaired ground truth
 // was therefore inflated by 1.6–3.7x on those providers — v3 left it that
-// way.
-// v6 was bumped in 0.26.3 to re-run the repair with the zero-usage dedup fix
-// applied. SHIPPING 0.26.3 caused catastrophic data loss on every upgrader
-// whose ~/.claude session jsonls had been pruned by Claude Code's own
-// cleanup: the repair does atomic-drop + rescan, so any hour_start no longer
-// represented in the on-disk logs is silently removed from queue.jsonl. On
-// the reporter's machine this wiped 2.17B claude tokens (-1.27B opus-4-7,
-// -474M opus-4-6, -376M sonnet-4-5, -48M haiku, -6M sonnet-4-6). The
-// upload-offset reset also propagated the damage to the cloud.
-// 0.26.4 HALTS back at v4 so the buggy atomic-rewrite path stops auto-firing
-// on existing installs. The dedup fixes in parseClaudeFile /
-// categorizeSessionFile / computeClaudeGroundTruthBuckets are KEPT — they are
-// correct in isolation, and any future repair will produce the right answer
-// for whatever data is actually on disk. A targeted, log-gap-safe mimo
-// migration will ship later under its own key.
+// way. Rebuild only when the historical buckets remain reproducible.
 const CLAUDE_GROUND_TRUTH_REPAIR_KEY = "claudeGroundTruthRepair_2026_05_v4";
-// One-time full re-upload: the cloud ingest dropped `conversation_count` to 0
-// from 2026-04-18 until the 2026-06-10 field-mapping fix (it read
-// `b.conversations`; queue rows carry `conversation_count`). Historical cloud
-// rows can only be repaired from each user's local queue.jsonl — resetting the
-// upload offset replays the full queue and the ingest's whole-row upsert
-// overwrites every historical bucket with the correct conversation counts
-// (token columns replay to the same final values: last emission per key wins,
-// exactly how the cloud rows were built the first time).
-const CLOUD_CONVERSATIONS_BACKFILL_KEY = "cloudConversationsBackfill_2026_06";
 // One-time repair (#187): until the codexHashes event-dedup landed, a Codex
 // session file rewritten with a new inode (Codex-Manager atomically rewrites
 // sessions/ files to patch the provider on every account switch) was re-scanned
 // from offset 0 and its tokens re-added to the persistent hourly buckets. This
 // rebuilds the codex buckets from disk (event-deduped), atomically drops the
-// inflated codex rows from queue.jsonl, and resets the upload offset so the
-// corrected values overwrite the cloud. GUARDED: skips if any codex session
-// file that previously contributed is no longer on disk (deleted, or moved to
-// ~/.codex/archived_sessions/ which sync does not scan) — clearing its bucket
-// would lose that history (ref the v6 ground-truth-repair data-loss incident).
+// inflated codex rows from queue.jsonl. Skip the rebuild when previously
+// contributing files can no longer be located.
 const CODEX_RESCAN_DEDUP_REPAIR_KEY = "codexRescanDedupRepair_2026_06";
 // One-time repair (#169 follow-up): forked Codex rollouts replay the parent
 // session's token history into the child file, and until the same-day burst
@@ -301,8 +235,7 @@ const CODEX_RESCAN_DEDUP_REPAIR_KEY = "codexRescanDedupRepair_2026_06";
 // inflated history. This re-runs the exact #187 guarded rebuild under a new key
 // — the rebuild re-parses every codex file with the CURRENT (fork-aware)
 // parser, so replay rows are excluded — and inherits all its safety properties
-// (unreproducible-session skip, atomic throwaway rebuild, queue strip, upload
-// offset reset for the cloud overwrite). Pre-gated: installs with no forked
+// (unreproducible-session skip and atomic rebuild). Installs without a forked
 // rollout on disk carry no fork phantom and mark done without the rebuild.
 const CODEX_FORK_REPLAY_REPAIR_KEY = "codexForkReplayRepair_2026_07";
 // One-time repair for Codex rollouts that contain token counters from multiple
@@ -313,7 +246,6 @@ const CODEX_FORK_REPLAY_REPAIR_KEY = "codexForkReplayRepair_2026_07";
 // contributing rollout before committing the rebuild. The new key is required
 // so installs that finalized the original migration on a false negative retry.
 const CODEX_USAGE_LINEAGE_REPAIR_KEY = "codexUsageLineageRepair_2026_07_v2";
-const LEGACY_BASE_URL_MIGRATION_NOTE = "reset_after_legacy_baseurl_migration_2026_07";
 // Keep the one escalated desktop refresh bounded; explicit full syncs can retry
 // the same migration without this ceiling when the history needs a deeper scan.
 const CODEX_BACKGROUND_LINEAGE_SCAN_MAX_BYTES = 1024 * 1024;
@@ -326,11 +258,6 @@ const NOTIFY_LOCK_POLL_MS = 5_000;
 const PRIORITY_LOCK_WAIT_MS = 90_000;
 const PRIORITY_LOCK_POLL_MS = 250;
 const CODEX_COLD_SCAN_AUDIT_MAX_SYNCS = 288;
-// 0.57.0 mis-attributed mimocode's mirrored Claude/claude-mem history to
-// source=mimo (read the whole DB instead of only providerID=mimo rows). This
-// one-time repair purges all source=mimo data from the local queues + cursor
-// state so the next sync (providerID-filtered reader) rebuilds it correctly.
-const MIMO_PROVIDER_REPAIR_KEY = "mimoClaudeMislabelRepair_2026_06";
 const DSH_LEGACY_SOURCE_MIGRATION_KEY = "deepseekHarnessSourceMigration_2026_08";
 const ZCODE_NATIVE_USAGE_REPAIR_KEY = "zcodeNativeUsageRepair_2026_08";
 const ZCODE_INCLUSIVE_TOKEN_REPAIR_KEY = "zcodeInclusiveTokenRepair_2026_09";
@@ -388,6 +315,7 @@ const AUTO_SYNC_SOURCES = new Set([
   "openclaw",
   "opensquilla",
   "pi",
+  "prime-agent",
   "qoder",
   "qoder-cn",
   "reasonix",
@@ -472,7 +400,7 @@ async function acquireSyncLock(
     priorityPollMs = PRIORITY_LOCK_POLL_MS,
   } = {},
 ) {
-  const waitsForPriority = Boolean(opts.waitForLock || opts.drain || opts.publishAccount);
+  const waitsForPriority = Boolean(opts.waitForLock || opts.drain);
   let lock = await openLock(lockPath, {
     quietIfLocked: opts.auto || waitsForPriority,
   });
@@ -575,17 +503,6 @@ async function cmdSync(argv, context = {}) {
   const syncDiagnostics = diagnostics && typeof diagnostics === "object" ? diagnostics : null;
   const home = context.home || os.homedir();
   const trackerDir = context.trackerDataDir || (await resolveTrackerPaths({ home })).trackerDir;
-  // Manual CLI sync is a one-time upload request, without changing the toggle.
-  // Hooks, native publication and detached retries must honor the saved opt-in.
-  const requiresCloudSyncPref = opts.auto || opts.background || opts.fromRetry || opts.fromNotify || opts.fromOpenclaw ||
-    Boolean(process.env.TOKENTRACKER_LOCAL_SYNC_ATTEMPT_ID);
-  let cloudResetRuntime = null;
-  const canUpload = () => !cloudUsageResetBlocksUpload(trackerDir, {
-    ownerId: process.env.TOKENTRACKER_CLOUD_OWNER_ID,
-    baseUrl: cloudResetRuntime?.baseUrl || process.env.TOKENTRACKER_INSFORGE_BASE_URL,
-    deviceId: process.env.TOKENTRACKER_CLOUD_DEVICE_ID,
-  }) &&
-    (!requiresCloudSyncPref || readCloudSyncEnabled(trackerDir));
 
   await ensureDir(trackerDir);
   if (opts.fromOpenclaw) {
@@ -610,71 +527,16 @@ async function cmdSync(argv, context = {}) {
     const configPath = path.join(trackerDir, "config.json");
     const cursorsPath = path.join(trackerDir, "cursors.json");
     const queuePath = path.join(trackerDir, "queue.jsonl");
-    const queueStatePath = path.join(trackerDir, "queue.state.json");
     const projectQueuePath = path.join(trackerDir, "project.queue.jsonl");
-    const projectQueueStatePath = path.join(trackerDir, "project.queue.state.json");
-    const uploadThrottlePath = path.join(trackerDir, "upload.throttle.json");
     const grokSignalPath = path.join(trackerDir, "grok-last-session.json");
     const legacyGrokSignalPath = path.join(trackerDir, "tracker", "grok-last-session.json");
 
-    // Native publication owns backlog and failure-backoff retries on its next
-    // five-minute tick. Remove any legacy detached retry marker immediately so
-    // an already-sleeping retry process observes the missing marker and exits.
-    if (opts.publishAccount || !canUpload()) {
-      await clearAutoRetry(trackerDir);
+    const settings = await readJsonStrict(configPath);
+    if (settings.status !== "missing" && (settings.status !== "ok" || !settings.value ||
+        typeof settings.value !== "object" || Array.isArray(settings.value))) {
+      throw new Error("Cannot read tracker/config.json. Restore or repair it before scanning.");
     }
-
-    const config = await readJson(configPath);
-    let legacyBaseUrlMigration = null;
-    // One-time repair for installs initialized before the 2026-04-19 InsForge
-    // project migration (0.5.67): init preserved any persisted config.baseUrl,
-    // so those installs kept uploading to the retired b46ug8xu project until
-    // its backend went dark on 2026-07-27 — every upload since 503s while the
-    // dashboard shows no error (silent cloud outage). Reset the upload offset
-    // so the whole local queue replays into the current project, clear the 503
-    // backoff, then remove the retired URL as the final commit step. Keeping the
-    // URL until every prerequisite succeeds makes an interrupted migration
-    // retryable on the next sync. Device tokens are opaque random values looked
-    // up by SHA-256 hash in tokentracker_device_tokens (not JWT_SECRET-signed);
-    // the database was restored into the current project, so preserve the old
-    // token unless the local API has already minted a replacement from the
-    // user's current login session and passed it through the environment.
-    // Ingest is a whole-row upsert per bucket key, making replay idempotent.
-    if (config && isLegacyInsforgeBaseUrl(config.baseUrl) &&
-        !Object.hasOwn(process.env, "TOKENTRACKER_LOCAL_SYNC_DEVICE_TOKEN")) {
-      const priorQueueState = (await readJson(queueStatePath)) || {};
-      // Prepare the replay exactly once. The note survives successful batches,
-      // so retryable failures retain both their committed offset and backoff
-      // instead of restarting history and hammering the backend on every hook.
-      if (priorQueueState.note !== LEGACY_BASE_URL_MIGRATION_NOTE) {
-        await writeJson(queueStatePath, {
-          ...priorQueueState,
-          offset: 0,
-          updatedAt: new Date().toISOString(),
-          note: LEGACY_BASE_URL_MIGRATION_NOTE,
-        });
-        try {
-          await fs.unlink(uploadThrottlePath);
-        } catch (error) {
-          if (error?.code !== "ENOENT") throw error;
-        }
-      }
-      const replacementDeviceToken =
-        typeof process.env.TOKENTRACKER_DEVICE_TOKEN === "string"
-          ? process.env.TOKENTRACKER_DEVICE_TOKEN.trim()
-          : "";
-      const previousDeviceToken =
-        typeof config.deviceToken === "string" ? config.deviceToken.trim() : "";
-      // Do not commit either the replacement token or URL removal yet. The
-      // current backend must accept a token first; otherwise a stale environment
-      // token could destroy a valid restored credential and make recovery worse.
-      legacyBaseUrlMigration = {
-        previousDeviceToken,
-        replacementDeviceToken,
-        hadPersistedAnonKey: Object.prototype.hasOwnProperty.call(config, "anonKey"),
-        persistedAnonKey: config.anonKey,
-      };
-    }
+    const config = settings.value;
     // Scan roots (#657). Every producer — hook-fired sync, native background
     // refresh, CLI — must derive the SAME root list, and the cursor store's
     // codexRoots must come from that list: a rollout under a root the store
@@ -702,8 +564,6 @@ async function cmdSync(argv, context = {}) {
         : {}),
     });
     const cursors = cursorStore.cursors;
-    const uploadThrottle = normalizeUploadState(await readJson(uploadThrottlePath));
-    let uploadThrottleState = uploadThrottle;
     let grokHookSignal = null;
     let grokHookSignalPath = null;
     for (const candidate of [grokSignalPath, legacyGrokSignalPath]) {
@@ -754,8 +614,7 @@ async function cmdSync(argv, context = {}) {
       : null;
 
     const autoSourceScope = resolveAutoSourceScope(opts);
-    // --background controls local scan breadth; --drain only controls upload
-    // depth and lock priority. Plain `sync --drain` remains a full source scan.
+    // --drain remains a legacy alias for a priority local scan.
     const isBackgroundLightweightSync = opts.auto && opts.background;
     const isBackgroundAllLocalSync = isBackgroundLightweightSync && opts.allLocalSources;
     const isFullSourceScan = !autoSourceScope && !isBackgroundLightweightSync;
@@ -940,50 +799,44 @@ async function cmdSync(argv, context = {}) {
 
     if (isFullSourceScan) {
       await cursorStore.materializeAllCodexState(cursors);
-      await migrateRolloutCumulativeDeltaBuckets({ cursors, queuePath, rolloutFiles });
+      // A legacy cumulative-delta repair starts from byte zero. A missing
+      // install must never cause a second, destructive pass over its history.
+      const available = new Set(rolloutFiles.map(entry => entry.source));
+      const unavailable = Object.keys(cursors.hourly?.buckets || {}).some(key => {
+        const source = key.split("|", 1)[0];
+        return ["codex", "every-code"].includes(source) && !available.has(source);
+      });
+      if (!unavailable && isCodexHistoryCovered(cursors, rolloutFiles)) {
+        await migrateRolloutCumulativeDeltaBuckets({ cursors, queuePath, rolloutFiles });
+      }
       const codexRescanRepairRan = await repairCodexRescanInflation({
         cursors,
         queuePath,
-        queueStatePath,
         projectQueuePath,
-        projectQueueStatePath,
         rolloutFiles,
       });
       const codexForkRepairRan = await repairCodexForkReplayInflation({
         cursors,
         queuePath,
-        queueStatePath,
         projectQueuePath,
-        projectQueueStatePath,
         rolloutFiles,
         legacyRepairRan: codexRescanRepairRan,
       });
       await repairCodexInterleavedUsageInflation({
         cursors,
         queuePath,
-        queueStatePath,
         projectQueuePath,
-        projectQueueStatePath,
         rolloutFiles,
         legacyRepairRan: codexRescanRepairRan || codexForkRepairRan,
       });
-      await repairDroidDuplicateSessionInflation({ cursors, queuePath, queueStatePath });
-      await repairMimoClaudeMislabel({
-        cursors,
-        queuePath,
-        queueStatePath,
-        projectQueuePath,
-        projectQueueStatePath,
-      });
+      await repairDroidDuplicateSessionInflation({ cursors, queuePath });
     } else if (backgroundCodexUsageRepair) {
       await cursorStore.materializeAllCodexState(cursors);
       try {
         await repairCodexInterleavedUsageInflation({
           cursors,
           queuePath,
-          queueStatePath,
           projectQueuePath,
-          projectQueueStatePath,
           rolloutFiles,
           maxLineageScanBytes: CODEX_BACKGROUND_LINEAGE_SCAN_MAX_BYTES,
         });
@@ -1061,7 +914,7 @@ async function cmdSync(argv, context = {}) {
         break;
       }
     }
-    if ((isFullSourceScan || (opts.fromOpenclaw && !openclawSignal)) && sourceAllowed("openclaw")) {
+    if ((isFullSourceScan || isBackgroundAllLocalSync || (opts.fromOpenclaw && !openclawSignal)) && sourceAllowed("openclaw")) {
       try {
         for (const f of await resolveOpenclawSessionFiles(process.env)) {
           const key = openclawCursorKey(f);
@@ -1188,7 +1041,7 @@ async function cmdSync(argv, context = {}) {
       }
     }
     if (isFullSourceScan) {
-      await reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath, queueStatePath });
+      await reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath });
       // The ground-truth repair rebuilds every Claude queue row from the roots
       // it is given. A configured root that is absent or unreadable right now
       // (unmounted volume, permissions) may still hold history that an earlier
@@ -1226,9 +1079,6 @@ async function cmdSync(argv, context = {}) {
         await repairClaudeQueueFromGroundTruth({
           cursors,
           queuePath,
-          queueStatePath,
-          projectQueuePath,
-          projectQueueStatePath,
           rootDirs: claudeProjectsDirs,
         });
       }
@@ -1818,24 +1668,19 @@ async function cmdSync(argv, context = {}) {
             await repairZcodeNativeUsageMigration({
               cursors,
               queuePath,
-              queueStatePath,
               projectQueuePath,
-              projectQueueStatePath,
               rebuildFloorMs: zcodeRebuildFloorMs,
             });
           }
           await repairZcodeInclusiveTokenMigration({
             cursors,
             queuePath,
-            queueStatePath,
             projectQueuePath,
-            projectQueueStatePath,
             rebuildFloorMs: zcodeRebuildFloorMs,
           });
           await repairZcodePruneWindowRestore({
             cursors,
             queuePath,
-            queueStatePath,
             dbPaths: zcodeDbPaths,
           });
           zcodeResult = await multiInstallParse({
@@ -1870,7 +1715,7 @@ async function cmdSync(argv, context = {}) {
     // ── DeepSeek Harness — passive read of ~/.dsh/sessions session logs ──
     let dshResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0, deferredMigrations: 0 };
     if (sourceAllowed("dsh")) {
-      await migrateLegacyDeepseekHarnessSource({ cursors, queuePath, queueStatePath });
+      await migrateLegacyDeepseekHarnessSource({ cursors, queuePath });
       const dshSessionFiles = await resolveDshSessionFiles(process.env);
       if (dshSessionFiles.length > 0 || cursors.dsh) {
         if (progress?.enabled) {
@@ -2225,21 +2070,13 @@ async function cmdSync(argv, context = {}) {
       }
     }
 
-    // ── Cursor (API-based) ──
-    // One-time migration: earlier CLI versions mis-parsed the Cursor CSV after
-    // Cursor inserted new "Cloud Agent ID"/"Automation ID" columns, writing
-    // cursor records under model="unknown". Purge those local buckets, emit
-    // zero retractions so the cloud upserts overwrite them to zero, and reset
-    // the incremental cursor so the fixed parser re-fetches all affected rows.
-    if (isFullSourceScan) {
-      await migrateCursorUnknownBuckets({ cursors, queuePath });
-    }
-
     let cursorResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
     const cursorInstalled = cursorSyncDeps.isInstalled || isCursorInstalled;
     const cursorAuthExtractor = cursorSyncDeps.extractAuth || extractCursorSessionToken;
     const cursorUsageFetcher = cursorSyncDeps.fetchUsageCsv || fetchCursorUsageCsv;
-    if (sourceAllowed("cursor") && cursorInstalled({ home, trackerDir })) {
+    // Cursor has no local ledger. Do not touch provider credentials unless explicitly enabled.
+    const cursorEnabled = process.env.TOKENTRACKER_CURSOR_USAGE === "1" || !!cursorSyncDeps.fetchUsageCsv;
+    if (cursorEnabled && sourceAllowed("cursor") && cursorInstalled({ home, trackerDir })) {
       const cursorAuth = cursorAuthExtractor({ home, trackerDir });
       if (cursorAuth) {
         try {
@@ -2249,6 +2086,8 @@ async function cmdSync(argv, context = {}) {
           const csvText = await cursorUsageFetcher({ cookie: cursorAuth.cookie });
           const records = parseCursorCsv(csvText);
           if (records.length > 0) {
+            // Never retract a legacy bucket until a usable replacement has arrived.
+            if (isFullSourceScan) await migrateCursorUnknownBuckets({ cursors, queuePath });
             if (progress?.enabled) {
               progress.start(
                 `Parsing Cursor ${renderBar(0)} 0/${formatNumber(records.length)} records | buckets 0`,
@@ -2352,8 +2191,7 @@ async function cmdSync(argv, context = {}) {
           // contract is NOT PROVEN (no evidence that a missing session means
           // deleted/zero), so an empty response asserts nothing - no usage
           // mutation and no session states. Non-empty snapshots append one
-          // canonical session-state observation per CHANGED session (the
-          // cloud LWW upsert reconciles cross-device versions).
+          // canonical session-state observation per changed session.
           {
             if (progress?.enabled && traeCnSessions.length > 0) {
               progress.start(
@@ -2598,7 +2436,7 @@ async function cmdSync(argv, context = {}) {
       : [];
     if (isFullSourceScan && sourceAllowed("kimi") && sourceAllowed("kimi-code")) {
       await repairKimiModelAttribution({
-        cursors, queuePath, queueStatePath,
+        cursors, queuePath,
         legacyFiles: kimiWireFiles, officialFiles: kimiCodeWireFiles,
         parseLegacy: parseKimiIncremental, parseOfficial: parseKimiCodeIncremental,
         env: process.env,
@@ -2668,7 +2506,6 @@ async function cmdSync(argv, context = {}) {
         await repairCodebuddyLogJsonlOverlap({
           cursors,
           queuePath,
-          queueStatePath,
           codebuddyFiles: repairCodebuddyFiles,
           env: process.env,
         });
@@ -2717,7 +2554,6 @@ async function cmdSync(argv, context = {}) {
           await repairWorkbuddyContextUsage({
             cursors,
             queuePath,
-            queueStatePath,
             workbuddyFiles,
             env: process.env,
           });
@@ -3097,7 +2933,7 @@ async function cmdSync(argv, context = {}) {
       };
     }
     if (isFullSourceScan && opts.repairGrok) {
-      await repairGrokQueueFromSessionSnapshots({ cursors, queuePath, queueStatePath });
+      await repairGrokQueueFromSessionSnapshots({ cursors, queuePath });
     }
 
     // ── GitHub Copilot App / CLI unified local runtime ──
@@ -3423,26 +3259,6 @@ async function cmdSync(argv, context = {}) {
       }
     }
 
-    if (isFullSourceScan && cursors?.projectHourly?.projects && projectQueuePath && projectQueueStatePath) {
-      for (const [projectKey, meta] of Object.entries(cursors.projectHourly.projects)) {
-        if (!meta || typeof meta !== "object") continue;
-        if (meta.status !== "blocked" || !meta.purge_pending) continue;
-        await purgeProjectUsage({
-          projectKey,
-          projectQueuePath,
-          projectQueueStatePath,
-          projectState: cursors.projectHourly,
-          cursors,
-        });
-        meta.purge_pending = false;
-        meta.purged_at = new Date().toISOString();
-      }
-    }
-
-    if (isFullSourceScan) {
-      await applyCloudConversationsBackfill({ cursors, queueStatePath });
-    }
-
     const totalParsed =
       parseResult.filesProcessed +
       openclawResult.filesProcessed +
@@ -3582,8 +3398,7 @@ async function cmdSync(argv, context = {}) {
       );
     }
     if (cursors.migrations?.[KIMI_MODEL_REPAIR_KEY]?.pendingCompaction) {
-      const state = (await readJson(queueStatePath)) || { offset: 0 };
-      await compactPendingQueue({ queuePath, offset: Number(state.offset || 0), minPendingBytes: 0 });
+      // Readers already select the latest row. Preserve all earlier observations.
       cursors.migrations[KIMI_MODEL_REPAIR_KEY].pendingCompaction = false;
       await cursorStore.commit(cursors);
     }
@@ -3593,224 +3408,6 @@ async function cmdSync(argv, context = {}) {
 
     progress?.stop();
 
-    const runtimeConfig = config ? { ...config } : {};
-    if (legacyBaseUrlMigration) {
-      delete runtimeConfig.anonKey;
-    }
-    if (legacyBaseUrlMigration?.replacementDeviceToken) {
-      runtimeConfig.deviceToken = legacyBaseUrlMigration.replacementDeviceToken;
-    }
-    // An authenticated local API supplies this capability for this upload.
-    // Keep a separately configured CLI account from overriding its owner.
-    const resolvedRuntime = resolveRuntimeConfig({
-      cli: {
-        deviceToken: process.env.TOKENTRACKER_LOCAL_SYNC_DEVICE_TOKEN,
-        ...(process.env.TOKENTRACKER_LOCAL_SYNC_DEVICE_TOKEN ? {
-          baseUrl: process.env.TOKENTRACKER_INSFORGE_BASE_URL,
-          anonKey: process.env.TOKENTRACKER_INSFORGE_ANON_KEY,
-        } : {}),
-      },
-      config: runtimeConfig,
-      env: process.env,
-    });
-
-    // Empty is an explicit local-server denial, so it cannot fall back to a
-    // separately configured CLI account when the browser is signed out.
-    const runtime = Object.hasOwn(process.env, "TOKENTRACKER_LOCAL_SYNC_DEVICE_TOKEN")
-      ? { ...resolvedRuntime, deviceToken: resolvedRuntime.configurationError ? null : process.env.TOKENTRACKER_LOCAL_SYNC_DEVICE_TOKEN }
-      : resolvedRuntime;
-    cloudResetRuntime = runtime;
-
-    let uploadResult = { inserted: 0, skipped: 0 };
-    let uploadAttempted = false;
-    let autoUploadDecision = null;
-
-    if (canUpload() && (opts.auto || opts.publishAccount) && runtime.deviceToken && runtime.baseUrl &&
-        (!isBackgroundLightweightSync || opts.publishAccount)) {
-      const uploadStateBefore = (await readJson(queueStatePath)) || { offset: 0 };
-      const queueSizeBefore = await safeStatSize(queuePath);
-      const pendingBytesBefore = Math.max(
-        0,
-        queueSizeBefore - Number(uploadStateBefore.offset || 0),
-      );
-      // Automatic producers honor success and failure deadlines. A verified
-      // manual recheck may probe changed membership; the server decides access.
-      const bypassSuccessInterval = (!opts.auto && opts.drain) || legacyBaseUrlMigration;
-      const lastSuccessMs = Number(uploadThrottleState.lastSuccessMs || 0);
-      const successDeadline = lastSuccessMs > 0
-        ? Math.max(Number(uploadThrottleState.serverNextAllowedAtMs || 0), Math.min(Number(uploadThrottleState.nextAllowedAtMs || 0),
-          lastSuccessMs + AUTO_UPLOAD_CONFIG.intervalMs + AUTO_UPLOAD_DEFAULTS.jitterMsMax))
-        : Number(uploadThrottleState.nextAllowedAtMs || 0);
-      const recheckCloudAccess = opts.drain && process.env.TOKENTRACKER_CLOUD_RECHECK === "1" &&
-        Boolean(process.env.TOKENTRACKER_LOCAL_SYNC_DEVICE_TOKEN?.trim());
-      const storedBackoff = recheckCloudAccess ? 0 : Number(uploadThrottleState.backoffUntilMs || 0);
-      autoUploadDecision = decideAutoUpload({
-        nowMs: Date.now(),
-        pendingBytes: pendingBytesBefore,
-        state: {
-          ...uploadThrottleState,
-          backoffUntilMs: storedBackoff,
-          nextAllowedAtMs: recheckCloudAccess ? 0 : bypassSuccessInterval
-            ? Math.max(storedBackoff, Number(uploadThrottleState.serverNextAllowedAtMs || 0))
-            : successDeadline,
-        },
-        config: AUTO_UPLOAD_CONFIG,
-      });
-      if (opts.drain && autoUploadDecision.reason === "throttled") {
-        throw Object.assign(new Error("Cloud upload is backed off; retry after the current upload cooldown"), {
-          code: "SYNC_UPLOAD_BACKOFF",
-          retryAfterMs: Math.max(0, autoUploadDecision.blockedUntilMs - Date.now()),
-        });
-      }
-    }
-
-    if (canUpload() && runtime.deviceToken && runtime.baseUrl &&
-        (!isBackgroundLightweightSync || opts.publishAccount) &&
-        (!autoUploadDecision || autoUploadDecision.allowed)) {
-      // Decide the window budget from the original backlog. Compact only once
-      // upload is allowed so a cooldown run cannot shrink away that budget.
-      const state = (await readJson(queueStatePath)) || { offset: 0 };
-      await compactPendingQueue({ queuePath, offset: Number(state.offset || 0) });
-      uploadAttempted = true;
-      // Mirror the machine identity into the purge-surviving seed file so a
-      // future `uninstall --purge` + reinstall recovers the same cloud device
-      // instead of double-counting history under a new one (issue #176). This
-      // is the migration path for installs that predate the seed file.
-      try {
-        require("../lib/machine-id").getOrCreateMachineId(queuePath);
-      } catch {
-        // best effort — upload below must not be blocked by identity mirroring
-      }
-      try {
-        let successfulDeviceToken = runtime.deviceToken;
-        const drainWithToken = (deviceToken) =>
-          drainQueueToCloud({
-            baseUrl: runtime.baseUrl,
-            anonKey: runtime.anonKey,
-            deviceToken,
-            queuePath,
-            queueStatePath,
-            maxBatches: opts.drain ? 100 : (autoUploadDecision?.maxBatches || 5),
-            batchSize: autoUploadDecision?.batchSize || 200,
-            maxDurationMs: UPLOAD_BUDGET_MS,
-            canUpload,
-          });
-        try {
-          uploadResult = await drainWithToken(successfulDeviceToken);
-        } catch (error) {
-          const fallbackDeviceToken = legacyBaseUrlMigration?.previousDeviceToken;
-          const replacementDeviceToken = legacyBaseUrlMigration?.replacementDeviceToken;
-          const stateAfterFailure = (await readJson(queueStatePath)) || { offset: 0 };
-          const canFallbackWithoutSplittingHistory =
-            !Object.hasOwn(process.env, "TOKENTRACKER_LOCAL_SYNC_DEVICE_TOKEN") &&
-            (error?.status === 401 || error?.status === 403) &&
-            replacementDeviceToken &&
-            fallbackDeviceToken &&
-            fallbackDeviceToken !== replacementDeviceToken &&
-            Number(stateAfterFailure.offset || 0) === 0;
-          if (!canFallbackWithoutSplittingHistory) throw error;
-          successfulDeviceToken = fallbackDeviceToken;
-          uploadResult = await drainWithToken(successfulDeviceToken);
-        }
-        // A successful ingest response proves which credential belongs to the
-        // current backend. Only now commit the token and remove the retry marker.
-        // Empty queues make no request, so keep the marker until future data can
-        // validate a credential instead of persisting an unverified token.
-        if (legacyBaseUrlMigration && uploadResult.batches > 0) {
-          // device-login does not share the sync lock and may have written a
-          // fresh current-backend config while the scan/upload was running.
-          // Re-read before committing and only remove the anonymous key this
-          // migration observed. A concurrent login may replace the backend URL
-          // while preserving the old key, or another writer may replace the key
-          // while the legacy URL is still present.
-          await updateJsonLocked(configPath, async (latestConfig) => {
-            const hasLegacyBaseUrl = isLegacyInsforgeBaseUrl(latestConfig.baseUrl);
-            const hasUnchangedLegacyAnonKey =
-              legacyBaseUrlMigration.hadPersistedAnonKey &&
-              latestConfig.anonKey === legacyBaseUrlMigration.persistedAnonKey;
-            if (!hasLegacyBaseUrl && !hasUnchangedLegacyAnonKey) return null;
-            if (hasLegacyBaseUrl) {
-              latestConfig.deviceToken = successfulDeviceToken;
-              delete latestConfig.baseUrl;
-            }
-            if (hasUnchangedLegacyAnonKey) {
-              delete latestConfig.anonKey;
-            }
-            return latestConfig;
-          });
-        }
-        // Record success so the exponential backoff step resets — otherwise
-        // a single past failure keeps us pessimistically throttled forever.
-        if (uploadResult.batches > 0) {
-          uploadThrottleState = recordUploadSuccess({
-            nowMs: Date.now(),
-            state: uploadThrottleState,
-            config: AUTO_UPLOAD_CONFIG,
-            cloudAccess: uploadResult.cloudAccess,
-            attemptId: process.env.TOKENTRACKER_LOCAL_SYNC_ATTEMPT_ID,
-          });
-          await writeJson(uploadThrottlePath, uploadThrottleState);
-        }
-      } catch (e) {
-        if (e.uploadResult?.batches > 0) {
-          uploadResult = e.uploadResult;
-          uploadThrottleState = recordUploadSuccess({
-            nowMs: Date.now(), state: uploadThrottleState, config: AUTO_UPLOAD_CONFIG,
-            cloudAccess: uploadResult.cloudAccess,
-            attemptId: process.env.TOKENTRACKER_LOCAL_SYNC_ATTEMPT_ID,
-          });
-        }
-        // Persist a backoff on 429 / 5xx so the next auto-sync waits instead
-        // of retrying immediately and making the rate-limit worse. The
-        // throttle module already parses Retry-After when we surface it on
-        // the error object (drainQueueToCloud stamps err.status + err.retryAfterMs).
-        uploadThrottleState = recordUploadFailure({
-          nowMs: Date.now(),
-          state: uploadThrottleState,
-          error: e,
-          attemptId: process.env.TOKENTRACKER_LOCAL_SYNC_ATTEMPT_ID,
-        });
-        await writeJson(uploadThrottlePath, uploadThrottleState);
-        if (!opts.auto) {
-          process.stderr.write(`Upload error: ${e?.message || e}\n`);
-        }
-        // `sync --drain` is the readiness boundary for first-time cloud view:
-        // callers must not treat a swallowed upload failure as a completed
-        // historical backfill and switch away from the intact local data.
-        if (opts.drain) throw e;
-      }
-    }
-
-    const afterState = (await readJson(queueStatePath)) || { offset: 0 };
-    const queueSize = await safeStatSize(queuePath);
-    // Only the main queue is uploaded by drainQueueToCloud. project.queue.jsonl
-    // is local project-usage state, so counting it here creates false backlog
-    // and can keep auto retry alive even after cloud sync has drained.
-    const pendingBytes = Math.max(0, queueSize - Number(afterState.offset || 0));
-
-    if (pendingBytes === 0 && canUpload() && runtime.deviceToken) {
-      await finishCloudDeviceUsageReset({ trackerDir, ownerId: process.env.TOKENTRACKER_CLOUD_OWNER_ID,
-        baseUrl: runtime.baseUrl, anonKey: runtime.anonKey, deviceToken: runtime.deviceToken,
-        deviceId: process.env.TOKENTRACKER_CLOUD_DEVICE_ID });
-    }
-
-    if (pendingBytes <= 0 || !canUpload()) {
-      await clearAutoRetry(trackerDir);
-    } else if (opts.auto && uploadAttempted && !opts.publishAccount) {
-      const retryAtMs = Number(uploadThrottleState?.nextAllowedAtMs || 0);
-      if (retryAtMs > Date.now()) {
-        await scheduleAutoRetry({
-          trackerDir,
-          retryAtMs,
-          reason: "backlog",
-          pendingBytes,
-          source: autoSourceScope ? `${autoSourceScope}-backlog` : "auto-backlog",
-          syncSource: autoSourceScope,
-          autoRetryNoSpawn: runtime.autoRetryNoSpawn,
-        });
-      }
-    }
-
     if (!opts.auto) {
       const codexRecordOnlyWarning = formatRecordOnlyWarning(countRecordOnlyFiles(cursors));
       process.stdout.write(
@@ -3818,14 +3415,6 @@ async function cmdSync(argv, context = {}) {
           "Sync finished:",
           `- Parsed files: ${totalParsed}`,
           `- New 30-min buckets queued: ${totalBuckets}`,
-          formatSyncUploadSummaryLine({
-            runtimeDeviceToken: runtime.deviceToken,
-            uploadResult,
-            tokenPresentOnDisk: resolveDeviceTokenPresence({ trackerDir, config, runtime }).set,
-          }),
-          runtime.deviceToken && pendingBytes > 0 && !opts.drain
-            ? `- Remaining: ${formatBytes(pendingBytes)} pending (run sync again, or use --drain)`
-            : null,
           codexRecordOnlyWarning ? `- Warning: ${codexRecordOnlyWarning}` : null,
           "",
         ]
@@ -3834,12 +3423,6 @@ async function cmdSync(argv, context = {}) {
       );
     }
 
-    // Anonymous daily heartbeat (shared 24h throttle with serve — see
-    // src/lib/telemetry.js). Awaited because hook-spawned sync processes exit
-    // right after this function returns, which would kill an in-flight
-    // request; the throttle makes it a network no-op on all but the first
-    // sync of the day, and maybeSendHeartbeat never throws.
-    await maybeSendHeartbeat({ trackerDir });
   } finally {
     progress?.stop();
     await lock.release();
@@ -3856,7 +3439,6 @@ function parseArgs(argv) {
     drain: false,
     waitForLock: false,
     background: false,
-    publishAccount: false,
     allLocalSources: false,
     repairGrok: false,
   };
@@ -3874,7 +3456,6 @@ function parseArgs(argv) {
     else if (a === "--drain") out.drain = true;
     else if (a === "--wait-for-lock") out.waitForLock = true;
     else if (a === "--background" || a === "--lightweight") out.background = true;
-    else if (a === "--publish-account") out.publishAccount = true;
     else if (a === "--all-local-sources") out.allLocalSources = true;
     else if (a === "--repair-grok") out.repairGrok = true;
     else throw new Error(`Unknown option: ${a}`);
@@ -3957,11 +3538,8 @@ function recordCodexColdScanAudit(
 }
 
 module.exports = {
-  formatSyncUploadSummaryLine,
   cmdSync,
   acquireSyncLock,
-  readQueueBatch,
-  drainQueueToCloud,
   migrateCursorUnknownBuckets,
   migrateRolloutCumulativeDeltaBuckets,
   repairCodebuddyLogJsonlOverlap,
@@ -3973,7 +3551,6 @@ module.exports = {
   repairCodexForkReplayInflation,
   repairCodexInterleavedUsageInflation,
   repairDroidDuplicateSessionInflation,
-  repairMimoClaudeMislabel,
   repairZcodeNativeUsageMigration,
   repairZcodeInclusiveTokenMigration,
   repairZcodePruneWindowRestore,
@@ -3981,9 +3558,6 @@ module.exports = {
   ZCODE_PRUNE_WINDOW_RESTORE_KEY,
   reincludeClaudeMemObserverFiles,
   repairGrokQueueFromSessionSnapshots,
-  applyCloudConversationsBackfill,
-  scheduleAutoRetry,
-  buildAutoRetryScript,
   isCodexColdScanAuditDue,
   recordCodexColdScanAudit,
   CURSOR_UNKNOWN_MIGRATION_KEY,
@@ -3995,16 +3569,12 @@ module.exports = {
   DROID_DUP_SESSION_REPAIR_KEY,
   CLAUDE_MEM_OBSERVER_REINCLUDE_KEY,
   GROK_APPEND_ONLY_REPAIR_MIGRATION_KEY,
-  CLOUD_CONVERSATIONS_BACKFILL_KEY,
 };
 
 // The pre-merge Harness prototype briefly emitted source="deepseek" before
 // settling on the official CLI id, source="dsh". Relabel the local history,
-// append explicit zero rows for every old cloud key, and replay from offset 0.
-// That preserves the latest canonical totals while making remote whole-row
-// upserts remove the stale alias instead of displaying both sources or summing
-// the same session twice.
-async function migrateLegacyDeepseekHarnessSource({ cursors, queuePath, queueStatePath } = {}) {
+// and emit zero rows for retired keys to prevent duplicate totals.
+async function migrateLegacyDeepseekHarnessSource({ cursors, queuePath } = {}) {
   if (!cursors || typeof cursors !== "object") return false;
   const migrations = (cursors.migrations ||= {});
   if (migrations[DSH_LEGACY_SOURCE_MIGRATION_KEY]) return false;
@@ -4088,21 +3658,6 @@ async function migrateLegacyDeepseekHarnessSource({ cursors, queuePath, queueSta
   const tmpPath = `${queuePath}.tmp.${process.pid}.${Date.now()}`;
   await fs.writeFile(tmpPath, `${output.join("\n")}\n`, "utf8");
   await fs.rename(tmpPath, queuePath);
-
-  if (typeof queueStatePath === "string" && queueStatePath) {
-    let state = {};
-    try {
-      state = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-      if (!state || typeof state !== "object") state = {};
-    } catch (_error) {
-      state = {};
-    }
-    state.offset = 0;
-    state.updatedAt = new Date().toISOString();
-    state.note = "reset_after_deepseek_harness_source_migration_2026_08";
-    await ensureDir(path.dirname(queueStatePath));
-    await fs.writeFile(queueStatePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-  }
 
   migrations[DSH_LEGACY_SOURCE_MIGRATION_KEY] = {
     status: "applied",
@@ -4291,154 +3846,6 @@ function normalizeIsoOrEpoch(value) {
   return dt.toISOString();
 }
 
-async function safeStatSize(p) {
-  try {
-    const st = await fs.stat(p);
-    return st && st.isFile() ? st.size : 0;
-  } catch (_e) {
-    return 0;
-  }
-}
-
-function deriveAutoSkipReason({ decision, state }) {
-  if (!decision || decision.reason !== "throttled") return decision?.reason || "unknown";
-  const backoffUntilMs = Number(state?.backoffUntilMs || 0);
-  const nextAllowedAtMs = Number(state?.nextAllowedAtMs || 0);
-  if (backoffUntilMs > 0 && backoffUntilMs >= nextAllowedAtMs) return "backoff";
-  return "throttled";
-}
-
-async function scheduleAutoRetry({
-  trackerDir,
-  retryAtMs,
-  reason,
-  pendingBytes,
-  source,
-  syncSource,
-  autoRetryNoSpawn,
-}) {
-  const retryMs = coerceRetryMs(retryAtMs);
-  if (!retryMs) return { scheduled: false, retryAtMs: 0 };
-
-  const retryPath = path.join(trackerDir, AUTO_RETRY_FILENAME);
-  const nowMs = Date.now();
-  const existing = await readJson(retryPath);
-  const existingMs = coerceRetryMs(existing?.retryAtMs);
-  const normalizedSyncSource = normalizeSyncSource(syncSource);
-  if (existingMs && existingMs >= retryMs - 1000) {
-    const existingSyncSource = normalizeSyncSource(existing?.syncSource);
-    if (existingSyncSource !== normalizedSyncSource) {
-      await writeJson(
-        retryPath,
-        buildAutoRetryPayload({
-          retryMs: existingMs,
-          nowMs,
-          reason,
-          pendingBytes,
-          source,
-          syncSource: normalizedSyncSource,
-        }),
-      );
-    }
-    return { scheduled: false, retryAtMs: existingMs };
-  }
-
-  const payload = buildAutoRetryPayload({
-    retryMs,
-    nowMs,
-    reason,
-    pendingBytes,
-    source,
-    syncSource: normalizedSyncSource,
-  });
-
-  await writeJson(retryPath, payload);
-
-  const delayMs = Math.min(AUTO_RETRY_MAX_DELAY_MS, Math.max(0, retryMs - nowMs));
-  if (delayMs <= 0) return { scheduled: false, retryAtMs: retryMs };
-  if (autoRetryNoSpawn) {
-    return { scheduled: false, retryAtMs: retryMs };
-  }
-
-  spawnAutoRetryProcess({
-    retryPath,
-    trackerBinPath: path.join(trackerDir, "app", "bin", "tracker.js"),
-    fallbackPkg: "tokentracker-cli",
-    delayMs,
-  });
-  return { scheduled: true, retryAtMs: retryMs };
-}
-
-function buildAutoRetryPayload({ retryMs, nowMs, reason, pendingBytes, source, syncSource }) {
-  const payload = {
-    version: 1,
-    retryAtMs: retryMs,
-    retryAt: new Date(retryMs).toISOString(),
-    reason: typeof reason === "string" && reason.length > 0 ? reason : "throttled",
-    pendingBytes: Math.max(0, Number(pendingBytes || 0)),
-    scheduledAt: new Date(nowMs).toISOString(),
-    source: typeof source === "string" ? source : "auto",
-  };
-  if (syncSource) payload.syncSource = syncSource;
-  return payload;
-}
-
-async function clearAutoRetry(trackerDir) {
-  const retryPath = path.join(trackerDir, AUTO_RETRY_FILENAME);
-  await fs.unlink(retryPath).catch(() => {});
-}
-
-function spawnAutoRetryProcess({ retryPath, trackerBinPath, fallbackPkg, delayMs }) {
-  const script = buildAutoRetryScript({ retryPath, trackerBinPath, fallbackPkg, delayMs });
-  try {
-    const child = cp.spawn(process.execPath, ["-e", script], {
-      detached: true,
-      stdio: "ignore",
-      env: process.env,
-    });
-    child.unref();
-  } catch (_e) {}
-}
-
-function buildAutoRetryScript({ retryPath, trackerBinPath, fallbackPkg, delayMs }) {
-  return (
-    `'use strict';\n` +
-    `const fs = require('node:fs');\n` +
-    `const cp = require('node:child_process');\n` +
-    `const retryPath = ${JSON.stringify(retryPath)};\n` +
-    `const trackerBinPath = ${JSON.stringify(trackerBinPath)};\n` +
-    `const fallbackPkg = ${JSON.stringify(fallbackPkg)};\n` +
-    `const delayMs = ${Math.max(0, Math.floor(delayMs || 0))};\n` +
-    `setTimeout(() => {\n` +
-    `  let payload = null;\n` +
-    `  let retryAtMs = 0;\n` +
-    `  try {\n` +
-    `    const raw = fs.readFileSync(retryPath, 'utf8');\n` +
-    `    payload = JSON.parse(raw);\n` +
-    `    retryAtMs = Number(payload.retryAtMs || 0);\n` +
-    `  } catch (_) {}\n` +
-    `  if (!retryAtMs || Date.now() + 1000 < retryAtMs) process.exit(0);\n` +
-    `  const argv = ['sync', '--auto', '--from-retry'];\n` +
-    `  if (payload && typeof payload.syncSource === 'string' && payload.syncSource.trim()) {\n` +
-    `    argv.push('--source', payload.syncSource.trim());\n` +
-    `  }\n` +
-    `  const cmd = fs.existsSync(trackerBinPath)\n` +
-    `    ? [process.execPath, trackerBinPath, ...argv]\n` +
-    `    : ['npx', '--yes', fallbackPkg, ...argv];\n` +
-    `  try {\n` +
-    `    const child = cp.spawn(cmd[0], cmd.slice(1), { detached: true, stdio: 'ignore', env: process.env });\n` +
-    `    child.unref();\n` +
-    `  } catch (_) {}\n` +
-    `}, delayMs);\n`
-  );
-}
-
-function coerceRetryMs(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.floor(n);
-}
-
 async function writeOpenclawSignal(trackerDir) {
   const openclawSignalPath = path.join(trackerDir, "openclaw.signal");
   try {
@@ -4446,228 +3853,6 @@ async function writeOpenclawSignal(trackerDir) {
   } catch (_e) {
     // best-effort marker
   }
-}
-
-const AUTO_RETRY_FILENAME = "auto.retry.json";
-const AUTO_RETRY_MAX_DELAY_MS = 2 * 60 * 60 * 1000;
-
-const INGEST_SLUG = "tokentracker-ingest";
-const MAX_INGEST_BUCKETS = 500;
-
-async function drainQueueToCloud({ baseUrl, anonKey, deviceToken, queuePath, queueStatePath, maxBatches = 5, batchSize = 200, maxDurationMs = UPLOAD_BUDGET_MS, canUpload = () => true }) {
-  const state = (await readJson(queueStatePath)) || { offset: 0 };
-  let offset = Number(state.offset || 0);
-  let inserted = 0;
-  let skipped = 0;
-  let batches = 0;
-  let cloudAccess = null;
-  const uploadId = crypto.randomUUID();
-  const deadline = Date.now() + maxDurationMs;
-  let batchBudget = Math.min(maxBatches, 100);
-  let requestSignal = null;
-  const resultSoFar = () => ({ inserted, skipped, batches, ...(cloudAccess?.next_allowed_at ? { cloudAccess } : {}) });
-
-  const queueSize = await safeStatSize(queuePath);
-  const limit = Math.min(Math.max(1, Math.floor(Number(batchSize || 200))), MAX_INGEST_BUCKETS);
-
-  try {
-    for (let batch = 0; batch < batchBudget; batch++) {
-      if (Date.now() >= deadline) break;
-      if (offset >= queueSize) break;
-      const result = await readQueueBatch(queuePath, offset, limit);
-      // A states-only tail (e.g. a retry batch whose bucket rows already
-      // uploaded) is still a meaningful upload: it advances the canonical
-      // session corrections cloud-side.
-      if (result.buckets.length === 0 && result.sessionStates.length === 0) {
-        // Complete ignored control/malformed rows need no cloud request, but
-        // must not leave a permanent pending tail. Incomplete bytes stay put.
-        if (result.nextOffset > offset) {
-          offset = result.nextOffset;
-          state.offset = offset;
-          state.updatedAt = new Date().toISOString();
-          await writeJson(queueStatePath, state);
-        }
-        break;
-      }
-
-      const root = baseUrl.replace(/\/$/, "");
-      const headers = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: `Bearer ${deviceToken}`,
-      };
-      if (anonKey) headers.apikey = anonKey;
-      // Re-read after parsing/each batch so switching off stops an active drain.
-      if (!canUpload()) break;
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) break;
-      requestSignal = AbortSignal.timeout(Math.max(1, Math.ceil(remainingMs)));
-      const res = await fetchFunctionResponse(functionUrlFor(root, INGEST_SLUG), {
-        method: "POST",
-        headers,
-        signal: requestSignal,
-        body: JSON.stringify({
-          upload_id: uploadId,
-          hourly: result.buckets,
-          ...(result.sessionStates.length > 0
-            ? { account_session_states: result.sessionStates }
-            : {}),
-        }),
-      });
-
-      const rawText = await res.text();
-      let data = {};
-      try { data = JSON.parse(rawText); } catch { data = {}; }
-      if (!res.ok) {
-        const err = new Error(`HTTP ${res.status}: ${rawText.substring(0, 500)}`);
-        err.status = res.status;
-        err.code = res.status === 401 ? "CLOUD_DEVICE_TOKEN_REJECTED"
-          : typeof data?.code === "string" ? data.code
-            : res.status === 403 ? "CLOUD_UPLOAD_FORBIDDEN" : "CLOUD_UPLOAD_FAILED";
-        const retryAfter = res.headers?.get?.("Retry-After") ?? null;
-        const retryAfterMs = parseRetryAfterMs(retryAfter);
-        if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
-        throw err;
-      }
-
-      cloudAccess = data;
-      if (data.upload_scope === "community") batchBudget = Math.min(batchBudget, 10);
-      inserted += Number(data?.inserted || 0);
-      skipped += Number(data?.skipped || 0);
-      batches += 1;
-
-      offset = result.nextOffset;
-      state.offset = offset;
-      state.updatedAt = new Date().toISOString();
-      await writeJson(queueStatePath, state);
-    }
-  } catch (error) {
-    // A bounded drain can finish partially without discarding successful
-    // offsets or the server cooldown. Other failures retain their retry path.
-    const requestTimedOut = requestSignal?.aborted && requestSignal.reason?.name === "TimeoutError" &&
-      (error === requestSignal.reason || error.name === "TimeoutError" || error.name === "AbortError");
-    if (!requestTimedOut || batches === 0) {
-      error.uploadResult = resultSoFar();
-      throw error;
-    }
-  }
-  return resultSoFar();
-}
-
-async function readQueueBatch(queuePath, startOffset, maxBuckets) {
-  const st = await fs.stat(queuePath).catch(() => null);
-  if (!st || !st.isFile()) return { buckets: [], sessionStates: [], nextOffset: startOffset };
-  if (startOffset >= st.size) return { buckets: [], sessionStates: [], nextOffset: startOffset };
-
-  const handle = await fs.open(queuePath, "r");
-
-  const bucketMap = new Map();
-  // Account session states (kind: "account_session_state") are queue
-  // control records, not usage rows: collect them separately so they ride
-  // the same upload (after the bucket rows in file order) without entering
-  // the bucket stream. Keyed by (source, session_id), use the strictly newer
-  // snapshot_verified_at and retain the first row on ties, matching account
-  // truth even after a clock rollback. Only one observation per session may
-  // reach the ingest batch (duplicates would affect one ON CONFLICT row twice).
-  // snapshot_verified_at rides along verbatim from the ORIGINAL fetch, so a
-  // transport retry never fakes logical freshness.
-  //
-  // Batching: session-state records count toward the SAME per-batch record
-  // cap (maxBuckets) as bucket rows. The ingest edge rejects a request with
-  // more than 500 states (HTTP 400); before they counted, a states-heavy
-  // queue (a fresh device's first 30-day TRAE sync appends one record per
-  // observed session) was read in ONE uncapped batch - the 400 left the
-  // queue offset untouched and every retry re-read the identical oversized
-  // request, a permanent upload failure. With the default batchSize of 200
-  // (and the MAX_INGEST_BUCKETS=500 clamp above), every request stays under
-  // the edge cap while batching follows the existing design.
-  const sessionStateMap = new Map();
-  const sessionStateStamps = new Map();
-  let offset = startOffset;
-  let linesRead = 0;
-  try {
-    for await (const record of iterateQueueLines(handle, startOffset, st.size)) {
-      // A producer may still be writing the last row; retry it once complete.
-      if (!record.complete) break;
-      const line = record.bytes.toString("utf8");
-      offset += record.bytes.length;
-      if (!line.trim()) continue;
-      let bucket;
-      try {
-        bucket = JSON.parse(line);
-      } catch (_e) {
-        continue;
-      }
-      if (bucket?.kind === "account_session_state") {
-        if (typeof bucket.source === "string" && typeof bucket.session_id === "string" && bucket.session_id.trim()) {
-          const ssSource = bucket.source.trim().toLowerCase();
-          const stateKey = ssSource + "|" + bucket.session_id.trim();
-          const sessionState = {
-            source: ssSource,
-            session_id: bucket.session_id.trim(),
-            model: typeof bucket.model === "string" ? bucket.model : "",
-            bucket_start: typeof bucket.bucket_start === "string" ? bucket.bucket_start : "",
-            input_tokens: Number(bucket.input_tokens) || 0,
-            output_tokens: Number(bucket.output_tokens) || 0,
-            cached_input_tokens: Number(bucket.cached_input_tokens) || 0,
-            cache_creation_input_tokens: Number(bucket.cache_creation_input_tokens) || 0,
-            reasoning_output_tokens: Number(bucket.reasoning_output_tokens) || 0,
-            total_tokens: Number(bucket.total_tokens) || 0,
-            ...(typeof bucket.snapshot_verified_at === "string" && bucket.snapshot_verified_at
-              ? { snapshot_verified_at: bucket.snapshot_verified_at }
-              : {}),
-          };
-          const priorState = sessionStateMap.get(stateKey);
-          const verifiedMs = sessionSnapshotMs(bucket);
-          const priorVerifiedMs = sessionStateStamps.get(stateKey) ?? null;
-          if (!priorState || (verifiedMs !== null && (priorVerifiedMs === null || verifiedMs > priorVerifiedMs))) {
-            sessionStateMap.set(stateKey, sessionState);
-            sessionStateStamps.set(stateKey, verifiedMs);
-          }
-          // Counted like a bucket row: the record rides THIS batch and its
-          // bytes are covered by nextOffset, so the next batch resumes right
-          // after it.
-          linesRead += 1;
-          if (linesRead >= maxBuckets) break;
-        }
-        continue;
-      }
-      // Pre-release watermark records from this feature branch's dev queues
-      // are obsolete control records: drop them instead of letting them enter
-      // the bucket stream (they carry no hour_start and would be skipped
-      // downstream anyway, but be explicit).
-      if (bucket?.kind === "account_sync_watermark") continue;
-      const hourStart = typeof bucket?.hour_start === "string" ? bucket.hour_start : null;
-      if (!hourStart) continue;
-      const source = (typeof bucket?.source === "string" ? bucket.source.trim().toLowerCase() : "") || "codex";
-      const model = (typeof bucket?.model === "string" ? bucket.model.trim() : "") || "unknown";
-      bucket.source = source;
-      bucket.model = model;
-      // Apply the same legacy-row corrections every local reader applies
-      // (local-api readQueueData / project queue / wrapped aggregator). Without
-      // this the cloud permanently kept the RAW legacy values — e.g. old Codex
-      // rows whose input_tokens still include cached tokens (6-7x inflated) —
-      // while the local dashboard showed corrected numbers.
-      bucket = require("../lib/local-api").normalizeQueueRow(bucket);
-      // Backend origins are local provenance; the current cloud accounting
-      // schema has no backend dimension. Do not disclose gateway hosts there.
-      if (bucket.backend_usage) {
-        bucket = { ...bucket };
-        delete bucket.backend_usage;
-      }
-      bucketMap.set(`${source}|${model}|${hourStart}`, bucket);
-      linesRead += 1;
-      if (linesRead >= maxBuckets) break;
-    }
-
-  } finally {
-    await handle.close();
-  }
-  return {
-    buckets: Array.from(bucketMap.values()),
-    sessionStates: Array.from(sessionStateMap.values()),
-    nextOffset: offset,
-  };
 }
 
 function normalizeGrokRepairSource(value) {
@@ -4813,22 +3998,6 @@ function applyGrokRepairHourlyState(cursors, rows) {
   };
 }
 
-async function resetGrokRepairUploadOffset(queueStatePath) {
-  if (typeof queueStatePath !== "string" || !queueStatePath) return false;
-  let state = {};
-  try {
-    state = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-  } catch (_e) {
-    state = {};
-  }
-  state.offset = 0;
-  state.updatedAt = new Date().toISOString();
-  state.note = "reset_after_grok_append_only_repair_2026_05_v4";
-  await ensureDir(path.dirname(queueStatePath));
-  await fs.writeFile(queueStatePath, JSON.stringify(state, null, 2) + "\n", "utf8");
-  return true;
-}
-
 function hasAppliedGrokRepairMigration(value) {
   if (!value) return false;
   if (value === true) return true;
@@ -4869,164 +4038,6 @@ async function backupExistingFile(filePath) {
   const backupPath = `${filePath}.bak.${stamp}`;
   await fs.copyFile(filePath, backupPath);
   return backupPath;
-}
-
-async function resetUploadOffsetForMimoRepair(queueStatePath) {
-  if (typeof queueStatePath !== "string" || !queueStatePath) return false;
-  let state = {};
-  try {
-    state = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-  } catch (_e) {
-    state = {};
-  }
-  state.offset = 0;
-  state.updatedAt = new Date().toISOString();
-  state.note = "reset_after_mimo_claude_mislabel_repair_2026_06";
-  await ensureDir(path.dirname(queueStatePath));
-  await fs.writeFile(queueStatePath, JSON.stringify(state, null, 2) + "\n", "utf8");
-  return true;
-}
-
-// Remove every source=mimo row from a queue file (atomic rewrite, backed up
-// first). Returns the number of rows removed. Non-JSON lines are preserved.
-async function dropMimoQueueRows(filePath) {
-  let raw;
-  try {
-    raw = await fs.readFile(filePath, "utf8");
-  } catch (e) {
-    if (e?.code === "ENOENT") return 0;
-    throw e;
-  }
-  const kept = [];
-  let removed = 0;
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch (_e) {
-      kept.push(line);
-      continue;
-    }
-    if (row && row.source === "mimo") {
-      removed += 1;
-      continue;
-    }
-    kept.push(line);
-  }
-  if (removed === 0) return 0;
-  await backupExistingFile(filePath);
-  const tmp = `${filePath}.mimorepair.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmp, kept.length ? kept.join("\n") + "\n" : "", "utf8");
-  await fs.rename(tmp, filePath);
-  return removed;
-}
-
-// One-time repair for the 0.57.0 mimo mislabel bug. Purges all source=mimo data
-// (the mislabeled Claude/claude-mem mirror) from the local queues and cursor
-// state, so the next sync re-parses mimocode.db with the providerID-filtered
-// reader and rebuilds source=mimo from scratch — correct mimo-auto only. Cloud
-// orphans (mimo rows already uploaded) are cleaned server-side separately.
-async function repairMimoClaudeMislabel({
-  cursors,
-  queuePath,
-  queueStatePath,
-  projectQueuePath,
-  projectQueueStatePath,
-} = {}) {
-  if (!cursors || typeof cursors !== "object") return false;
-  const migrations = (cursors.migrations ||= {});
-  if (migrations[MIMO_PROVIDER_REPAIR_KEY]) return false;
-
-  const hourly = cursors.hourly && typeof cursors.hourly === "object" ? cursors.hourly : null;
-  const hasMimoBucket =
-    hourly && hourly.buckets
-      ? Object.keys(hourly.buckets).some((k) => k.startsWith("mimo|"))
-      : false;
-
-  // Nothing mimo-related anywhere → mark done so we don't re-scan every sync.
-  let mainRaw = null;
-  try {
-    mainRaw = await fs.readFile(queuePath, "utf8");
-  } catch (e) {
-    if (e?.code !== "ENOENT") throw e;
-  }
-  const hasMimoRow =
-    typeof mainRaw === "string" &&
-    mainRaw.split("\n").some((l) => {
-      if (!l.trim()) return false;
-      try {
-        return JSON.parse(l).source === "mimo";
-      } catch (_e) {
-        return false;
-      }
-    });
-
-  if (!hasMimoBucket && !hasMimoRow && !cursors.mimo) {
-    migrations[MIMO_PROVIDER_REPAIR_KEY] = new Date().toISOString();
-    return false;
-  }
-
-  // 1. Drop source=mimo rows from the main + project queues.
-  const removedMain = await dropMimoQueueRows(queuePath);
-  const removedProject =
-    typeof projectQueuePath === "string" && projectQueuePath
-      ? await dropMimoQueueRows(projectQueuePath)
-      : 0;
-
-  // 2. Clear stale mimo buckets from the aggregation state (keys are
-  //    `source|model|hour` for hourly, `projectKey|source|hour` for project).
-  if (hourly && hourly.buckets) {
-    for (const k of Object.keys(hourly.buckets)) {
-      if (k.startsWith("mimo|")) delete hourly.buckets[k];
-    }
-  }
-  if (hourly && hourly.groupQueued) {
-    for (const k of Object.keys(hourly.groupQueued)) {
-      if (k.startsWith("mimo|")) delete hourly.groupQueued[k];
-    }
-  }
-  const projectHourly =
-    cursors.projectHourly && typeof cursors.projectHourly === "object"
-      ? cursors.projectHourly
-      : null;
-  if (projectHourly && projectHourly.buckets) {
-    for (const k of Object.keys(projectHourly.buckets)) {
-      if (k.includes("|mimo|")) delete projectHourly.buckets[k];
-    }
-  }
-
-  // 3. Reset the mimo message index so the next sync re-parses the DB fresh.
-  delete cursors.mimo;
-
-  // 4. Reset upload offsets — the queue rewrite changed byte offsets, so a full
-  //    replay is required (cloud keeps latest per key; orphan mimo rows already
-  //    uploaded are removed server-side).
-  if (removedMain > 0) await resetUploadOffsetForMimoRepair(queueStatePath);
-  if (removedProject > 0) await resetUploadOffsetForMimoRepair(projectQueueStatePath);
-
-  migrations[MIMO_PROVIDER_REPAIR_KEY] = {
-    appliedAt: new Date().toISOString(),
-    removedMain,
-    removedProject,
-  };
-  return true;
-}
-
-async function resetUploadOffsetForZcodeRepair(queueStatePath, note) {
-  if (typeof queueStatePath !== "string" || !queueStatePath) return false;
-  let state = {};
-  try {
-    state = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-  } catch (_error) {
-    state = {};
-  }
-  state.offset = 0;
-  state.updatedAt = new Date().toISOString();
-  state.note = note;
-  await ensureDir(path.dirname(queueStatePath));
-  await fs.writeFile(queueStatePath, JSON.stringify(state, null, 2) + "\n", "utf8");
-  return true;
 }
 
 function zcodeHourStartMs(hourStart) {
@@ -5270,12 +4281,9 @@ async function dropZcodeQueueRows(filePath, {
 
 async function repairZcodeUsageMigration({
   migrationKey,
-  queueStateNote,
   cursors,
   queuePath,
-  queueStatePath,
   projectQueuePath,
-  projectQueueStatePath,
   rebuildFloorMs = null,
 } = {}) {
   if (!cursors || typeof cursors !== "object") return false;
@@ -5339,12 +4347,6 @@ async function repairZcodeUsageMigration({
   // unattributed) cursor entries so the rescan can rebuild those hours.
   pruneZcodeMessageCursorForRebuild(cursors, preserveBeforeMs);
 
-  if (mainRepair.removed > 0) {
-    await resetUploadOffsetForZcodeRepair(queueStatePath, queueStateNote);
-  }
-  if (projectRepair.removed > 0) {
-    await resetUploadOffsetForZcodeRepair(projectQueueStatePath, queueStateNote);
-  }
   migrations[migrationKey] = {
     appliedAt: new Date().toISOString(),
     removedMain: mainRepair.removed,
@@ -5409,7 +4411,7 @@ async function collectZcodeQueuePeaks(filePath, { beforeMs = null } = {}) {
   return peaks;
 }
 
-// Last-wins per key (cloud replay semantics). A historical peak of 9000 followed
+// Last-wins per key. A historical peak of 9000 followed
 // by a repair retraction of 0 must report 0 so restore still re-appends.
 async function collectZcodeQueueLatest(filePath, { beforeMs = null } = {}) {
   const latest = new Map();
@@ -5464,7 +4466,6 @@ async function listZcodeQueueBackupPaths(queuePath) {
 async function repairZcodePruneWindowRestore({
   cursors,
   queuePath,
-  queueStatePath,
   dbPaths = [],
   rebuildFloorMs: rebuildFloorMsOption = null,
 } = {}) {
@@ -5571,10 +4572,6 @@ async function repairZcodePruneWindowRestore({
     ...peak.totals,
   }));
   await fs.appendFile(queuePath, `${append.join("\n")}\n`, "utf8");
-  await resetUploadOffsetForZcodeRepair(
-    queueStatePath,
-    "reset_after_zcode_prune_window_restore_2026_10",
-  );
   migrations[ZCODE_PRUNE_WINDOW_RESTORE_KEY] = {
     appliedAt: new Date().toISOString(),
     restored: restorations.length,
@@ -5588,7 +4585,6 @@ async function repairZcodeNativeUsageMigration(options = {}) {
   return repairZcodeUsageMigration({
     ...options,
     migrationKey: ZCODE_NATIVE_USAGE_REPAIR_KEY,
-    queueStateNote: "reset_after_zcode_native_usage_repair_2026_08",
   });
 }
 
@@ -5596,11 +4592,10 @@ async function repairZcodeInclusiveTokenMigration(options = {}) {
   return repairZcodeUsageMigration({
     ...options,
     migrationKey: ZCODE_INCLUSIVE_TOKEN_REPAIR_KEY,
-    queueStateNote: "reset_after_zcode_inclusive_token_repair_2026_09",
   });
 }
 
-async function repairGrokQueueFromSessionSnapshots({ cursors, queuePath, queueStatePath } = {}) {
+async function repairGrokQueueFromSessionSnapshots({ cursors, queuePath } = {}) {
   if (!cursors || typeof cursors !== "object") return false;
   const grokState = (cursors.grok ||= {});
   const migrations = (grokState.migrations ||= {});
@@ -5647,7 +4642,6 @@ async function repairGrokQueueFromSessionSnapshots({ cursors, queuePath, queueSt
       existingGrokRows: 0,
       rowsWritten: 0,
       snapshotsUsed: 0,
-      uploadOffsetReset: false,
     };
     return false;
   }
@@ -5661,7 +4655,6 @@ async function repairGrokQueueFromSessionSnapshots({ cursors, queuePath, queueSt
       existingGrokRows,
       rowsWritten: 0,
       snapshotsUsed: 0,
-      uploadOffsetReset: false,
     };
     return false;
   }
@@ -5708,17 +4701,14 @@ async function repairGrokQueueFromSessionSnapshots({ cursors, queuePath, queueSt
       rowsWritten: 0,
       staleRowsRetracted,
       snapshotsUsed: repairRows.length,
-      uploadOffsetReset: false,
     };
     return false;
   }
 
   await ensureDir(path.dirname(queuePath));
   const queueBackupPath = await backupExistingFile(queuePath);
-  const queueStateBackupPath = await backupExistingFile(queueStatePath);
   await fs.appendFile(queuePath, `${repairLines.join("\n")}\n`, "utf8");
 
-  const uploadOffsetReset = await resetGrokRepairUploadOffset(queueStatePath);
   migrations[GROK_APPEND_ONLY_REPAIR_MIGRATION_KEY] = {
     status: "applied",
     appliedAt: new Date().toISOString(),
@@ -5730,37 +4720,9 @@ async function repairGrokQueueFromSessionSnapshots({ cursors, queuePath, queueSt
       if (Math.trunc(normalizeGrokRepairNumber(snapshot.totalTokens)) <= 0) return false;
       return Boolean(toGrokRepairHalfHourStart(snapshot.lastEventTimestamp || snapshot.updatedAt));
     }).length,
-    uploadOffsetReset,
     queueBackupPath,
-    queueStateBackupPath,
   };
   return true;
-}
-
-async function applyCloudConversationsBackfill({ cursors, queueStatePath }) {
-  if (!cursors || typeof cursors !== "object") return false;
-  cursors.migrations = cursors.migrations || {};
-  if (cursors.migrations[CLOUD_CONVERSATIONS_BACKFILL_KEY]) return false;
-
-  // Reset ONLY the cloud upload offset. The queue file itself is untouched;
-  // ingest upserts are idempotent per (user, device, hour, source, model),
-  // so replaying the whole queue is safe — it costs upload batches, not
-  // correctness. Project queue is never uploaded and is not touched.
-  let prevOffset = 0;
-  try {
-    const st = (await readJson(queueStatePath)) || {};
-    prevOffset = Number(st.offset || 0);
-  } catch (_e) {
-    /* missing state file — nothing to reset */
-  }
-  if (prevOffset > 0) {
-    await writeJson(queueStatePath, { offset: 0, updatedAt: new Date().toISOString() });
-  }
-  cursors.migrations[CLOUD_CONVERSATIONS_BACKFILL_KEY] = {
-    appliedAt: new Date().toISOString(),
-    previousOffset: prevOffset,
-  };
-  return prevOffset > 0;
 }
 
 async function migrateCursorUnknownBuckets({ cursors, queuePath }) {
@@ -5908,7 +4870,6 @@ function codebuddyZeroUsageRow(model, hourStart) {
 async function repairCodebuddyLogJsonlOverlap({
   cursors,
   queuePath,
-  queueStatePath,
   codebuddyFiles,
   env = process.env,
 } = {}) {
@@ -6071,14 +5032,6 @@ async function repairCodebuddyLogJsonlOverlap({
   }
   cursors.codebuddy = tmpCursors.codebuddy || {};
 
-  let uploadState = {};
-  try { uploadState = JSON.parse(await fs.readFile(queueStatePath, "utf8")); } catch (_e) {}
-  uploadState.offset = 0;
-  uploadState.updatedAt = new Date().toISOString();
-  uploadState.note = "reset_after_codebuddy_log_jsonl_repair_2026_08";
-  await ensureDir(path.dirname(queueStatePath));
-  await fs.writeFile(queueStatePath, JSON.stringify(uploadState, null, 2) + "\n", "utf8");
-
   migrations[CODEBUDDY_LOG_JSONL_REPAIR_KEY] = {
     status: "applied",
     appliedAt: new Date().toISOString(),
@@ -6101,7 +5054,6 @@ async function repairCodebuddyLogJsonlOverlap({
 async function repairWorkbuddyContextUsage({
   cursors,
   queuePath,
-  queueStatePath,
   workbuddyFiles,
   env = process.env,
 } = {}) {
@@ -6255,14 +5207,6 @@ async function repairWorkbuddyContextUsage({
       : {}),
   };
 
-  let uploadState = {};
-  try { uploadState = JSON.parse(await fs.readFile(queueStatePath, "utf8")); } catch (_e) {}
-  uploadState.offset = 0;
-  uploadState.updatedAt = new Date().toISOString();
-  uploadState.note = "reset_after_workbuddy_context_usage_repair_2026_08";
-  await ensureDir(path.dirname(queueStatePath));
-  await fs.writeFile(queueStatePath, JSON.stringify(uploadState, null, 2) + "\n", "utf8");
-
   migrations[WORKBUDDY_CONTEXT_USAGE_REPAIR_KEY] = {
     status: "applied",
     appliedAt: new Date().toISOString(),
@@ -6274,13 +5218,8 @@ async function repairWorkbuddyContextUsage({
 }
 
 // One-time repair (#187): rebuild codex hourly buckets that the inode-keyed
-// re-scan double-counted before the codexHashes event-dedup landed, and push
-// the corrected values to the cloud. Runs BEFORE the codex parse in the same
-// sync: it clears codex hourly state + codexHashes so the parse rebuilds clean,
-// atomically strips the inflated codex rows from queue.jsonl, and resets the
-// upload offset so the re-uploaded clean rows overwrite the cloud (with no
-// stale-high codex rows left in the queue, the ingest's within-batch MAX keeps
-// nothing larger, so its overwrite-upsert replaces the inflated cloud rows).
+// re-scan double-counted before event deduplication. Replace the inflated
+// rows and refresh the associated incremental cursors in the same scan.
 //
 // GUARDED against the v6 ground-truth-repair data-loss incident: a clear+reparse
 // rebuilds codex buckets ONLY from the codex files this sync re-parses (now both
@@ -6291,16 +5230,13 @@ async function repairWorkbuddyContextUsage({
 async function repairCodexRescanInflation({
   cursors,
   queuePath,
-  queueStatePath,
   projectQueuePath,
-  projectQueueStatePath,
   rolloutFiles,
   expectedCodexFileSnapshots = null,
   // The fork-replay repair (#169 follow-up) re-runs this exact rebuild under
   // its own key: the rebuild always uses the CURRENT parser, so any parser fix
   // shipped since the last run is applied to the rebuilt history.
   migrationKey = CODEX_RESCAN_DEDUP_REPAIR_KEY,
-  uploadNote = "reset_after_codex_rescan_dedup_2026_06",
 }) {
   if (!cursors || typeof cursors !== "object") return false;
   const migrations = (cursors.migrations ||= {});
@@ -6320,6 +5256,14 @@ async function repairCodexRescanInflation({
     const fp = typeof entry === "string" ? entry : entry?.path;
     const src = typeof entry === "string" ? "codex" : String(entry?.source || "codex");
     if (fp && src === "codex") codexFiles.push(fp);
+  }
+  // Queue-only imports and detached drives can have usage with no file
+  // cursor. An empty discovery cannot authorize deleting these buckets.
+  if (codexFiles.length === 0 &&
+      (mainUsageHourTotalsFromState(cursors.hourly, "codex").size ||
+       (await mainUsageHourTotalsFromQueuePath(queuePath, "codex")).size)) {
+    migrations[migrationKey] = { skipped: true, reason: "codex_session_unreproducible", at: new Date().toISOString() };
+    return false;
   }
   const codexFileSet = new Set(codexFiles);
   const projectRepairEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
@@ -6431,6 +5375,23 @@ async function repairCodexRescanInflation({
     );
     return false;
   }
+  const existingMainHourTotals = mergeMaxTotals(
+    await mainUsageHourTotalsFromQueuePath(queuePath, "codex"),
+    mainUsageHourTotalsFromState(cursors.hourly, "codex"),
+  );
+  const rebuiltMainHourTotals = mergeMaxTotals(
+    mainUsageHourTotalsFromQueueRows(rebuilt.queueRows, "codex"),
+    mainUsageHourTotalsFromState({ buckets: rebuilt.buckets }, "codex"),
+  );
+  // A detached or partially rotated profile can have old usage rows even
+  // without file cursors. Keep ordinary incremental parsing enabled but defer
+  // historical replacement if an entire recorded time bucket disappeared.
+  for (const [hour, amount] of existingMainHourTotals) {
+    if (amount > 0 && !(rebuiltMainHourTotals.get(hour) > 0)) {
+      migrations[migrationKey] = { skipped: true, reason: "codex_hour_unreproducible", at: new Date().toISOString() };
+      return false;
+    }
+  }
   if (projectRepairEnabled) {
     const malformedProjectRows = await countMalformedCodexProjectQueueRows(projectQueuePath);
     if (malformedProjectRows > 0) {
@@ -6464,14 +5425,6 @@ async function repairCodexRescanInflation({
       projectUsageTotalsFromQueueRows(rebuilt.projectQueueRows, "codex"),
       projectUsageTotalsFromState(rebuilt.projectHourly, "codex"),
     );
-    const existingMainHourTotals = mergeMaxTotals(
-      await mainUsageHourTotalsFromQueuePath(queuePath, "codex"),
-      mainUsageHourTotalsFromState(cursors.hourly, "codex"),
-    );
-    const rebuiltMainHourTotals = mergeMaxTotals(
-      mainUsageHourTotalsFromQueueRows(rebuilt.queueRows, "codex"),
-      mainUsageHourTotalsFromState({ buckets: rebuilt.buckets }, "codex"),
-    );
     const partialProjectKeys = [];
     for (const [key, existingTotal] of existingProjectTotals.entries()) {
       const rebuiltTotal = rebuiltProjectTotals.get(key);
@@ -6504,9 +5457,7 @@ async function repairCodexRescanInflation({
   // migration to re-run next sync — re-rebuild + re-strip + re-commit converges.
   //
   // 1. queue.jsonl: drop the inflated codex rows, append the clean rebuilt ones
-  //    (atomic tmp+rename). With no old-high codex rows left, the cloud ingest's
-  //    within-batch MAX keeps nothing larger and its overwrite-upsert replaces
-  //    the inflated cloud rows on the next upload.
+  //    using an atomic rename.
   if (typeof queuePath === "string" && queuePath) {
     let raw = "";
     try {
@@ -6621,33 +5572,6 @@ async function repairCodexRescanInflation({
     projectHourly.updatedAt = new Date().toISOString();
   }
 
-  // 4. Reset the cloud upload offset so the corrected queue re-uploads. Other
-  //    sources re-upsert idempotently (last emission per key wins).
-  if (typeof queueStatePath === "string" && queueStatePath) {
-    let uploadState = {};
-    try {
-      uploadState = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-    } catch (_e) {
-      uploadState = {};
-    }
-    uploadState.offset = 0;
-    uploadState.updatedAt = new Date().toISOString();
-    uploadState.note = uploadNote;
-    await fs.writeFile(queueStatePath, JSON.stringify(uploadState));
-  }
-  if (projectRepairEnabled && typeof projectQueueStatePath === "string" && projectQueueStatePath) {
-    let uploadState = {};
-    try {
-      uploadState = JSON.parse(await fs.readFile(projectQueueStatePath, "utf8"));
-    } catch (_e) {
-      uploadState = {};
-    }
-    uploadState.offset = 0;
-    uploadState.updatedAt = new Date().toISOString();
-    uploadState.note = uploadNote;
-    await fs.writeFile(projectQueueStatePath, JSON.stringify(uploadState));
-  }
-
   migrations[migrationKey] = new Date().toISOString();
   return true;
 }
@@ -6658,9 +5582,7 @@ async function repairCodexRescanInflation({
 async function repairCodexForkReplayInflation({
   cursors,
   queuePath,
-  queueStatePath,
   projectQueuePath,
-  projectQueueStatePath,
   rolloutFiles,
   // True when the #187 repair ran its rebuild earlier in THIS sync: that
   // rebuild already used the fork-aware parser, so the history is clean and a
@@ -6736,12 +5658,9 @@ async function repairCodexForkReplayInflation({
   return repairCodexRescanInflation({
     cursors,
     queuePath,
-    queueStatePath,
     projectQueuePath,
-    projectQueueStatePath,
     rolloutFiles,
     migrationKey: CODEX_FORK_REPLAY_REPAIR_KEY,
-    uploadNote: "reset_after_codex_fork_replay_2026_07",
   });
 }
 
@@ -6754,9 +5673,7 @@ async function repairCodexForkReplayInflation({
 async function repairCodexInterleavedUsageInflation({
   cursors,
   queuePath,
-  queueStatePath,
   projectQueuePath,
-  projectQueueStatePath,
   rolloutFiles,
   // Either older guarded repair rebuilt every Codex file with the current
   // parser earlier in this sync, so a second full rebuild is unnecessary.
@@ -6801,13 +5718,10 @@ async function repairCodexInterleavedUsageInflation({
   return repairCodexRescanInflation({
     cursors,
     queuePath,
-    queueStatePath,
     projectQueuePath,
-    projectQueueStatePath,
     rolloutFiles,
     expectedCodexFileSnapshots: scan.fileSnapshots,
     migrationKey: CODEX_USAGE_LINEAGE_REPAIR_KEY,
-    uploadNote: "reset_after_codex_usage_lineage_2026_07_v2",
   });
 }
 
@@ -7276,7 +6190,7 @@ function setMaxTotal(map, key, total) {
 //   * Fire only when live > rebuilt over pollutedKeys (actual inflation), so a
 //     fresh install (live empty) is left to the normal same-sync parse.
 // Droid has no project dimension, so project.queue.jsonl is never involved.
-async function repairDroidDuplicateSessionInflation({ cursors, queuePath, queueStatePath } = {}) {
+async function repairDroidDuplicateSessionInflation({ cursors, queuePath } = {}) {
   if (!cursors || typeof cursors !== "object") return false;
   const migrations = (cursors.migrations ||= {});
   // Completed run → truthy non-skip sentinel (final). A {skipped:true} object would
@@ -7472,20 +6386,6 @@ async function repairDroidDuplicateSessionInflation({ cursors, queuePath, queueS
   }
   droidState.updatedAt = new Date().toISOString();
 
-  // 4. reset the cloud upload offset so corrected rows re-upload (idempotent upsert).
-  if (typeof queueStatePath === "string" && queueStatePath) {
-    let uploadState = {};
-    try {
-      uploadState = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-    } catch {
-      uploadState = {};
-    }
-    uploadState.offset = 0;
-    uploadState.updatedAt = new Date().toISOString();
-    uploadState.note = "reset_after_droid_dup_session_2026_06";
-    await fs.writeFile(queueStatePath, JSON.stringify(uploadState));
-  }
-
   migrations[DROID_DUP_SESSION_REPAIR_KEY] = {
     status: "done",
     at: new Date().toISOString(),
@@ -7505,15 +6405,10 @@ async function repairDroidDuplicateSessionInflation({ cursors, queuePath, queueS
 // queue.jsonl's claude totals by ~40%. We do an atomic rewrite — keep all
 // non-claude rows verbatim, replace every claude/claude-mem row with the
 // ground-truth set — then reset cursors so the next incremental sync stays
-// in sync, and reset the cloud upload offset so the corrected rows actually
-// reach the cloud (the ingest endpoint upserts by (source, model,
-// hour_start), so re-uploading other sources is idempotent).
+// consistent with the corrected local rows.
 async function repairClaudeQueueFromGroundTruth({
   cursors,
   queuePath,
-  queueStatePath = null,
-  projectQueuePath = null,
-  projectQueueStatePath = null,
   rootDirs = null,
 }) {
   if (!cursors || typeof cursors !== "object") return false;
@@ -7546,6 +6441,7 @@ async function repairClaudeQueueFromGroundTruth({
       if (e?.code !== "ENOENT") throw e;
     }
     const keptLines = [];
+    const historical = new Map();
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
       let row;
@@ -7558,10 +6454,18 @@ async function repairClaudeQueueFromGroundTruth({
         continue;
       }
       if (row?.source === "claude" || row?.source === "claude-mem") {
+        historical.set(JSON.stringify([row.model, row.hour_start]), Number(row.total_tokens || 0));
         claudeRowsRemoved += 1;
         continue;
       }
       keptLines.push(line);
+    }
+
+    // Rotated, deleted or unreadable transcripts no longer reproduce every
+    // bucket. Leave existing rows and per-file cursors intact in that case.
+    const rebuilt = new Map(rows.map(row => [JSON.stringify([row.model, row.hour_start]), Number(row.total_tokens || 0)]));
+    for (const [key, tokens] of historical) {
+      if (tokens > (rebuilt.get(key) || 0)) return false;
     }
 
     const truthLines = rows.map((r) =>
@@ -7663,90 +6567,8 @@ async function repairClaudeQueueFromGroundTruth({
   }
   cursors.claudeHashes = seenHashes;
 
-  // 4. Reset cloud-upload offset so the corrected rows are re-sent. Other
-  //    sources are upserted idempotently by the ingest endpoint, so this is
-  //    safe — just costs one extra round of bandwidth.
-  if (typeof queueStatePath === "string" && queueStatePath) {
-    let uploadState = {};
-    try {
-      uploadState = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-    } catch (_e) {
-      uploadState = {};
-    }
-    uploadState.offset = 0;
-    uploadState.updatedAt = new Date().toISOString();
-    uploadState.note = "reset_after_claude_repair_2026_05_v4";
-    await fs.writeFile(queueStatePath, JSON.stringify(uploadState));
-  }
-
-  // 5. Repair project queue. Historical claude rows in project.queue.jsonl
-  //    were uniformly mis-attributed to project_key=
-  //    "claude-mem/observer-sessions" (left over from the observer
-  //    relabel migration). We can't reconstruct the true cwd-based
-  //    project_key for each historical message reliably, so we drop every
-  //    claude/claude-mem row from project.queue.jsonl and reset the
-  //    matching cursors.projectHourly state. New claude usage will
-  //    accumulate to the correct cwd-derived project_key going forward.
-  let projectRowsRemoved = 0;
-  let projectBucketsCleared = 0;
-  if (typeof projectQueuePath === "string" && projectQueuePath) {
-    let projRaw = "";
-    try {
-      projRaw = await fs.readFile(projectQueuePath, "utf8");
-    } catch (e) {
-      if (e?.code !== "ENOENT") throw e;
-    }
-    if (projRaw) {
-      const projKept = [];
-      for (const line of projRaw.split("\n")) {
-        if (!line.trim()) continue;
-        let row;
-        try {
-          row = JSON.parse(line);
-        } catch (_e) {
-          projKept.push(line);
-          continue;
-        }
-        if (row?.source === "claude" || row?.source === "claude-mem") {
-          projectRowsRemoved += 1;
-          continue;
-        }
-        projKept.push(line);
-      }
-      await ensureDir(path.dirname(projectQueuePath));
-      const tmp = `${projectQueuePath}.tmp.${process.pid}.${Date.now()}`;
-      await fs.writeFile(tmp, projKept.join("\n") + "\n", "utf8");
-      await fs.rename(tmp, projectQueuePath);
-    }
-
-    // Clear matching projectHourly state so the claude project buckets
-    // start fresh.
-    const projHourly = (cursors.projectHourly ||= { buckets: {} });
-    projHourly.buckets ||= {};
-    for (const k of Object.keys(projHourly.buckets)) {
-      const v = projHourly.buckets[k];
-      const src = v?.source || "";
-      if (src === "claude" || src === "claude-mem") {
-        delete projHourly.buckets[k];
-        projectBucketsCleared += 1;
-      }
-    }
-
-    // Reset project upload offset.
-    if (typeof projectQueueStatePath === "string" && projectQueueStatePath) {
-      let st = {};
-      try {
-        st = JSON.parse(await fs.readFile(projectQueueStatePath, "utf8"));
-      } catch (_e) {
-        st = {};
-      }
-      st.offset = 0;
-      st.updatedAt = new Date().toISOString();
-      st.note = "reset_after_claude_repair_2026_05_v6";
-      await fs.writeFile(projectQueueStatePath, JSON.stringify(st));
-    }
-  }
-
+  // Local project history cannot be reliably reconstructed from older messages.
+  // Preserve the project ledger and its cursor independently of the usage repair.
   migrations[CLAUDE_GROUND_TRUTH_REPAIR_KEY] = {
     appliedAt: new Date().toISOString(),
     bucketsWritten: rows.length,
@@ -7754,14 +6576,11 @@ async function repairClaudeQueueFromGroundTruth({
     rowsRemoved: claudeRowsRemoved,
     filesReset,
     hashesRetained: seenHashes.length,
-    uploadOffsetReset: typeof queueStatePath === "string" && !!queueStatePath,
-    projectRowsRemoved,
-    projectBucketsCleared,
   };
   return true;
 }
 
-async function reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath, queueStatePath }) {
+async function reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath }) {
   if (!cursors || typeof cursors !== "object") return false;
   const migrations = (cursors.migrations ||= {});
   if (migrations[CLAUDE_MEM_OBSERVER_REINCLUDE_KEY]) return false;
@@ -7799,7 +6618,7 @@ async function reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath
   }
 
   const queueRowsRelabeled = typeof queuePath === "string" && queuePath
-    ? await relabelClaudeMemQueueRows(queuePath, queueStatePath)
+    ? await relabelClaudeMemQueueRows(queuePath)
     : 0;
 
   migrations[CLAUDE_MEM_OBSERVER_REINCLUDE_KEY] = {
@@ -7811,7 +6630,7 @@ async function reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath
   return filesReset > 0 || hashesRemoved > 0 || queueRowsRelabeled > 0;
 }
 
-async function relabelClaudeMemQueueRows(queuePath, queueStatePath = null) {
+async function relabelClaudeMemQueueRows(queuePath) {
   let raw;
   try {
     raw = await fs.readFile(queuePath, "utf8");
@@ -7820,32 +6639,11 @@ async function relabelClaudeMemQueueRows(queuePath, queueStatePath = null) {
   }
   if (!raw || !raw.includes('"claude-mem"')) return 0;
 
-  // The cloud-upload cursor (queue.state.json `offset`) is a byte position in
-  // the pre-rewrite file. Relabeling shrinks rewritten lines ("claude-mem" →
-  // "claude"), so the old offset would land mid-line in the new file and the
-  // next drainQueueToCloud batch would skip part of a row (or a whole row).
-  // Track the old→new byte mapping while rewriting and remap the offset to
-  // the equivalent line boundary (same pattern as project-usage-purge.js).
-  let previousOffset = 0;
-  if (typeof queueStatePath === "string" && queueStatePath) {
-    try {
-      const st = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-      const off = Number(st?.offset || 0);
-      if (Number.isFinite(off) && off > 0) previousOffset = off;
-    } catch (_e) {
-      previousOffset = 0;
-    }
-  }
-
   const lines = raw.split("\n");
   const out = [];
   let relabeled = 0;
-  let inputOffset = 0;
-  let outputOffset = 0;
-  let nextOffset = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const isLast = i === lines.length - 1;
     let outLine = line;
     if (line) {
       try {
@@ -7860,12 +6658,6 @@ async function relabelClaudeMemQueueRows(queuePath, queueStatePath = null) {
       }
     }
     out.push(outLine);
-    inputOffset += Buffer.byteLength(line, "utf8") + (isLast ? 0 : 1);
-    outputOffset += Buffer.byteLength(outLine, "utf8") + (isLast ? 0 : 1);
-    // Upload offsets always sit at line boundaries; a mid-line offset
-    // (corruption) rounds down to the previous boundary so no row is skipped
-    // — worst case a row is re-uploaded, and cloud ingest upserts by key.
-    if (inputOffset <= previousOffset) nextOffset = outputOffset;
   }
   if (relabeled === 0) return 0;
 
@@ -7875,18 +6667,6 @@ async function relabelClaudeMemQueueRows(queuePath, queueStatePath = null) {
   await fs.writeFile(tmpPath, out.join("\n"), "utf8");
   await fs.rename(tmpPath, queuePath);
 
-  if (typeof queueStatePath === "string" && queueStatePath && previousOffset > 0) {
-    let state = {};
-    try {
-      state = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-      if (!state || typeof state !== "object") state = {};
-    } catch (_e) {
-      state = {};
-    }
-    state.offset = nextOffset;
-    state.updatedAt = new Date().toISOString();
-    await fs.writeFile(queueStatePath, JSON.stringify(state), "utf8");
-  }
   return relabeled;
 }
 

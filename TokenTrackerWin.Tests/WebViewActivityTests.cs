@@ -38,22 +38,6 @@ public class WebViewActivityTests
     }
 
     [Fact]
-    public async Task HiddenOAuthStaysAwakeUntilTheExchangeCompletes()
-    {
-        var sleeps = 0;
-        var resumes = 0;
-        using var activity = new WebViewActivity(_ => { }, () => resumes++,
-            () => { sleeps++; return Task.FromResult(true); }, _ => { });
-        activity.Update(false, keepRunning: true);
-        await activity.WhenSettled;
-        Assert.Equal(0, sleeps);
-        Assert.Equal(1, resumes);
-        activity.Update(false);
-        await activity.WhenSettled;
-        Assert.Equal(1, sleeps);
-    }
-
-    [Fact]
     public async Task FailureCanRetryAndOldDisposedControllerCannotResumeItsReplacement()
     {
         var calls = 0;

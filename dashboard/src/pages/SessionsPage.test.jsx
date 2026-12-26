@@ -9,10 +9,6 @@ vi.mock("../lib/sessions-api", () => ({
   getSessions: vi.fn(),
 }));
 
-vi.mock("../lib/mock-data", () => ({
-  isMockEnabled: () => true,
-}));
-
 vi.mock("../ui/components/Toast.jsx", () => ({
   showToast: vi.fn(),
 }));
@@ -82,13 +78,13 @@ const response = {
       resume_command: "codex resume aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
     },
     {
-      session_hash: "grok-row",
+      session_hash: "dsh-row",
       session_id: "019f740c-e792-7fb1-a218-59ea1b340714",
       title: "Debug local proxy",
-      source: "grok",
+      source: "dsh",
       project_key: "alphafox-web",
       project_ref: "/work/alphafox-web",
-      model: "grok-4.6",
+      model: "dsh-4.6",
       started_at: "2026-07-22T08:00:00Z",
       ended_at: "2026-07-22T08:15:00Z",
       duration_ms: 900_000,
@@ -119,7 +115,7 @@ const response = {
       compaction_count: 0,
       productive: true,
       first_pass: true,
-      resume_command: "grok --resume 019f740c-e792-7fb1-a218-59ea1b340714",
+      resume_command: "dsh --resume 019f740c-e792-7fb1-a218-59ea1b340714",
     },
   ],
 };
@@ -243,25 +239,25 @@ describe("SessionsPage", () => {
     expect(screen.getByText("Reported cost")).toBeInTheDocument();
     expect(screen.queryByLabelText("Sessions from")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "View statistics for Debug local proxy" }));
-    const grokDetails = screen.getByRole("dialog", { name: "Session statistics" });
-    expect(within(grokDetails).getByText("Input").parentElement).toHaveTextContent("8.6K");
-    expect(within(grokDetails).getByText("Cached input").parentElement).toHaveTextContent("192.9K");
-    expect(within(grokDetails).getByText("Cache write").parentElement).toHaveTextContent("0");
-    expect(within(grokDetails).getByText("Output").parentElement).toHaveTextContent("1.4K");
-    expect(within(grokDetails).getByText("Reasoning").parentElement).toHaveTextContent("1.4K");
-    await userEvent.click(within(grokDetails).getByText("Observed activity"));
-    expect(within(grokDetails).getByText("Model calls 7 · API 55.9s · Tools 5 · Errors 1")).toBeInTheDocument();
-    expect(within(grokDetails).getByText("Context 31.4K / 500K (6%)")).toBeInTheDocument();
-    await userEvent.click(within(grokDetails).getByRole("button", { name: "Close session statistics" }));
+    const dshDetails = screen.getByRole("dialog", { name: "Session statistics" });
+    expect(within(dshDetails).getByText("Input").parentElement).toHaveTextContent("8.6K");
+    expect(within(dshDetails).getByText("Cached input").parentElement).toHaveTextContent("192.9K");
+    expect(within(dshDetails).getByText("Cache write").parentElement).toHaveTextContent("0");
+    expect(within(dshDetails).getByText("Output").parentElement).toHaveTextContent("1.4K");
+    expect(within(dshDetails).getByText("Reasoning").parentElement).toHaveTextContent("1.4K");
+    await userEvent.click(within(dshDetails).getByText("Observed activity"));
+    expect(within(dshDetails).getByText("Context 31.4K / 500K (6%)")).toBeInTheDocument();
+    await userEvent.click(within(dshDetails).getByRole("button", { name: "Close session statistics" }));
     // The list is metadata-only and scoped to the selected range; no row cap.
     expect(getSessions).toHaveBeenCalledWith({ refresh: false, includeBuckets: false, includeModelDetail: false });
+    expect(getSessions).toHaveBeenCalledWith({ sessionHash: "dsh-row", includeBuckets: false, includeModelDetail: true });
 
     await chooseSelect("Filter by session source", "Codex");
     expect(screen.queryByText("Fix authentication flow")).not.toBeInTheDocument();
     expect(screen.getByText("Review release")).toBeInTheDocument();
     expect(screen.queryByText("Debug local proxy")).not.toBeInTheDocument();
 
-    await chooseSelect("Filter by session source", "Grok");
+    await chooseSelect("Filter by session source", "DeepSeek Harness");
     expect(screen.queryByText("Review release")).not.toBeInTheDocument();
     expect(screen.getByText("Debug local proxy")).toBeInTheDocument();
 
@@ -282,45 +278,10 @@ describe("SessionsPage", () => {
     expect(screen.queryByText("Debug local proxy")).not.toBeInTheDocument();
   });
 
-  it("filters Kimi sessions from the source picker and URL", async () => {
-    const kimi = { ...zcodeRow, session_hash: "kimi-row", source: "kimi", title: "Kimi session", model: "k3-256k" };
-    getSessions.mockResolvedValue({ ...response, sessions: [...response.sessions, kimi] });
-    window.history.replaceState(null, "", "/sessions?source=kimi");
-    render(<SessionsPage />);
-    expect(await screen.findByText("Kimi session")).toBeInTheDocument();
-    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
-    await chooseSelect("Filter by session source", "All tools");
-    expect(screen.getByText("Review release")).toBeInTheDocument();
-    await chooseSelect("Filter by session source", "Kimi Code");
-    expect(screen.getByText("Kimi session")).toBeInTheDocument();
-    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
-  });
-
-
-  it("filters oh-my-pi sessions from the source picker and URL", async () => {
-    const omp = {
-      ...zcodeRow,
-      session_hash: "omp-row",
-      source: "omp",
-      title: "OMP session",
-      model: "claude-sonnet-4-5",
-      resume_command: "omp --resume 019c625b-b900-7000-8000-000000000001",
-    };
-    getSessions.mockResolvedValue({ ...response, sessions: [...response.sessions, omp] });
-    window.history.replaceState(null, "", "/sessions?source=omp");
-    render(<SessionsPage />);
-    expect(await screen.findByText("OMP session")).toBeInTheDocument();
-    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
-    await chooseSelect("Filter by session source", "All tools");
-    expect(screen.getByText("Review release")).toBeInTheDocument();
-    await chooseSelect("Filter by session source", "oh-my-pi");
-    expect(screen.getByText("OMP session")).toBeInTheDocument();
-    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
-  });
   it("filters DeepSeek Harness sessions from the source picker and URL", async () => {
     const dsh = {
       ...zcodeRow,
-      session_hash: "dsh-row",
+      session_hash: "dsh-second",
       source: "dsh",
       title: "DSH session",
       model: "deepseek-v4-pro",
@@ -337,25 +298,22 @@ describe("SessionsPage", () => {
     expect(screen.queryByText("Review release")).not.toBeInTheDocument();
   });
 
-  it("filters pi sessions from the source picker and URL", async () => {
-    const pi = {
-      ...zcodeRow,
-      session_hash: "pi-row",
-      source: "pi",
-      title: "Pi session",
-      model: "claude-sonnet-4-5",
-      resume_command: "pi --session 01a1bc31-0000-7000-8000-000000000001",
-    };
-    getSessions.mockResolvedValue({ ...response, sessions: [...response.sessions, pi] });
-    window.history.replaceState(null, "", "/sessions?source=pi");
+  it("uses registered facets for a new adapter without editing the client source list", async () => {
+    const extra = { ...zcodeRow, source: "synthetic-agent", title: "New adapter session", session_hash: "synthetic-agent-row" };
+    getSessions.mockResolvedValue({
+      ...response,
+      sessions: [...response.sessions, extra],
+      facets: { sources: ["claude", "codex", "dsh", "synthetic-agent"], models: [], projects: [] },
+    });
+    window.history.replaceState(null, "", "/sessions?source=synthetic-agent");
     render(<SessionsPage />);
-    expect(await screen.findByText("Pi session")).toBeInTheDocument();
-    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
+    expect(await screen.findByText("New adapter session")).toBeInTheDocument();
+    expect(screen.queryByText("Review release")).toBeNull();
     await chooseSelect("Filter by session source", "All tools");
-    expect(screen.getByText("Review release")).toBeInTheDocument();
-    await chooseSelect("Filter by session source", "Pi");
-    expect(screen.getByText("Pi session")).toBeInTheDocument();
-    expect(screen.queryByText("Review release")).not.toBeInTheDocument();
+    expect(screen.getByText("Review release")).toBeVisible();
+    await chooseSelect("Filter by session source", "synthetic-agent");
+    expect(screen.queryByText("Review release")).toBeNull();
+    expect(screen.getByText("New adapter session")).toBeVisible();
   });
 
   it("filters Antigravity sessions from the source picker and URL", async () => {
@@ -708,16 +666,7 @@ describe("SessionsPage", () => {
     expect(within(morning).queryByText(/\d{4}/)).not.toBeInTheDocument();
   });
 
-  it("renders no header element, which the macOS app pads by 36px", async () => {
-    // DashboardWindowController injects `.native-app header { padding-top: 36px }`,
-    // so a header element here sits lower than every other page's title in the app.
-    render(<SessionsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "View statistics for Fix authentication flow" }));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(document.querySelector("header")).toBeNull();
-  });
-
-  it("renders a bounded window of rows and extends it on demand", async () => {
+  it("renders a bounded window of rows and replaces it on demand", async () => {
     const many = Array.from({ length: 150 }, (_, index) => ({
       ...response.sessions[0],
       session_hash: `row-${index}`,
@@ -732,17 +681,22 @@ describe("SessionsPage", () => {
 
     render(<SessionsPage />);
     await screen.findByText("Session 0");
-    expect(screen.getByText("Session 99")).toBeInTheDocument();
-    expect(screen.queryByText("Session 100")).not.toBeInTheDocument();
+    expect(screen.getByText("Session 49")).toBeInTheDocument();
+    expect(screen.queryByText("Session 50")).not.toBeInTheDocument();
 
     await chooseSelect("Group sessions", "By project");
     expect(screen.getByRole("heading", { name: "tokentracker" })).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /View statistics for/ })).toHaveLength(100);
-    expect(screen.queryByText("Session 100")).not.toBeInTheDocument();
+    expect(document.querySelectorAll(".sessions-row-title")).toHaveLength(50);
+    expect(screen.queryByText("Session 50")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show more sessions" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Session 50")).toBeInTheDocument();
+    expect(screen.queryByText("Session 0")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByText("Session 149")).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /View statistics for/ })).toHaveLength(150);
+    fireEvent.click(screen.getByRole("button", { name: "Prev" }));
+    expect(await screen.findByText("Session 50")).toBeInTheDocument();
+    expect(document.querySelectorAll(".sessions-row-title")).toHaveLength(50);
   });
 
   it("applies deep link dates, source, and model together without resetting other filters", async () => {
@@ -811,11 +765,11 @@ describe("SessionsPage", () => {
     render(<SessionsPage />);
     await screen.findByText("Fix authentication flow");
     await chooseSelect("Sort sessions", "Most tokens");
-    expect(screen.getAllByRole("button", { name: /View statistics for/ }).map((button) => button.getAttribute("aria-label"))).toEqual([
+    expect(Array.from(document.querySelectorAll(".sessions-row-title")).map((button) => button.getAttribute("aria-label"))).toEqual([
       "View statistics for Debug local proxy", "View statistics for Fix authentication flow", "View statistics for Review release",
     ]);
     await chooseSelect("Sort sessions", "Highest cost");
-    expect(screen.getAllByRole("button", { name: /View statistics for/ })[0]).toHaveAccessibleName("View statistics for Fix authentication flow");
+    expect(document.querySelectorAll(".sessions-row-title")[0]).toHaveAccessibleName("View statistics for Fix authentication flow");
     await chooseSelect("Group sessions", "By project");
     expect(screen.getByRole("heading", { name: "tokentracker" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "lumaradio" })).toBeInTheDocument();
@@ -861,7 +815,7 @@ describe("SessionsPage", () => {
     expect(within(dialog).getByText(/No published rate/)).toBeInTheDocument();
     expect(within(dialog).getByText(/Model pricing estimate/)).toBeInTheDocument();
     expect(within(dialog).getByText(/USD \/ million tokens.*Input 2/)).toBeInTheDocument();
-    expect(within(dialog).getByText("Tool calls").parentElement).toHaveTextContent("Not recorded");
+    expect(within(dialog).getByText("Tool calls").parentElement).toHaveTextContent("3");
     expect(screen.queryByText("private body must never render")).not.toBeInTheDocument();
     expect(document.body.style.overflow).toBe("hidden");
     const user = userEvent.setup();
@@ -883,17 +837,17 @@ describe("SessionsPage", () => {
     expect(document.body.style.overflow).toBe("");
   });
 
-  it("keeps reported Grok costs when its model has no public rate", async () => {
+  it("keeps reported DeepSeek Harness costs when its model has no public rate", async () => {
     const session = {
       ...response.sessions[2],
-      model: "unknown-grok-model",
-      model_usage: [{ model: "unknown-grok-model", total_tokens: 204293, cost_usd: 0.130486, pricing: { status: "unpriced", source: null } }],
+      model: "unknown-dsh-model",
+      model_usage: [{ model: "unknown-dsh-model", total_tokens: 204293, cost_usd: 0.130486, pricing: { status: "unpriced", source: null } }],
     };
     getSessions.mockResolvedValue({ ...response, sessions: [session] });
     render(<SessionsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "View statistics for Debug local proxy" }));
     const dialog = screen.getByRole("dialog", { name: "Session statistics" });
-    const modelRow = within(dialog).getByText("unknown-grok-model").closest("li");
+    const modelRow = within(dialog).getByText("unknown-dsh-model").closest("li");
     expect(modelRow).toHaveTextContent("$0.13");
     expect(modelRow).toHaveTextContent("No published rate");
     expect(within(dialog).getByText("Tool calls").parentElement).toHaveTextContent("5");

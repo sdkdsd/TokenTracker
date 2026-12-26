@@ -219,24 +219,52 @@ function createBackendResolver(filePath, trackerDir, { legacyOffset = 0 } = {}) 
       return interval.valid;
     } finally { fs.closeSync(fd); }
   }
-  return (obj, start, end) => {
+  function prepare(obj, start, end) {
     const id = crypto.createHash("sha256").update(JSON.stringify([
       obj.sessionId, obj.uuid, obj.requestId, obj.message?.id, obj.timestamp, start, end,
     ])).digest("hex");
     const saved = decisions.get(id);
-    if (saved) return saved.legacy ? null : backendFromUrl(saved.backend_origin);
+    if (saved) return saved;
     const session = typeof obj.sessionId === "string"
       ? crypto.createHash("sha256").update(obj.sessionId).digest("hex") : null;
     const matches = intervals.filter((i) => i.session === session && start >= i.start && end <= i.end && validInterval(i));
     const identity = end <= legacyEnd ? { legacy: true } : matches.length === 1 ? backendFromUrl(matches[0].backend_origin) : { backend: "unknown" };
-    // First ingestion wins, including unknown. Late hooks cannot relabel usage.
+    return { id, ...identity };
+  }
+
+  // The session scanner may discover thousands of new decisions on its
+  // first pass. Append a bounded batch of hashes and origins, then read the
+  // durable order before projecting any of those origins into usage. A racing
+  // sync may have written a different answer first. Never use our tentative
+  // answer until refreshDecisions has confirmed the winner for each id.
+  function commit(rows) {
+    if (!rows.length) return;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.appendFileSync(ledger, JSON.stringify({ id, ...identity }) + "\n", { mode: 0o600 });
-    // Sync and session analytics can run concurrently. O_APPEND orders these
-    // small records; read that order so the first durable decision always wins.
+    fs.appendFileSync(ledger, rows.map((row) => JSON.stringify(row) + "\n").join(""), { mode: 0o600 });
     refreshDecisions();
-    return decisions.get(id)?.legacy ? null : backendFromUrl(decisions.get(id)?.backend_origin);
+  }
+  function stored(id) {
+    const winner = decisions.get(id);
+    if (!winner) throw new Error("Incomplete local accounting write");
+    return winner.legacy ? null : backendFromUrl(winner.backend_origin);
+  }
+  function resolve(obj, start, end) {
+    const decision = prepare(obj, start, end);
+    if (!decisions.has(decision.id)) commit([decision]);
+    return stored(decision.id);
+  }
+  const pending = [];
+  resolve.flush = () => {
+    if (!pending.length) return;
+    commit(pending.map(({ decision }) => decision).filter(({ id }) => !decisions.has(id)));
+    for (const { decision, apply } of pending) apply(stored(decision.id));
+    pending.length = 0;
   };
+  resolve.stage = (obj, start, end, apply) => {
+    pending.push({ decision: prepare(obj, start, end), apply });
+    if (pending.length >= 32) resolve.flush();
+  };
+  return resolve;
 }
 
 // Byte offsets, including CRLF and multibyte text, must agree with hook stat sizes.

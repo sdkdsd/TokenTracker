@@ -3,7 +3,6 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
 
 const { parseKiroIncremental } = require("../src/lib/rollout.js");
 const { runSql } = require("./helpers/sqlite-write");
@@ -33,13 +32,6 @@ function seedSqlite(dbPath, events) {
 }
 
 test("kiro DB→JSONL fallback does not re-read rows the DB path already consumed", async (t) => {
-  try {
-    execFileSync("sqlite3", ["-version"], { stdio: "ignore" });
-  } catch {
-    t.skip("sqlite3 not available");
-    return;
-  }
-
   const tmp = makeTmpDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 

@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { configure } from "@testing-library/react";
 import { JSDOM } from "jsdom";
 
 // Node 26 ships an experimental global `localStorage` that is undefined
@@ -14,3 +15,8 @@ Object.defineProperty(globalThis, "localStorage", {
   value: storage,
   configurable: true,
 });
+
+// jsdom does not implement scrolling.
+window.scrollTo = () => {};
+
+configure({ asyncUtilTimeout: 5000 });

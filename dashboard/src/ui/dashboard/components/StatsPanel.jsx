@@ -2,42 +2,11 @@ import React from "react";
 import { copy } from "../../../lib/copy";
 import { formatCompactNumber } from "../../../lib/format";
 import { useTokenFormat } from "../../../hooks/useTokenFormat.js";
-import { Card, Badge } from "../../components";
-
-function normalizeBadgePart(value) {
-  if (typeof value !== "string") return "";
-  return value.trim();
-}
-
-function toTitleWords(value) {
-  const normalized = normalizeBadgePart(value);
-  if (!normalized) return "";
-  return normalized
-    .split(/[_\-\s]+/)
-    .filter(Boolean)
-    .map((token) => token.slice(0, 1).toUpperCase() + token.slice(1).toLowerCase())
-    .join(" ");
-}
-
-function buildSubscriptionItems(subscriptions) {
-  if (!Array.isArray(subscriptions)) return [];
-  const deduped = new Map();
-  for (const entry of subscriptions) {
-    if (!entry || typeof entry !== "object") continue;
-    const toolRaw = normalizeBadgePart(entry.tool);
-    const planRaw = normalizeBadgePart(entry.planType) || normalizeBadgePart(entry.plan_type);
-    if (!toolRaw || !planRaw) continue;
-    const tool = toTitleWords(toolRaw) || toolRaw;
-    const plan = toTitleWords(planRaw) || planRaw;
-    deduped.set(`${toolRaw.toLowerCase()}::${planRaw.toLowerCase()}`, { tool, plan });
-  }
-  return Array.from(deduped.values());
-}
+import { Card } from "../../components";
 
 export function StatsPanel({
   startDate,
   streakDays,
-  subscriptions = [],
   periodConversations,
   rolling,
   topModels = [],
@@ -52,7 +21,6 @@ export function StatsPanel({
   const streakValue = streakDaysNum
     ? copy("identity_card.streak_value", { days: streakDaysNum })
     : copy("identity_card.rank_placeholder");
-  const subscriptionItems = buildSubscriptionItems(subscriptions);
 
   const compactConfig = {
     thousandSuffix: copy("shared.unit.thousand_abbrev"),
@@ -139,21 +107,6 @@ export function StatsPanel({
                 </div>
               );
             })}
-          </div>
-        )}
-
-        {/* Subscriptions */}
-        {subscriptionItems.length > 0 && (
-          <div className="mt-3 pt-3 border-t border-oai-gray-100 dark:border-oai-gray-800 flex flex-wrap gap-1.5">
-            {subscriptionItems.map((entry, index) => (
-              <Badge
-                key={`${entry.tool}:${entry.plan}:${index}`}
-                variant="secondary"
-                size="sm"
-              >
-                {entry.tool} {entry.plan}
-              </Badge>
-            ))}
           </div>
         )}
 

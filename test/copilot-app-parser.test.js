@@ -88,57 +88,14 @@ function updateSession(dbPath, id, values) {
 
 function updateSessionPreserveDbMtimeWithWal(dbPath, id, values) {
   const before = fs.statSync(dbPath);
-  const child = cp.spawn("sqlite3", [dbPath], { stdio: ["pipe", "pipe", "pipe"] });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (chunk) => {
-    stdout += chunk.toString("utf8");
-  });
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk.toString("utf8");
-  });
+  const db = new (require("node:sqlite").DatabaseSync)(dbPath);
   const setSql = Object.entries(values)
     .map(([column, value]) => `${column}=${sqlValue(value)}`)
     .join(", ");
-  child.stdin.write("PRAGMA journal_mode=WAL;\n");
-  child.stdin.write("PRAGMA wal_autocheckpoint=0;\n");
-  child.stdin.write("BEGIN IMMEDIATE;\n");
-  child.stdin.write(`UPDATE sessions SET ${setSql} WHERE id=${sqlValue(id)};\n`);
-  child.stdin.write("COMMIT;\n");
-  child.stdin.write("SELECT 'ready';\n");
-
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error("timed out waiting for sqlite WAL update"));
-    }, 5000);
-    child.stdout.on("data", () => {
-      if (!stdout.includes("ready")) return;
-      clearTimeout(timer);
-      try {
-        fs.utimesSync(dbPath, before.atime, before.mtime);
-        resolve({
-          close() {
-            return new Promise((resolveClose, rejectClose) => {
-              child.once("close", (code) => code === 0
-                ? resolveClose()
-                : rejectClose(new Error(`sqlite writer exited with ${code}`)));
-              child.stdin.end(".quit\n");
-            });
-          },
-        });
-      } catch (err) {
-        child.kill();
-        reject(err);
-      }
-    });
-    child.on("exit", (code) => {
-      if (code !== 0 && !stdout.includes("ready")) {
-        clearTimeout(timer);
-        reject(new Error(`sqlite exited with ${code}: ${stderr}`));
-      }
-    });
-  });
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+    UPDATE sessions SET ${setSql} WHERE id=${sqlValue(id)};`);
+  fs.utimesSync(dbPath, before.atime, before.mtime);
+  return db;
 }
 
 function readQueue(queuePath) {

@@ -83,7 +83,7 @@ const {
   filterColdCodexRolloutFiles,
   bucketKey,
 } = require("../src/lib/rollout");
-const { purgeProjectUsage } = require("../src/lib/project-usage-purge");
+
 
 const { mockPlatform, mockMethod } = require("./helpers/mock");
 const { resetWslProbeCache } = require("../src/lib/wsl-probe");
@@ -521,7 +521,7 @@ async function compressZstdForTest(buf) {
   // to @mongodb-js/zstd, matching production decodeDshZstd.
   const zlib = require("node:zlib");
   if (typeof zlib.zstdCompressSync === "function") return zlib.zstdCompressSync(buf);
-  const { compress } = require("@mongodb-js/zstd");
+  const compress = zlib.zstdCompressSync;
   return Buffer.from(await compress(buf));
 }
 
@@ -3329,87 +3329,6 @@ test("parseGeminiIncremental still processes unchanged files when project state 
     assert.equal(third.eventsAggregated, 0);
     assert.equal(third.bucketsQueued, 0);
     assert.equal(third.projectBucketsQueued, 0);
-  } finally {
-    await fs.rm(tmp, { recursive: true, force: true });
-  }
-});
-
-test("parseGeminiIncremental rebuilds project buckets after purge clears file project cursor", async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-gemini-purge-"));
-  try {
-    const projectRoot = path.join(tmp, "repo");
-    await fs.mkdir(path.join(projectRoot, ".git"), { recursive: true });
-    await fs.writeFile(
-      path.join(projectRoot, ".git", "config"),
-      `[remote "origin"]\n\turl = https://github.com/acme/alpha.git\n`,
-      "utf8",
-    );
-    const sessionPath = path.join(projectRoot, "session.json");
-    const queuePath = path.join(tmp, "queue.jsonl");
-    const projectQueuePath = path.join(tmp, "project.queue.jsonl");
-    const projectQueueStatePath = path.join(tmp, "project.queue.state.json");
-    const cursors = { version: 1, files: {}, updatedAt: null };
-    const publicRepoResolver = async ({ projectRef }) => ({
-      status: "public_verified",
-      projectKey: "acme/alpha",
-      projectRef,
-    });
-
-    const session = buildGeminiSession({
-      messages: [
-        {
-          id: "m1",
-          type: "assistant",
-          timestamp: "2025-12-26T08:05:00.000Z",
-          model: "gemini-3-flash-preview",
-          tokens: { input: 5, output: 1, cached: 0, thoughts: 0, tool: 0, total: 6 },
-        },
-      ],
-    });
-
-    await fs.writeFile(sessionPath, JSON.stringify(session), "utf8");
-    const first = await parseGeminiIncremental({
-      sessionFiles: [sessionPath],
-      cursors,
-      queuePath,
-      projectQueuePath,
-      publicRepoResolver,
-    });
-    assert.equal(first.projectBucketsQueued, 1);
-    assert.equal(cursors.files[sessionPath].project.projectKey, "acme/alpha");
-
-    const purge = await purgeProjectUsage({
-      projectKey: "acme/alpha",
-      projectQueuePath,
-      projectQueueStatePath,
-      projectState: cursors.projectHourly,
-      cursors,
-    });
-    assert.equal(purge.removed, 1);
-    assert.equal(purge.removedBuckets, 1);
-    assert.equal(purge.removedProjectCursors, 1);
-    assert.equal(cursors.files[sessionPath].project, undefined);
-
-    const second = await parseGeminiIncremental({
-      sessionFiles: [sessionPath],
-      cursors,
-      queuePath,
-      projectQueuePath,
-      publicRepoResolver,
-    });
-    assert.equal(second.filesProcessed, 1);
-    assert.equal(second.eventsAggregated, 0);
-    assert.equal(second.bucketsQueued, 0);
-    assert.equal(second.projectBucketsQueued, 1);
-
-    const mainQueued = await readJsonLines(queuePath);
-    assert.equal(mainQueued.length, 1);
-
-    const projectQueued = await readJsonLines(projectQueuePath);
-    assert.equal(projectQueued.length, 1);
-    assert.equal(projectQueued[0].project_key, "acme/alpha");
-    assert.equal(projectQueued[0].source, "gemini");
-    assert.equal(projectQueued[0].total_tokens, 6);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -6668,7 +6587,7 @@ test("discoverWslHermesHome resolves ~/.hermes via the right UNC alias per distr
   // WSL2 distro found via the legacy \\wsl$\ alias (tried first for v2).
   const tried = [];
   const hit = discoverWslHermesHome({
-    runWsl,
+    runWsl, env: {},
     existsSync: (p) => {
       tried.push(p);
       return p === "\\\\wsl$\\Ubuntu\\home\\alice\\.hermes";
@@ -6680,7 +6599,7 @@ test("discoverWslHermesHome resolves ~/.hermes via the right UNC alias per distr
   // WSL1 distro: \\wsl.localhost\ is tried before \\wsl$\.
   const tried1 = [];
   const hit1 = discoverWslHermesHome({
-    runWsl,
+    runWsl, env: {},
     existsSync: (p) => {
       tried1.push(p);
       return p === "\\\\wsl.localhost\\Legacy\\home\\bob\\.hermes";

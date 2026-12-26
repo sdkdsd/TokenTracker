@@ -14,7 +14,6 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { detectPassiveProviders } = require("../src/lib/passive-mode");
 const { getModelPricing } = require("../src/lib/pricing");
 
 const {
@@ -68,17 +67,13 @@ test("resolveWorkbuddyHome: unknown variant falls back to CN", () => {
   );
 });
 
-test("WorkBuddy AI normalizes home overrides and passive detection consistently", () => {
+test("WorkBuddy AI normalizes home overrides consistently", () => {
   for (const value of ["~/profiles/intl", "profiles/intl", "  ~/profiles/intl  "]) {
     const customEnv = { HOME: tmpHome, WORKBUDDY_AI_HOME: value };
     const expected = path.join(tmpHome, "profiles", "intl");
     assert.equal(resolveWorkbuddyHome(customEnv, "workbuddy-ai"), expected);
     fs.mkdirSync(path.join(expected, "projects"), { recursive: true });
     fs.writeFileSync(path.join(expected, "settings.json"), "{}");
-    const provider = detectPassiveProviders({ home: tmpHome, env: customEnv, hookStatus: {} })
-      .find((item) => item.name === "workbuddy-ai");
-    assert.equal(provider.logs_present, true);
-    assert.equal(provider.passive, true);
   }
 });
 

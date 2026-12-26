@@ -28,7 +28,7 @@ describe("session statistics", () => {
     const performance = aggregateSessionPerformance([
       { performance: { estimated_output_tokens: 100, estimated_duration_ms: 1000, estimated_request_count: 1, estimated_tokens_per_second: 100, first_response_total_ms: 1000, first_response_sample_count: 1 } },
       { performance: { estimated_output_tokens: 100, estimated_duration_ms: 9000, estimated_request_count: 2, estimated_tokens_per_second: 11.11, first_response_total_ms: 5000, first_response_sample_count: 2 } },
-      { source: "grok", output_tokens: 10000, api_duration_ms: 1000 },
+      { source: "claude", output_tokens: 10000, api_duration_ms: 1000 },
       { performance: { estimated_output_tokens: 100, estimated_duration_ms: 0, estimated_request_count: 1 } },
     ]);
     expect(performance).toMatchObject({ estimated_output_tokens: 200, estimated_duration_ms: 10000, estimated_request_count: 3, estimated_tokens_per_second: 20, first_response_ms: 2000, first_response_sample_count: 3 });
@@ -41,12 +41,9 @@ describe("session statistics", () => {
   it("parses supported deep link filters and rejects invalid calendar dates", () => {
     expect(parseSessionFilters("?source=codex&model=gpt-5.6-sol&from=2026-07-01&to=2026-07-31")).toEqual({ source: "codex", model: "gpt-5.6-sol", from: "2026-07-01", to: "2026-07-31" });
     expect(parseSessionFilters("?source=opencode")).toEqual({ source: "opencode", model: "all", from: "", to: "" });
-    expect(parseSessionFilters("?source=kimi")).toEqual({ source: "kimi", model: "all", from: "", to: "" });
-    expect(parseSessionFilters("?source=omp")).toEqual({ source: "omp", model: "all", from: "", to: "" });
-    expect(parseSessionFilters("?source=pi")).toEqual({ source: "pi", model: "all", from: "", to: "" });
     expect(parseSessionFilters("?source=antigravity")).toEqual({ source: "antigravity", model: "all", from: "", to: "" });
     expect(parseSessionFilters("?source=zcode")).toEqual({ source: "zcode", model: "all", from: "", to: "" });
-    expect(parseSessionFilters("?source=other&from=2026-02-30&to=wrong")).toEqual({ source: "all", model: "all", from: "", to: "" });
+    expect(parseSessionFilters("?source=not+valid&from=2026-02-30&to=wrong")).toEqual({ source: "all", model: "all", from: "", to: "" });
   });
 
   it("selects overlapping sessions at both local date boundaries", () => {

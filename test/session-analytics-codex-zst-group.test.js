@@ -10,9 +10,7 @@ const zlib = require("node:zlib");
 const { discoverSessionFiles, scanCodexSession } = require("../src/lib/session-analytics");
 
 async function compressZstd(buf) {
-  if (typeof zlib.zstdCompressSync === "function") return zlib.zstdCompressSync(buf);
-  const { compress } = require("@mongodb-js/zstd");
-  return Buffer.from(await compress(buf));
+  return zlib.zstdCompressSync(buf);
 }
 
 test("discoverSessionFiles groups live and compressed Codex archives by session id", async () => {
@@ -52,11 +50,17 @@ test("discoverSessionFiles groups live and compressed Codex archives by session 
     const archivePath = path.join(archiveDir, `rollout-2026-06-09T10-00-00-${uuid}.jsonl.zst`);
     await fsp.writeFile(archivePath, await compressZstd(Buffer.from(lines, "utf8")));
 
+    // A desktop export can be renamed after archiving. The first metadata
+    // record is enough to associate it even across two compressed frames.
+    await fsp.writeFile(path.join(archiveDir, "rollout-renamed.jsonl.zstd"), Buffer.concat([
+      await compressZstd(Buffer.from(lines.slice(0, 20))),
+      await compressZstd(Buffer.from(lines.slice(20))),
+    ]));
     const discovered = await discoverSessionFiles(home, {}, { probeWsl: false });
     const matching = discovered.codex.filter((group) =>
       group.some((filePath) => filePath.includes(uuid)));
     assert.equal(matching.length, 1, "live + archive must share one session group");
-    assert.equal(matching[0].length, 2);
+    assert.equal(matching[0].length, 3);
 
     const row = await scanCodexSession(matching[0]);
     assert.equal(row.model_usage?.[0]?.total_tokens, 150, "grouped live+archive must not double-count");

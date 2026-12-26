@@ -4,10 +4,11 @@ export function clearLocalApiAuthToken(): void {
   localApiAuthToken = null;
 }
 
-async function getLocalApiAuthToken(fetchImpl: typeof fetch = fetch): Promise<string> {
+async function getLocalApiAuthToken(): Promise<string> {
   if (localApiAuthToken) return localApiAuthToken;
 
-  const res = await fetchImpl("/api/local-auth", {
+  const res = await fetch("/api/local-auth", {
+    redirect: "error",
     method: "GET",
     headers: { Accept: "application/json" },
     cache: "no-store",
@@ -24,7 +25,27 @@ async function getLocalApiAuthToken(fetchImpl: typeof fetch = fetch): Promise<st
   return token;
 }
 
-export async function getLocalApiAuthHeaders(fetchImpl: typeof fetch = fetch): Promise<Record<string, string>> {
-  const token = await getLocalApiAuthToken(fetchImpl);
-  return { "x-tokentracker-local-auth": token };
+// Only retry after the service explicitly rejects the old token. A lost
+// response to a successful import or scan is never replayed.
+export async function requestLocalApi(path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+  if (!/^\/(?:api\/(?:local-usage|scan-roots)|functions\/tokentracker-local-sync)(?:\?|$)/.test(path)) {
+    throw new Error("Unknown local API path");
+  }
+  const encoded = body === undefined ? undefined : JSON.stringify(body);
+  const send = async () => fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    cache: "no-store",
+    redirect: "error",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "x-tokentracker-local-auth": await getLocalApiAuthToken(),
+    },
+    body: encoded,
+    signal,
+  });
+  const response = await send();
+  if (response.status !== 401) return response;
+  clearLocalApiAuthToken();
+  return send();
 }

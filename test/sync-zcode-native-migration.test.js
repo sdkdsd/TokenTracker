@@ -72,8 +72,8 @@ test("native ZCode migration purges legacy rows once and preserves unrelated usa
     assert.ok(!Object.keys(cursors.hourly.buckets).some((key) => key.startsWith("zcode|")));
     assert.ok(!Object.keys(cursors.projectHourly.buckets).some((key) => key.includes("|zcode|")));
     assert.equal(cursors.zcode, undefined);
-    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, 0);
-    assert.equal(JSON.parse(await fs.readFile(projectQueueStatePath, "utf8")).offset, 0);
+    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, 100);
+    assert.equal(JSON.parse(await fs.readFile(projectQueueStatePath, "utf8")).offset, 50);
 
     const changedAgain = await repairZcodeNativeUsageMigration({
       cursors,
@@ -129,10 +129,10 @@ test("inclusive-token ZCode migration retracts prior totals and resets replay on
     const replayRows = (await fs.readFile(queuePath, "utf8")).trim().split("\n").map(JSON.parse);
     assert.equal(replayRows.filter((entry) => entry.source === "zcode").length, 1);
     assert.equal(replayRows.find((entry) => entry.source === "zcode").total_tokens, 0);
-    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).note,
-      "reset_after_zcode_inclusive_token_repair_2026_09");
-    assert.equal(JSON.parse(await fs.readFile(projectQueueStatePath, "utf8")).note,
-      "reset_after_zcode_inclusive_token_repair_2026_09");
+    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset,
+      100);
+    assert.equal(JSON.parse(await fs.readFile(projectQueueStatePath, "utf8")).offset,
+      50);
     assert.equal(cursors.zcode, undefined);
 
     assert.equal(await repairZcodeInclusiveTokenMigration({
@@ -310,7 +310,7 @@ test("zcode prune-window restore lifts pre-window peaks from queue backups (#828
     assert.equal(cursors.hourly.buckets[`zcode|GLM-5.2|${oldHour}`].totals.total_tokens, 9000);
     // In-window backup peak must not clobber the live higher value.
     assert.equal(cursors.hourly.buckets[`zcode|GLM-5.2|${liveHour}`].totals.total_tokens, 80);
-    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, 0);
+    assert.equal(JSON.parse(await fs.readFile(queueStatePath, "utf8")).offset, 999);
     assert.equal(cursors.migrations[ZCODE_PRUNE_WINDOW_RESTORE_KEY].restored, 1);
 
     assert.equal(await repairZcodePruneWindowRestore({

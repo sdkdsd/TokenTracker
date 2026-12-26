@@ -1,5 +1,6 @@
 "use strict";
 
+const { summarizeGenerationSpeed } = require("../src/lib/session-analytics");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -210,6 +211,9 @@ sqliteTest("antigravity SQLite sessions match hourly rollout tokens, track model
   ]);
 
   const row = await scanAntigravitySession(transcriptPath);
+  const speed = summarizeGenerationSpeed([row]);
+  assert.ok(speed.rows.length);
+  assert.ok(speed.rows.every((r) => r.kind === "unknown" && r.tokens_per_second === null));
   assert.equal(row.source, "antigravity");
   assert.equal(row.session_id, convId);
   assert.equal(row.project_key, "unknown");

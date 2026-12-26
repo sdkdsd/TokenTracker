@@ -1,31 +1,24 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchCloudUsageDaily, fetchCloudUsageHeatmap } from "../lib/api";
+import { getUsageDaily, getUsageHeatmap } from "../lib/api";
 import { useActivityHeatmap } from "./use-activity-heatmap";
 
 vi.mock("../lib/api", () => ({
-  fetchCloudUsageDaily: vi.fn(),
-  fetchCloudUsageHeatmap: vi.fn(),
   getUsageDaily: vi.fn(),
   getUsageHeatmap: vi.fn(),
 }));
-vi.mock("../lib/auth-token", () => ({
-  isAccessTokenReady: () => true,
-  resolveAuthAccessToken: async (token: any) => token || "test-token",
-}));
-vi.mock("../lib/mock-data", () => ({ isMockEnabled: () => false }));
 
 describe("useActivityHeatmap request ordering", () => {
   beforeEach(() => {
-    vi.mocked(fetchCloudUsageHeatmap).mockReset();
-    vi.mocked(fetchCloudUsageDaily).mockReset();
+    vi.mocked(getUsageHeatmap).mockReset();
+    vi.mocked(getUsageDaily).mockReset();
     window.localStorage.clear();
   });
 
   it("ignores a late response from a previous device scope", async () => {
     let resolveOld: (value: any) => void = () => {};
     let resolveNew: (value: any) => void = () => {};
-    vi.mocked(fetchCloudUsageHeatmap).mockImplementation(({ device }: any) =>
+    vi.mocked(getUsageHeatmap).mockImplementation(({ device }: any) =>
       new Promise((resolve) => {
         if (device === "old-device") resolveOld = resolve;
         else resolveNew = resolve;
@@ -35,21 +28,19 @@ describe("useActivityHeatmap request ordering", () => {
     const { result, rerender } = renderHook(
       ({ deviceId }) =>
         useActivityHeatmap({
-          baseUrl: "https://app.tokentracker.cc",
+          baseUrl: "http://127.0.0.1",
           cacheKey: "heatmap-race",
           weeks: 4,
           timeZone: "UTC",
-          accountView: true,
-          accountAccessToken: "jwt-token",
           deviceId,
           now: new Date("2026-08-20T12:00:00Z"),
         }),
       { initialProps: { deviceId: "old-device" } },
     );
 
-    await waitFor(() => expect(fetchCloudUsageHeatmap).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getUsageHeatmap).toHaveBeenCalledTimes(1));
     rerender({ deviceId: "new-device" });
-    await waitFor(() => expect(fetchCloudUsageHeatmap).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getUsageHeatmap).toHaveBeenCalledTimes(2));
 
     await act(async () =>
       resolveNew({
@@ -73,34 +64,32 @@ describe("useActivityHeatmap request ordering", () => {
 
   it("only applies the newest of overlapping manual refreshes", async () => {
     const resolvers: Array<(value: any) => void> = [];
-    vi.mocked(fetchCloudUsageHeatmap).mockImplementation(
+    vi.mocked(getUsageHeatmap).mockImplementation(
       () => new Promise((resolve) => resolvers.push(resolve)),
     );
 
     const { result } = renderHook(() =>
       useActivityHeatmap({
-        baseUrl: "https://app.tokentracker.cc",
+        baseUrl: "http://127.0.0.1",
         cacheKey: "heatmap-manual-race",
         weeks: 4,
         timeZone: "UTC",
-        accountView: true,
-        accountAccessToken: "jwt-token",
         now: new Date("2026-08-20T12:00:00Z"),
       }),
     );
-    await waitFor(() => expect(fetchCloudUsageHeatmap).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getUsageHeatmap).toHaveBeenCalledTimes(1));
 
     let firstRefresh: Promise<void> = Promise.resolve();
     let secondRefresh: Promise<void> = Promise.resolve();
     await act(async () => {
       firstRefresh = result.current.refresh();
     });
-    await waitFor(() => expect(fetchCloudUsageHeatmap).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getUsageHeatmap).toHaveBeenCalledTimes(2));
 
     await act(async () => {
       secondRefresh = result.current.refresh();
     });
-    await waitFor(() => expect(fetchCloudUsageHeatmap).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(getUsageHeatmap).toHaveBeenCalledTimes(3));
 
     await act(async () =>
       resolvers[2]?.({

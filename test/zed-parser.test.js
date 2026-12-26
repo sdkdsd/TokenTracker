@@ -38,7 +38,7 @@ async function zstdCompress(data) {
   if (typeof zlib.zstdCompressSync === "function") {
     return zlib.zstdCompressSync(data);
   }
-  return Buffer.from(await require("@mongodb-js/zstd").compress(data));
+  throw new Error("Node 24 is required");
 }
 
 async function makeDb({ rows, withCreatedAt = true }) {
@@ -90,17 +90,6 @@ test("decodeZedThreadBlob handles json and zstd, rejects unknown", async () => {
   const z = await zstdCompress(Buffer.from('{"b":2}'));
   assert.equal(await decodeZedThreadBlob({ dataType: "zstd", data: z }), '{"b":2}');
   await assert.rejects(() => decodeZedThreadBlob({ dataType: "bogus", data: Buffer.alloc(0) }));
-});
-
-test("decodeZedThreadBlob falls back when native zstd is unavailable", async () => {
-  const z = await zstdCompress(Buffer.from('{"fallback":true}'));
-  const original = zlib.zstdDecompressSync;
-  zlib.zstdDecompressSync = undefined;
-  try {
-    assert.equal(await decodeZedThreadBlob({ dataType: "zstd", data: z }), '{"fallback":true}');
-  } finally {
-    zlib.zstdDecompressSync = original;
-  }
 });
 
 test("extractZedTotals: skip imported + missing model; count all providers", () => {

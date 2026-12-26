@@ -55,14 +55,14 @@ test("unversioned Codex cache is rebuilt and survives reload while other sources
     await fs.writeFile(claude,JSON.stringify({timestamp:"2026-07-02T00:00:01.000Z",type:"assistant",sessionId:"claude-session",uuid:"message-one",message:{id:"message-one",model:"claude-sonnet-4",usage:{input_tokens:7,output_tokens:3},content:[]}})+"\n");
     const first=await buildSessionAnalytics({home});assert.equal(first.find(r=>r.source==="codex").total_tokens,10);
     const preserved=first.filter(r=>r.source!=="codex");assert.equal(preserved.length,1);
-    const queue=path.join(home,".tokentracker/tracker/session.queue.jsonl");
+    const queue=path.join(home,".tokentracker/tracker/session.local.jsonl");
     const rows=(await fs.readFile(queue,"utf8")).trim().split("\n").map(JSON.parse);
     for(const row of rows)if(row.source==="codex"){row.total_tokens=999;row.tokens.total_tokens=999;row.model_usage[0].total_tokens=999;row.usage_buckets[0].total_tokens=999;}
     await fs.writeFile(queue,rows.map(r=>JSON.stringify(r)+"\n").join(""));
-    const meta=JSON.parse(await fs.readFile(queue+".meta.json"));delete meta.codex_usage_version;await fs.writeFile(queue+".meta.json",JSON.stringify(meta));
+    const meta=JSON.parse(await fs.readFile(queue+".meta.json"));delete meta.adapters;await fs.writeFile(queue+".meta.json",JSON.stringify(meta));
     const second=await buildSessionAnalytics({home});assert.equal(second.find(r=>r.source==="codex").total_tokens,10);
     assert.deepEqual(second.filter(r=>r.source!=="codex"),preserved);
-    assert.equal(JSON.parse(await fs.readFile(queue+".meta.json")).codex_usage_version,1);
+    assert.match(JSON.parse(await fs.readFile(queue+".meta.json")).adapters, /codex@1/);
     const cached=await buildSessionAnalytics({home});const codex=cached.find(r=>r.source==="codex");
     assert.equal(codex.total_tokens,10);assert.equal(codex.model_usage[0].total_tokens,10);assert.equal(codex.usage_buckets[0].total_tokens,10);
   }finally{await fs.rm(home,{recursive:true,force:true});}

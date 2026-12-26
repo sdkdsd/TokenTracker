@@ -1,16 +1,10 @@
-#!/usr/bin/env node
 "use strict";
 
-// Removes dependency files the embedded desktop runtime never loads. Every
-// bundle step (macOS, Windows, Linux) runs this after `npm ci --omit=dev`.
-//   node scripts/trim-embedded-deps.cjs <path/to/node_modules>
-
+const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-// src/lib/trae-sqlite.js imports the synchronous build, the package entry
-// (sqlite-api.js) and FacadeVFS.js; those two import VFS.js and
-// sqlite-constants.js. Nothing else in the package is loaded at runtime.
+// src/lib/trae-sqlite.js only needs the synchronous build, Factory and FacadeVFS.
 const KEEP = {
   "@journeyapps/wa-sqlite": [
     "package.json",
@@ -23,51 +17,31 @@ const KEEP = {
     "src/FacadeVFS.js",
   ],
 };
-const OPTIONAL = new Set(["LICENSE"]);
 
-function listFiles(dir, prefix = "") {
-  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-    return entry.isDirectory() ? listFiles(path.join(dir, entry.name), relative) : [relative];
-  });
+function runtimeManifest(pkg) {
+  const { name, version, type, main, license, engines, dependencies } = pkg;
+  return { name, version, private: true, type, main, license, engines, dependencies };
 }
 
-function removeEmptyDirs(dir) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) removeEmptyDirs(path.join(dir, entry.name));
+// Copy from an isolated, lockfile-backed production install. No source tree
+// deletion, caches, package manager configuration or development tools.
+function copyRuntimeDependencies(install, target) {
+  const application = JSON.parse(fs.readFileSync(path.join(install, "package.json"), "utf8"));
+  assert.deepEqual(Object.keys(application.dependencies), Object.keys(KEEP), "Review Windows dependencies");
+  function copyManifest(from, to) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(from, "package.json"), "utf8"));
+    fs.writeFileSync(path.join(to, "package.json"), JSON.stringify(runtimeManifest(pkg), null, 2) + "\n");
   }
-  if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
-}
-
-function trimEmbeddedDeps(nodeModules) {
-  let removedBytes = 0;
-  for (const [name, keep] of Object.entries(KEEP)) {
-    const root = path.join(nodeModules, ...name.split("/"));
-    // Installing packages is npm's job; only trim what it installed.
-    if (!fs.existsSync(root)) continue;
-    // Fail the build: a missing file would otherwise fail only at runtime.
-    const missing = keep.filter((file) => !OPTIONAL.has(file) && !fs.existsSync(path.join(root, file)));
-    if (missing.length) throw new Error(`${name} is missing ${missing.join(", ")}; update KEEP in ${__filename}`);
-    const kept = new Set(keep);
-    for (const file of listFiles(root)) {
-      if (kept.has(file)) continue;
-      const target = path.join(root, file);
-      removedBytes += fs.statSync(target).size;
-      fs.rmSync(target);
+  copyManifest(install, target);
+  for (const [name, files] of Object.entries(KEEP)) {
+    const source = path.join(install, "node_modules", name);
+    const destination = path.join(target, "node_modules", name);
+    fs.mkdirSync(destination, { recursive: true });
+    for (const file of files) {
+      if (file === "package.json") copyManifest(source, destination);
+      else fs.cpSync(path.join(source, file), path.join(destination, file));
     }
-    removeEmptyDirs(root);
   }
-  return removedBytes;
 }
 
-if (require.main === module) {
-  const nodeModules = process.argv[2];
-  if (!nodeModules) {
-    console.error("usage: node scripts/trim-embedded-deps.cjs <node_modules>");
-    process.exit(2);
-  }
-  const removed = trimEmbeddedDeps(path.resolve(nodeModules));
-  console.log(`Trimmed ${(removed / 1024 / 1024).toFixed(1)} MB of unused dependency files`);
-}
-
-module.exports = { KEEP, trimEmbeddedDeps };
+module.exports = { KEEP, runtimeManifest, copyRuntimeDependencies };

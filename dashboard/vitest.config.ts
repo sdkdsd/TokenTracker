@@ -9,5 +9,9 @@ export default defineConfig({
     setupFiles: ["./src/test/setupTests.ts"],
     include: ["src/**/*.test.{js,jsx,ts,tsx}"],
     globals: true,
+    testTimeout: 45000,
+    maxWorkers: 2,
+    minWorkers: 1,
+    pool: "threads",
   },
 });

@@ -1,12 +1,9 @@
-// Local-only session browser client. The backing endpoint retains the raw
-// session id and local project path so the dashboard can offer one-click
-// resume; it is never served from the cloud account view.
 import { copy } from "./copy";
 import { getBrowserTimeZone, getBrowserTimeZoneOffsetMinutes } from "./timezone";
 
 const SLUG = "tokentracker-sessions";
 
-export type SessionSource = "claude" | "codex" | "grok" | "zcode" | "opencode" | "kimi" | "omp" | "dsh" | "pi" | "antigravity";
+export type SessionSource = string;
 
 export interface SessionPerformance {
   estimated_output_tokens: number;
@@ -138,6 +135,7 @@ export interface SessionRow {
 }
 
 export interface SessionFacets {
+  sources: SessionSource[];
   projects: string[];
   models: string[];
 }
@@ -160,6 +158,7 @@ interface FetchOptions {
   to?: string;
   limit?: number;
   refresh?: boolean;
+  sessionHash?: string;
   includeBuckets?: boolean;
   includeModelDetail?: boolean;
 }
@@ -168,6 +167,7 @@ export async function getSessions(options: FetchOptions = {}): Promise<SessionsR
   const url = new URL(`/functions/${SLUG}`, window.location.origin);
   if (options.from) url.searchParams.set("from", options.from);
   if (options.to) url.searchParams.set("to", options.to);
+  if (options.sessionHash) url.searchParams.set("session_hash", options.sessionHash);
   if (options.limit) url.searchParams.set("limit", String(options.limit));
   if (options.refresh) url.searchParams.set("refresh", "1");
   if (options.includeBuckets === false) url.searchParams.set("include_buckets", "0");
@@ -183,13 +183,7 @@ export async function getSessions(options: FetchOptions = {}): Promise<SessionsR
   });
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
-    // A 404 here means the local server predates this endpoint — i.e. a desktop
-    // app whose bundled EmbeddedServer is older than the dashboard it hosts.
-    // "HTTP 404" tells the user nothing actionable; "update the app" does.
-    const fallback =
-      response.status === 404
-        ? copy("sessions.error.outdated_app")
-        : `Request failed with HTTP ${response.status}`;
+    const fallback = copy("sessions.error.title");
     const err = new Error(payload?.error || fallback) as Error & {
       status?: number;
     };

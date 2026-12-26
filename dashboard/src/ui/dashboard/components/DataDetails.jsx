@@ -6,7 +6,6 @@ import { ProviderIcon } from "./ProviderIcon";
 import { ProjectDetailModal } from "./ProjectDetailModal.jsx";
 import {
   ProjectAvatar,
-  githubOwnerFor,
   splitProjectKey,
 } from "./project-usage-utils.jsx";
 
@@ -16,7 +15,6 @@ function ProjectRow({ entry, maxTokens, copy, formatTokens, formatTokensTooltip,
   const projectKey = typeof entry?.project_key === "string" ? entry.project_key : "";
   const projectRef = typeof entry?.project_ref === "string" ? entry.project_ref : "";
   const { owner, repo } = splitProjectKey(projectKey);
-  const githubOwner = githubOwnerFor(projectRef, owner);
   const tokensRaw = toFiniteNumber(entry?.billable_total_tokens ?? entry?.total_tokens) ?? 0;
   const widthPct = maxTokens > 0 ? Math.min(100, Math.max(2, (tokensRaw / maxTokens) * 100)) : 0;
   const sources = Array.isArray(entry?.sources) ? entry.sources : [];
@@ -33,7 +31,6 @@ function ProjectRow({ entry, maxTokens, copy, formatTokens, formatTokensTooltip,
       className="flex w-full items-center gap-3 p-2 rounded-lg text-left hover:bg-oai-gray-50 dark:hover:bg-oai-gray-800/50 active:bg-oai-gray-100 dark:active:bg-oai-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-oai-brand/60 transition-colors"
     >
       <ProjectAvatar
-        githubOwner={githubOwner}
         letter={(repo?.[0] || projectKey?.[0] || "?").toUpperCase()}
       />
       <div className="min-w-0 flex-1">

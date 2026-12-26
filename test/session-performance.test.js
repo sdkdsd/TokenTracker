@@ -163,7 +163,7 @@ test("speed aggregation weights output by duration and fragments and cached side
   const warm = await buildSessionAnalytics({ home });
   assert.deepEqual(warm.map((row) => row.performance), cold.map((row) => row.performance));
   assert.deepEqual(warm.map((row) => row.model_usage), cold.map((row) => row.model_usage));
-  const serialized = fs.readFileSync(path.join(home, ".tokentracker/tracker/session.queue.jsonl"), "utf8");
+  const serialized = fs.readFileSync(path.join(home, ".tokentracker/tracker/session.local.jsonl"), "utf8");
   assert.equal(serialized.includes("PRIVATE-CONTENT"), false);
   assert.equal(serialized.includes('"pricing"'), false, "rates must be recomputed after pricing cache changes");
 });
@@ -272,7 +272,7 @@ test("zero-usage Claude assistants do not create phantom models, including exist
   assert.equal(scanned.model, "claude-sonnet-4-5");
   assert.deepEqual(scanned.model_usage.map((row) => row.model), ["claude-sonnet-4-5"]);
   await buildSessionAnalytics({ home, force: true });
-  const sidecar = path.join(home, ".tokentracker/tracker/session.queue.jsonl");
+  const sidecar = path.join(home, ".tokentracker/tracker/session.local.jsonl");
   const stale = JSON.parse(fs.readFileSync(sidecar, "utf8").trim());
   stale.model = "mixed";
   stale.model_usage.push({ model: "unknown", total_tokens: 0, usage_events: 5 });
@@ -312,4 +312,29 @@ test("ZCode collector converts per-request durations and first-token samples", (
   assert.equal(performance.first_response_ms, 1000);
   assert.equal(byModel.get("GLM-5.3").estimated_request_count, 2);
   assert.equal(byModel.get("GLM-5.3").estimated_tokens_per_second, 30);
+});
+
+test("a missing Codex turn boundary cannot reuse the previous completion as an idle-filled start", () => {
+  const collector = createCodexPerformanceCollector();
+  const send = (obj) => collector.consume(obj, "gpt-6-sol");
+  send(context(0));
+  send(output(3));
+  collector.consumeUsage({ timestamp: ts(3), delta: usage(300), rawUsage: usage(300), model: "gpt-6-sol" });
+  send(codex(4, "event_msg", { type: "task_complete", turn_id: "turn-1" }));
+  send({ ...context(600, "gpt-6-sol", "turn-2"), timestamp: undefined });
+  send(output(605));
+  collector.consumeUsage({ timestamp: ts(605), delta: usage(400), rawUsage: usage(400), model: "gpt-6-sol" });
+  const { performance } = collector.finish();
+  assert.equal(performance.estimated_request_count, 1);
+  assert.equal(performance.estimated_tokens_per_second, 100);
+});
+
+test("Claude cannot estimate a completion whose final block lacks a timestamp", async (t) => {
+  const partial = claudeAssistant("m", "u", 5);
+  const final = { ...partial, uuid: "end", apiBlockIndex: 1, timestamp: undefined };
+  partial.message = { ...partial.message, stop_reason: null };
+  const { file } = fixture(t, [claudeUser("u", 0), partial, final]);
+  const row = await scanClaudeSession(file);
+  assert.equal(row.performance.estimated_request_count, 0);
+  assert.equal(row.total_tokens, 500);
 });

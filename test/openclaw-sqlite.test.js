@@ -4,9 +4,7 @@ const test = require("node:test");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
 const { resolveOpenclawSessionFiles, parseOpenclawIncremental } = require("../src/lib/rollout");
-const { ensureOpenclawSessionPluginFiles } = require("../src/lib/openclaw-session-plugin");
 const { cmdSync } = require("../src/commands/sync");
 const { withHome } = require("./helpers/with-home");
 let DatabaseSync;
@@ -55,34 +53,18 @@ for (const agentId of ["main", "agents"]) test(`OpenClaw SQLite imports and auto
   }
   assert.ok(!JSON.stringify(cursors).includes("PRIVATE CONTENT"));
 
-  const trackerDir = path.join(root, "tracker");
-  if (agentId === "agents") {
-    db.exec(`CREATE TABLE session_nodes(session_key TEXT PRIMARY KEY, current_session_id TEXT);
-      INSERT INTO session_nodes VALUES ('agent:${agentId}:main', 's1');
-      INSERT INTO session_windows VALUES ('newer-but-not-current', 'agent:${agentId}:main', 200, 'reset')`);
-  }
-  const pluginDir = path.join(root, "plugin");
-  await ensureOpenclawSessionPluginFiles({ pluginDir, trackerDir, openclawHome: home });
-  const pluginPath = path.join(pluginDir, "openclaw-session-sync", "index.js");
-  // Exercise generated ESM rather than matching its source text.
-  const module = await import(pathToFileURL(pluginPath).href);
-  const handlers = {};
-  module.default({ on: (name, fn) => { handlers[name] = fn; } });
-  const cp = require("node:child_process");
-  const originalSpawn = cp.spawn;
-  const calls = [];
-  cp.spawn = (...args) => { calls.push(args); return { unref() {} }; };
-  try { await handlers.agent_end({}, { sessionKey: `agent:${agentId}:main`, agentId }); }
-  finally { cp.spawn = originalSpawn; }
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0][2].env.TOKENTRACKER_OPENCLAW_PREV_SESSION_ID, "s1");
-  assert.equal(calls[0][2].env.TOKENTRACKER_OPENCLAW_PREV_TOTAL_TOKENS, undefined);
   const restoreHome = withHome(root);
+  const hookEnv = {
+    TOKENTRACKER_OPENCLAW_AGENT_ID: agentId,
+    TOKENTRACKER_OPENCLAW_PREV_SESSION_ID: "s1",
+    TOKENTRACKER_OPENCLAW_HOME: home,
+    TOKENTRACKER_OPENCLAW_SESSION_KEY: `agent:${agentId}:main`,
+  };
   const names = ["TOKENTRACKER_OPENCLAW_AGENT_ID", "TOKENTRACKER_OPENCLAW_PREV_SESSION_ID", "TOKENTRACKER_OPENCLAW_HOME", "TOKENTRACKER_OPENCLAW_SESSION_KEY", "TOKENTRACKER_DEVICE_TOKEN"];
   const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
   try {
     for (const name of names) {
-      if (calls[0][2].env[name] && name !== "TOKENTRACKER_DEVICE_TOKEN") process.env[name] = calls[0][2].env[name];
+      if (hookEnv[name] && name !== "TOKENTRACKER_DEVICE_TOKEN") process.env[name] = hookEnv[name];
       else delete process.env[name];
     }
     await cmdSync(["--auto", "--from-openclaw"]);

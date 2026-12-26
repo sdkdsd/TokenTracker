@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isAccessTokenReady, resolveAuthAccessToken } from "../lib/auth-token";
-import { formatDateLocal, formatDateUTC } from "../lib/date-range";
-import { isMockEnabled } from "../lib/mock-data";
+import { formatDateUTC } from "../lib/date-range";
 import { getLocalDayKey, getTimeZoneCacheKey } from "../lib/timezone";
 import {
-  fetchCloudUsageDaily,
-  fetchCloudUsageHourly,
-  fetchCloudUsageMonthly,
   getUsageDaily,
   getUsageHourly,
   getUsageMonthly,
@@ -23,8 +18,6 @@ const TREND_CACHE_MAX_ENTRIES = 24;
 
 export function useTrendData({
   baseUrl,
-  accessToken,
-  guestAllowed = false,
   period,
   from,
   to,
@@ -35,23 +28,16 @@ export function useTrendData({
   now,
   sharedRows,
   sharedRange,
-  accountView = false,
-  accountAccessToken = null,
-  accountRevision = 0,
-  accountViewResolving = false,
+  localRevision = 0,
   deviceId = null,
 }: any = {}) {
-  const useCloud = Boolean(accountView && accountAccessToken);
-  const scopeKey = useCloud ? "cloud" : "local";
   const [rows, setRows] = useState<any[]>([]);
   const [range, setRange] = useState<{ from?: any; to?: any }>(() => ({ from, to }));
   const [source, setSource] = useState<string>("edge");
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const mockEnabled = isMockEnabled();
-  const tokenReady = isAccessTokenReady(accessToken);
-  const cacheAllowed = !guestAllowed && !mockEnabled;
+  const cacheAllowed = Boolean(cacheKey);
   const sharedEnabled = Array.isArray(sharedRows);
   const sharedFrom = sharedRange?.from || from;
   const sharedTo = sharedRange?.to || to;
@@ -75,17 +61,17 @@ export function useTrendData({
     if (!cacheKey) return null;
     const host = safeHost(baseUrl) || "default";
     const tzKey = getTimeZoneCacheKey({ timeZone, offsetMinutes: tzOffsetMinutes });
-    const deviceScope = `${deviceId || "all"}${useCloud || !accountRevision ? "" : `.r${accountRevision}`}`;
+    const deviceScope = `${deviceId || "all"}${!localRevision ? "" : `.r${localRevision}`}`;
     if (mode === "hourly") {
       const dayKey = to || from || "day";
-      return `tokentracker.trend.${cacheKey}.${scopeKey}.${host}.hourly.${dayKey}.${tzKey}.${deviceScope}`;
+      return `tokentracker.trend.${cacheKey}.local.${host}.hourly.${dayKey}.${tzKey}.${deviceScope}`;
     }
     if (mode === "monthly") {
       const toKey = to || "today";
-      return `tokentracker.trend.${cacheKey}.${scopeKey}.${host}.monthly.${months}.${toKey}.${tzKey}.${deviceScope}`;
+      return `tokentracker.trend.${cacheKey}.local.${host}.monthly.${months}.${toKey}.${tzKey}.${deviceScope}`;
     }
     const rangeKey = `${from || ""}.${to || ""}`;
-    return `tokentracker.trend.${cacheKey}.${scopeKey}.${host}.daily.${rangeKey}.${tzKey}.${deviceScope}`;
+    return `tokentracker.trend.${cacheKey}.local.${host}.daily.${rangeKey}.${tzKey}.${deviceScope}`;
   })();
 
   const readCache = useCallback(() => {
@@ -124,19 +110,13 @@ export function useTrendData({
     }
   }, [storageKey]);
 
-  const isLocalMode = typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-
   const beginRequest = useLatestRequestGuard([
     baseUrl,
     mode,
     from,
     to,
     months,
-    scopeKey,
-    accessToken,
-    accountAccessToken,
-    accountRevision,
+    localRevision,
     deviceId,
     timeZone,
     tzOffsetMinutes,
@@ -144,32 +124,8 @@ export function useTrendData({
     sharedRows,
     sharedFrom,
     sharedTo,
-    // Rendering gates are part of the request context. A response started
-    // for the local/authenticated view must not commit after the dashboard
-    // switches to guest, mock, or a still-resolving cloud scope.
-    guestAllowed,
-    mockEnabled,
     cacheAllowed,
-    accountViewResolving,
-    tokenReady,
-    isLocalMode,
   ]);
-
-  // Wipe state when the scope flips so the previously-rendered local data
-  // doesn't visually persist while the cloud fetch is in flight (and vice
-  // versa). Covers all three trend grains (daily/hourly/monthly) since rows
-  // is the shared buffer for whichever mode is active.
-  const lastScopeRef = useRef(scopeKey);
-  useEffect(() => {
-    if (lastScopeRef.current === scopeKey) return;
-    lastScopeRef.current = scopeKey;
-    setRows([]);
-    setRange({ from, to });
-    setSource("edge");
-    setFetchedAt(null);
-    setError(null);
-    setLoading(true);
-  }, [scopeKey]);
 
   const refresh = useCallback(async () => {
     const isCurrent = beginRequest();
@@ -188,19 +144,10 @@ export function useTrendData({
       setError(null);
       return;
     }
-    const resolvedToken = await resolveAuthAccessToken(accessToken);
-    const cloudToken = useCloud ? await resolveAuthAccessToken(accountAccessToken) : null;
     if (!isCurrent()) return;
-    if (!resolvedToken && !mockEnabled && !isLocalMode && !useCloud) return;
-    if (useCloud && !cloudToken) {
-      setError("Your session expired. Please sign in again to view account data.");
-      setLoading(false);
-      return;
-    }
-    const tokenForFetch = useCloud ? cloudToken : resolvedToken;
-    const hourlyFetcher = useCloud ? fetchCloudUsageHourly : getUsageHourly;
-    const monthlyFetcher = useCloud ? fetchCloudUsageMonthly : getUsageMonthly;
-    const dailyFetcher = useCloud ? fetchCloudUsageDaily : getUsageDaily;
+    const hourlyFetcher = getUsageHourly;
+    const monthlyFetcher = getUsageMonthly;
+    const dailyFetcher = getUsageDaily;
     setLoading(true);
     setError(null);
     try {
@@ -209,7 +156,6 @@ export function useTrendData({
         const day = to || from;
         response = await hourlyFetcher({
           baseUrl,
-          accessToken: tokenForFetch,
           day,
           device: deviceId,
           timeZone,
@@ -218,7 +164,6 @@ export function useTrendData({
       } else if (mode === "monthly") {
         response = await monthlyFetcher({
           baseUrl,
-          accessToken: tokenForFetch,
           months,
           to,
           device: deviceId,
@@ -228,7 +173,6 @@ export function useTrendData({
       } else {
         response = await dailyFetcher({
           baseUrl,
-          accessToken: tokenForFetch,
           from,
           to,
           device: deviceId,
@@ -349,37 +293,24 @@ export function useTrendData({
       if (isCurrent()) setLoading(false);
     }
   }, [
-    accessToken,
     baseUrl,
     from,
-    mockEnabled,
-    guestAllowed,
     cacheAllowed,
     mode,
     months,
     readCache,
-    tokenReady,
     timeZone,
     to,
     tzOffsetMinutes,
     now,
     clearCache,
     writeCache,
-    isLocalMode,
-    useCloud,
-    accountAccessToken,
-    accountRevision,
+    localRevision,
     deviceId,
     beginRequest,
   ]);
 
   useEffect(() => {
-    if (accountViewResolving) {
-      // Auth still resolving, cloud likely — hold loading instead of painting
-      // local (or shared-local) data that the cloud flip would wipe.
-      setLoading(true);
-      return;
-    }
     if (sharedEnabled) {
       setRows(Array.isArray(sharedRows) ? sharedRows : []);
       setRange({ from: sharedFrom, to: sharedTo });
@@ -387,15 +318,6 @@ export function useTrendData({
       setFetchedAt(null);
       setLoading(false);
       setError(null);
-      return;
-    }
-    if (!tokenReady && !guestAllowed && !mockEnabled && !isLocalMode && !useCloud) {
-      setRows([]);
-      setRange({ from, to });
-      setError(null);
-      setLoading(false);
-      setSource("edge");
-      setFetchedAt(null);
       return;
     }
     if (!cacheAllowed) {
@@ -457,29 +379,21 @@ export function useTrendData({
     setLoading(true);
     refresh();
   }, [
-    accessToken,
-    mockEnabled,
     readCache,
     refresh,
     sharedEnabled,
     sharedFrom,
     sharedRows,
     sharedTo,
-    tokenReady,
-    guestAllowed,
     cacheAllowed,
     clearCache,
-    isLocalMode,
-    accountViewResolving,
   ]);
-
-  const normalizedSource = mockEnabled ? "mock" : source;
 
   return {
     rows,
     from: range.from || from,
     to: range.to || to,
-    source: normalizedSource,
+    source,
     fetchedAt,
     loading,
     error,

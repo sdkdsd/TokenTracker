@@ -43,7 +43,7 @@ async function zstdCompress(data) {
   if (typeof zlib.zstdCompressSync === "function") {
     return zlib.zstdCompressSync(data);
   }
-  return Buffer.from(await require("@mongodb-js/zstd").compress(data));
+  throw new Error("Node 24 is required");
 }
 
 const T0 = new Date("2026-05-01T12:00:00Z").getTime();

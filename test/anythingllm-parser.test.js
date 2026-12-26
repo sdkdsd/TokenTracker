@@ -302,7 +302,7 @@ test("AnythingLLM parser treats a missing database as a no-op", async () => {
   }
 });
 
-test("sync and status commands expose the AnythingLLM Desktop integration", () => {
+test("sync command collects the AnythingLLM Desktop integration", () => {
   const { dir, dbPath } = createAnythingllmDb();
   try {
     insertChat(dbPath, {
@@ -344,17 +344,6 @@ test("sync and status commands expose the AnythingLLM Desktop integration", () =
     assert.equal(rows[0].model, "deepseek-v4");
     assert.equal(rows[0].total_tokens, 48);
 
-    const status = cp.spawnSync(process.execPath, [TRACKER, "status", "--json"], {
-      env,
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-    assert.equal(status.status, 0, `status failed: ${status.stderr || status.stdout}`);
-    const summary = JSON.parse(status.stdout);
-    assert.deepEqual(summary.providers.anythingllm, {
-      installed: true,
-      detail: dbPath,
-    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

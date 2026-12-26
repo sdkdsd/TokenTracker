@@ -18,24 +18,16 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="../TokenTrackerWin/ChildProcessProxy.cs" Link="ChildProcessProxy.cs" />
-    <Compile Include="../TokenTrackerWin/LocalSyncPublisher.cs" Link="LocalSyncPublisher.cs" />
-    <Compile Include="../TokenTrackerWin/ResumableDownloader.cs" Link="ResumableDownloader.cs" />
-    <Compile Include="../TokenTrackerWin/Diag.cs" Link="Diag.cs" />
+    <Compile Include="../TokenTrackerWin/StartupScan.cs" Link="StartupScan.cs" />
+    <Compile Include="../TokenTrackerWin/LocalSyncClient.cs" Link="LocalSyncClient.cs" />
+    <Compile Include="../TokenTrackerWin/Constants.cs" Link="Constants.cs" />
+    <Compile Include="../TokenTrackerWin/ServerManager.cs" Link="ServerManager.cs" />
     <Compile Include="../TokenTrackerWin/ServerRecoveryPolicy.cs" Link="ServerRecoveryPolicy.cs" />
-    <Compile Include="../TokenTrackerWin/DispatcherExceptionPolicy.cs" Link="DispatcherExceptionPolicy.cs" />
-    <Compile Include="../TokenTrackerWin/TiltWheelScrollForwarder.cs" Link="TiltWheelScrollForwarder.cs" />
     <Compile Include="../TokenTrackerWin/UsagePoller.cs" Link="UsagePoller.cs" />
     <Compile Include="../TokenTrackerWin/TokenUnits.cs" Link="TokenUnits.cs" />
-    <Compile Include="../TokenTrackerWin/AutoUpdatePolicy.cs" Link="AutoUpdatePolicy.cs" />
-    <Compile Include="../TokenTrackerWin/UpdateIntegrity.cs" Link="UpdateIntegrity.cs" />
-    <Compile Include="../TokenTrackerWin/UpdateReleaseClient.cs" Link="UpdateReleaseClient.cs" />
-    <Compile Include="../TokenTrackerWin/UpdateChecker.cs" Link="UpdateChecker.cs" />
-    <Compile Include="../TokenTrackerWin/NativeReturnUri.cs" Link="NativeReturnUri.cs" />
-    <Compile Include="../TokenTrackerWin/CloudUsageExport.cs" Link="CloudUsageExport.cs" />
-    <Compile Include="../TokenTrackerWin/DocumentScriptCache.cs" Link="DocumentScriptCache.cs" />
+    <Compile Include="../TokenTrackerWin/LocalSettings.cs" Link="LocalSettings.cs" />
+    <Compile Include="../TokenTrackerWin/LocalUsageExport.cs" Link="LocalUsageExport.cs" />
     <Compile Include="../TokenTrackerWin/WebViewActivity.cs" Link="WebViewActivity.cs" />
-    <Compile Include="../TokenTrackerWin/OAuthLoginWindow.cs" Link="OAuthLoginWindow.cs" />
   </ItemGroup>
 
 </Project>

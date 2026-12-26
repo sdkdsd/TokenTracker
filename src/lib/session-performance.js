@@ -17,7 +17,13 @@ function nonNegative(value) {
 }
 
 function normalizePerformance(value) {
-  const out = Object.fromEntries(SUM_FIELDS.map((field) => [field, nonNegative(value?.[field])]));
+  const out = {
+    estimated_output_tokens: nonNegative(value?.estimated_output_tokens),
+    estimated_duration_ms: nonNegative(value?.estimated_duration_ms),
+    estimated_request_count: nonNegative(value?.estimated_request_count),
+    first_response_total_ms: nonNegative(value?.first_response_total_ms),
+    first_response_sample_count: nonNegative(value?.first_response_sample_count),
+  };
   out.estimated_tokens_per_second = out.estimated_request_count > 0 && out.estimated_output_tokens > 0 && out.estimated_duration_ms > 0
     ? out.estimated_output_tokens / (out.estimated_duration_ms / 1000) : null;
   out.first_response_ms = out.first_response_sample_count > 0
@@ -40,24 +46,53 @@ function timestampMs(value) {
 }
 
 function accumulator() {
-  let total = normalizePerformance();
+  const total = normalizePerformance();
   const byModel = new Map();
-  function add(model, delta) {
-    total = mergePerformance(total, delta);
-    if (model) byModel.set(model, mergePerformance(byModel.get(model), delta));
+  const byMinute = new Map();
+  function add(model, delta, at) {
+    if (model && Number.isFinite(at)) {
+      const key = Math.floor(at / 60000) + "\0" + model;
+      const sample = byMinute.get(key) || {};
+      for (const field of SUM_FIELDS) {
+        if (delta[field] !== undefined) sample[field] = (sample[field] || 0) + nonNegative(delta[field]);
+      }
+      byMinute.set(key, sample);
+    }
+    const usage = model ? byModel.get(model) || normalizePerformance() : null;
+    for (const field of SUM_FIELDS) {
+      const n = nonNegative(delta[field]);
+      total[field] += n;
+      if (usage) usage[field] += n;
+    }
+    if (usage) byModel.set(model, usage);
   }
-  function request(model, outputTokens, start, end) {
+  function request(model, outputTokens, start, end, at = end) {
     const duration = start !== null && end !== null ? end - start : 0;
-    record(model, outputTokens, duration);
+    record(model, outputTokens, duration, at);
   }
-  function requestDuration(model, outputTokens, durationMs) {
-    record(model, outputTokens, durationMs);
+  function requestDuration(model, outputTokens, durationMs, at) {
+    record(model, outputTokens, durationMs, at);
   }
-  function record(model, outputTokens, duration) {
+  function record(model, outputTokens, duration, at) {
+    if (!Number.isFinite(outputTokens) || !Number.isFinite(duration)) return;
     if (outputTokens < MIN_OUTPUT || duration < MIN_DURATION_MS || duration > MAX_DURATION_MS) return;
-    add(model, { estimated_output_tokens: outputTokens, estimated_duration_ms: duration, estimated_request_count: 1 });
+    add(model, { estimated_output_tokens: outputTokens, estimated_duration_ms: duration, estimated_request_count: 1 }, at);
   }
-  return { add, request, requestDuration, finish: () => ({ performance: total, byModel }) };
+  function finish() {
+    // Division is only needed for the final result, never per event.
+    for (const [model, usage] of byModel) byModel.set(model, normalizePerformance(usage));
+    return { performance: normalizePerformance(total), byModel, byMinute };
+  }
+  return { add, request, requestDuration, finish };
+}
+
+function attachBucketPerformance(buckets, timing) {
+  for (const bucket of buckets) {
+    const key = Math.floor(Date.parse(bucket.timestamp) / 60000) + "\0" + bucket.model;
+    const sample = timing.byMinute?.get(key);
+    if (sample) bucket.performance = sample;
+  }
+  return buckets;
 }
 
 function createClaudePerformanceCollector() {
@@ -80,19 +115,19 @@ function createClaudePerformanceCollector() {
       // Later content blocks extend only the timing, never the numerator.
       timing = {
         parent: obj.parentUuid, startsAtFirstBlock: obj.apiBlockIndex == null || obj.apiBlockIndex === 0,
-        end: null, complete: false, invalid: false, model,
+        at: timestamp, end: null, complete: false, invalid: false, model,
         output: nonNegative(countedUsage?.output_tokens) + nonNegative(countedUsage?.reasoning_output_tokens),
       };
       messages.set(key, timing);
     }
     if (timestamp !== null) timing.end = timing.end === null ? timestamp : Math.max(timing.end, timestamp);
     timing.complete ||= ["end_turn", "tool_use", "max_tokens", "stop_sequence"].includes(obj.message?.stop_reason);
-    timing.invalid ||= Boolean(obj.isApiErrorMessage || obj.message?.error);
+    timing.invalid ||= Boolean(obj.isApiErrorMessage || obj.message?.error || timestamp === null);
   }
 
   function finish() {
     for (const timing of messages.values()) {
-      if (!timing.complete || timing.invalid || !timing.startsAtFirstBlock) continue;
+      if (timing.at === null || !timing.complete || timing.invalid || !timing.startsAtFirstBlock) continue;
       let parent = timing.parent;
       for (let hop = 0; hop < 32 && parent; hop += 1) {
         const node = nodes.get(parent);
@@ -100,7 +135,7 @@ function createClaudePerformanceCollector() {
         if (node.type === "attachment") { parent = node.parent; continue; }
         // A user row includes tool results. Their completion timestamp keeps
         // time spent executing the tool outside the next inference window.
-        if (node.type === "user" && !node.invalid) totals.request(timing.model, timing.output, node.timestamp, timing.end);
+        if (node.type === "user" && !node.invalid) totals.request(timing.model, timing.output, node.timestamp, timing.end, timing.at);
         break;
       }
     }
@@ -137,19 +172,19 @@ function createCodexPerformanceCollector() {
     const payload = obj?.payload || {};
     if (obj?.type === "compacted") {
       reset();
-      noteBoundary(ms);
+      boundary = null;
       return;
     }
     if (obj?.type === "event_msg" && ["task_started", "turn_aborted"].includes(payload.type)) {
       reset();
-      noteBoundary(ms);
+      boundary = ms;
       turnModels = new Set();
       turnKey = payload.turn_id || null;
       if (payload.type === "turn_aborted") invalid = true;
     }
     if (obj?.type === "turn_context") {
       const nextKey = payload.turn_id || null;
-      if (turnKey && nextKey && turnKey !== nextKey) { reset(); turnModels = new Set(); }
+      if (turnKey && nextKey && turnKey !== nextKey) { reset(); boundary = null; turnModels = new Set(); }
       turnKey = nextKey || turnKey;
       noteBoundary(ms);
     }
@@ -165,9 +200,10 @@ function createCodexPerformanceCollector() {
       const key = payload.turn_id || turnKey || obj.timestamp;
       if (!invalid && typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && !seenFirstResponses.has(key)) {
         seenFirstResponses.add(key);
-        totals.add(turnModels.size === 1 ? [...turnModels][0] : null, { first_response_total_ms: raw, first_response_sample_count: 1 });
+        totals.add(turnModels.size === 1 ? [...turnModels][0] : null, { first_response_total_ms: raw, first_response_sample_count: 1 }, ms);
       }
       reset();
+      boundary = null;
       return;
     }
     if (obj?.type === "token_usage_record") {
@@ -177,9 +213,11 @@ function createCodexPerformanceCollector() {
     if (obj?.type !== "response_item") return;
     const type = String(payload.type || "");
     if (type.endsWith("_output")) {
+      if (ms === null) boundary = null;
       noteBoundary(ms);
       if (lastOutput !== null) toolAfterOutput = ms;
     } else if ((type === "message" && payload.role !== "assistant") || type === "user_message") {
+      if (ms === null) boundary = null;
       noteBoundary(ms);
     } else if (type === "reasoning" || type === "agent_message" || type.endsWith("_call") || (type === "message" && payload.role === "assistant")) {
       // Old rollouts flush an output item just after its token_count.
@@ -204,8 +242,10 @@ function createCodexPerformanceCollector() {
     const end = matches ? usageRecord.end : waitedForTools ? lastOutput : ms;
     // Missing output markers cannot distinguish response timing from a
     // snapshot or inherited context, so even a positive token delta is skipped.
-    if (!invalid && lastOutput !== null) totals.request(model, nonNegative(delta.output_tokens), start, end);
-    noteBoundary(ms);
+    if (!invalid && ms !== null && lastOutput !== null) totals.request(model, nonNegative(delta.output_tokens), start, end, ms);
+    // A usage snapshot is not the next request's start. Keep an observed
+    // tool return, otherwise wait for a new input or turn boundary.
+    boundary = invalid ? null : toolAfterOutput;
     lastTokenCount = ms;
     reset();
   }
@@ -219,10 +259,10 @@ function createCodexPerformanceCollector() {
 // shared usage reader so the browser cannot drift from the usage card).
 function createZcodePerformanceCollector() {
   const totals = accumulator();
-  function consumeUsage({ model, outputTokens, durationMs, timeToFirstTokenMs } = {}) {
-    totals.requestDuration(model, nonNegative(outputTokens), nonNegative(durationMs));
+  function consumeUsage({ model, outputTokens, durationMs, timeToFirstTokenMs, at } = {}) {
+    totals.requestDuration(model, nonNegative(outputTokens), nonNegative(durationMs), at);
     if (typeof timeToFirstTokenMs === "number" && Number.isFinite(timeToFirstTokenMs) && timeToFirstTokenMs >= 0) {
-      totals.add(null, { first_response_total_ms: timeToFirstTokenMs, first_response_sample_count: 1 });
+      totals.add(model, { first_response_total_ms: timeToFirstTokenMs, first_response_sample_count: 1 }, at);
     }
   }
   return { consumeUsage, finish: totals.finish };
@@ -230,19 +270,21 @@ function createZcodePerformanceCollector() {
 
 function createDshPerformanceCollector() {
   const totals = accumulator();
-  function consumeUsage({ model, outputTokens, start, end, firstToken } = {}) {
+  function consumeUsage({ model, outputTokens, start, end, firstToken, at = end } = {}) {
     // Step boundaries surround model work, before tool execution. Retry and
     // interrupted steps are filtered by the transcript reader.
     if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || end - start > MAX_DURATION_MS) return;
-    totals.request(model, outputTokens, start, end);
+    totals.request(model, outputTokens, start, end, at);
     if (Number.isFinite(firstToken) && firstToken >= start && firstToken <= end) {
-      totals.add(model, { first_response_total_ms: firstToken - start, first_response_sample_count: 1 });
+      totals.add(model, { first_response_total_ms: firstToken - start, first_response_sample_count: 1 }, at);
     }
   }
   return { consumeUsage, finish: totals.finish };
 }
 
 module.exports = {
+  attachBucketPerformance,
+  createRequestTimingAccumulator: accumulator,
   normalizePerformance,
   mergePerformance,
   createClaudePerformanceCollector,

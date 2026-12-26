@@ -1,6 +1,6 @@
 namespace TokenTrackerWin;
 
-/// <summary>Sleep hidden renderers, retaining the document and its login state.</summary>
+/// <summary>Sleep hidden renderers, retaining the document and its scroll position.</summary>
 internal sealed class WebViewActivity : IDisposable
 {
     private readonly Action<bool> _setVisible;
@@ -22,10 +22,10 @@ internal sealed class WebViewActivity : IDisposable
         _log = log;
     }
 
-    public void Update(bool visible, bool keepRunning = false)
+    public void Update(bool visible)
     {
         if (_disposed) return;
-        _shouldRun = visible || keepRunning;
+        _shouldRun = visible;
         try
         {
             _setVisible(visible);
@@ -39,7 +39,7 @@ internal sealed class WebViewActivity : IDisposable
     {
         try
         {
-            // Allow WPF's Visibility change to reach the composition controller.
+            // Allow the visibility change to reach WebView2.
             await Task.Yield();
             if (_disposed || _shouldRun) return;
             var suspended = await _suspend();
@@ -51,7 +51,7 @@ internal sealed class WebViewActivity : IDisposable
         }
         finally
         {
-            // A suspend can finish after a tray click or OAuth has reopened the
+            // A suspend can finish after a tray click has reopened the
             // document. Never leave that document sleeping.
             if (!_disposed && _shouldRun)
             {

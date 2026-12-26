@@ -12,7 +12,7 @@ const {
   readCursorStateSummary,
 } = require("../src/lib/cursor-store");
 const { multiInstallParse } = require("../src/lib/multi-install-parser");
-const { purgeProjectUsage } = require("../src/lib/project-usage-purge");
+
 
 async function withCursorFixture(fn) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-cursor-store-"));
@@ -792,7 +792,7 @@ test("a corrupt OpenCode shard lazily falls back to the rollback generation", as
   });
 });
 
-test("materializing all Codex shards lets project purge clear frozen historical cursors", async () => {
+test("materializing all Codex shards preserves historical projects and ignores retired purge markers", async () => {
   await withCursorFixture(async ({
     trackerDir,
     cursorsPath,
@@ -833,20 +833,11 @@ test("materializing all Codex shards lets project purge clear frozen historical 
     await store.materializeAllCodexState();
     assert.equal(store.fileShardLoadCount, 2);
 
-    const result = await purgeProjectUsage({
-      projectKey,
-      projectQueuePath,
-      projectQueueStatePath,
-      projectState: store.cursors.projectHourly,
-      cursors: store.cursors,
-    });
-    assert.equal(result.removedProjectCursors, 2);
     await store.commit();
-
     const reopened = await openCursorStore({ trackerDir, cursorsPath });
     await reopened.materializeAllCodexState();
-    assert.equal(reopened.cursors.files[day17File].project, undefined);
-    assert.equal(reopened.cursors.files[day16File].project, undefined);
-    assert.equal(await fs.readFile(projectQueuePath, "utf8"), "");
+    assert.deepEqual(reopened.cursors.files[day17File].project, { projectKey });
+    assert.deepEqual(reopened.cursors.files[day16File].project, { projectKey });
+    assert.equal(await fs.readFile(projectQueuePath, "utf8"), queueRaw);
   });
 });

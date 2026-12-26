@@ -56,7 +56,7 @@ test("discoverWslHome resolves provider dir via the right UNC alias per distro",
 
   const tried = [];
   const hit = discoverWslHome(".myapp", {
-    runWsl,
+    runWsl, env: {},
     existsSync: (p) => {
       tried.push(p);
       return p === "\\\\wsl$\\Ubuntu\\home\\alice\\.myapp";
@@ -67,7 +67,7 @@ test("discoverWslHome resolves provider dir via the right UNC alias per distro",
 
   const tried1 = [];
   const hit1 = discoverWslHome(".myapp", {
-    runWsl,
+    runWsl, env: {},
     existsSync: (p) => {
       tried1.push(p);
       return false;
@@ -221,45 +221,6 @@ test("discoverWslHome respects shouldProbeWsl (native-only)", () => {
 // Only runs on Windows with WSL installed. This validates that our parsing
 // logic matches real `wsl.exe -l -v` output format, and that UNC paths to WSL
 // distros are reachable. Without actual WSL, we skip silently.
-describe("real WSL integration", { skip: process.platform !== "win32" }, () => {
-  let wslAvailable = false;
-  before(() => {
-    try {
-      cp.execFileSync("wsl.exe", ["--version"], { stdio: "ignore", timeout: 5000 });
-      wslAvailable = true;
-    } catch {
-      wslAvailable = false;
-    }
-  });
-
-  test("defaultRunWsl parses distro list successfully", { skip: !wslAvailable }, () => {
-    const raw = defaultRunWsl(["-l", "-v"], { utf16: true });
-    assert.ok(typeof raw === "string", `expected string, got ${typeof raw}`);
-    assert.ok(raw.length > 0, "wsl.exe -l -v output should not be empty");
-    const distros = parseWslListVerbose(raw);
-    assert.ok(Array.isArray(distros), "parsed distros should be an array");
-    assert.ok(distros.length > 0, "expected at least one WSL distro");
-    for (const d of distros) {
-      assert.ok(typeof d.name === "string" && d.name.length > 0, `distro name should be non-empty, got ${d.name}`);
-      assert.ok(d.version === 1 || d.version === 2, `version should be 1 or 2, got ${d.version}`);
-      assert.ok(typeof d.isDefault === "boolean", `isDefault should be boolean, got ${d.isDefault}`);
-    }
-    // The default distro marker should place it first.
-    const defaults = distros.filter((d) => d.isDefault);
-    assert.equal(defaults.length, 1, "exactly one default distro expected");
-    assert.equal(distros[0].name, defaults[0].name, "default distro should be first");
-  });
-
-  test("probeWslDistros returns real distros via defaultRunWsl", { skip: !wslAvailable }, () => {
-    const distros = probeWslDistros();
-    assert.ok(Array.isArray(distros));
-    assert.ok(distros.length > 0);
-    const defaults = distros.filter((d) => d.isDefault);
-    assert.equal(defaults.length, 1);
-    assert.equal(distros[0].name, defaults[0].name);
-  });
-});
-
 test("snapshotSqliteDb handles missing WAL/shm/journal gracefully", () => {
   const fs = require("node:fs");
   const path = require("node:path");

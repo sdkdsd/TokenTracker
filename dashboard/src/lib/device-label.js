@@ -1,13 +1,4 @@
-// Human-facing label for a cloud device row.
-//
-// Every browser / WebView registers under the same auto-generated name
-// `Token Tracker (dashboard) #<machineId8>` (see src/lib/cloud-sync.ts), so the
-// raw device_name is unreadable when several devices are listed side by side.
-// This derives a cleaner default — `<platform> · <shortid>` — from that auto
-// pattern, while leaving any user-chosen name (set via the rename endpoint)
-// untouched. Returns null when there is nothing usable, so callers can fall
-// back to their own "unnamed device" copy.
-
+// Preserve recognizable labels on snapshots exported by older releases.
 const AUTO_NAME_RE = /^Token Tracker \(dashboard\)(?: #([0-9a-fA-F]+))?$/;
 
 function platformLabel(platform) {
@@ -20,7 +11,6 @@ function platformLabel(platform) {
   return "Web";
 }
 
-// `device` is a row from tokentracker-account-devices: { id, device_name, platform }.
 export function formatDeviceLabel(device) {
   if (!device) return null;
   const raw = typeof device.device_name === "string" ? device.device_name.trim() : "";

@@ -170,19 +170,19 @@ it("accepts a legacy Chinese preference from another window", () => {
   expect(screen.getByText("1234.6万")).toBeInTheDocument();
 });
 
-it("mirrors the unit system to the macOS menu bar on mount and on change", async () => {
+it("mirrors the unit system to the Windows tray on mount and on change", async () => {
   const postMessage = vi.fn();
-  window.webkit = { messageHandlers: { nativeBridge: { postMessage } } };
+  window.chrome = { webview: { postMessage } };
   try {
     const user = userEvent.setup();
     render(<LocaleProvider><TokenFormatProvider><Probe /></TokenFormatProvider></LocaleProvider>);
     const unitPushes = () =>
-      postMessage.mock.calls.map(([m]) => m).filter((m) => m.key === "tokenUnitSystem");
+      postMessage.mock.calls.map(([m]) => JSON.parse(m)).filter((m) => m.key === "tokenUnitSystem");
     expect(unitPushes()).toEqual([{ type: "setSetting", key: "tokenUnitSystem", value: "english" }]);
 
     await user.click(screen.getByRole("button", { name: "unit-english" }));
     expect(unitPushes().at(-1)).toEqual({ type: "setSetting", key: "tokenUnitSystem", value: "chinese" });
   } finally {
-    delete window.webkit;
+    delete window.chrome;
   }
 });

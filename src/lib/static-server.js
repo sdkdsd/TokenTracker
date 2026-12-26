@@ -61,7 +61,7 @@ async function compressedAsset(filePath, stat, encoding, handle) {
  * Serve a static file from baseDir. Returns true if served, false otherwise.
  * For SPA: caller should fall back to index.html when this returns false.
  */
-async function serveStaticFile(baseDir, pathname, res, { localRuntimeConfig = false, acceptEncoding = "" } = {}) {
+async function serveStaticFile(baseDir, pathname, res, { acceptEncoding = "" } = {}) {
   const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, "");
   const filePath = path.join(baseDir, safePath);
 
@@ -93,22 +93,6 @@ async function serveStaticFile(baseDir, pathname, res, { localRuntimeConfig = fa
       sendNotAcceptable(res);
       return true;
     }
-
-    if (isHtml && localRuntimeConfig && path.basename(filePath) === "index.html") {
-      if (!negotiation.identityAllowed) {
-        sendNotAcceptable(res);
-        return true;
-      }
-      const source = await handle.readFile("utf8");
-      const content = source.replace(/<head(?:\s[^>]*)?>/i,
-        "$&\n<script>window.__TOKENTRACKER_RUNTIME_CONFIG__={configurationError:\"runtime_config_unavailable\"};</script>\n<script src=\"/api/runtime-config.js\"></script>");
-      if (clientGone) return true;
-      res.writeHead(200, { "Content-Type": contentType, "Content-Length": Buffer.byteLength(content), "Cache-Control": "no-store" });
-      res.end(content);
-      return true;
-    }
-
-    if (clientGone) return true;
 
     const encoding = negotiation.encoding;
     if (encoding && COMPRESSIBLE_EXTENSIONS.has(ext) && stat.size > 1024 && stat.size <= STATIC_COMPRESSION_MAX_BYTES) {

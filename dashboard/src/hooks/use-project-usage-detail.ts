@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { isMockEnabled } from "../lib/mock-data";
 import { getProjectUsageDetail } from "../lib/api";
 import { useLatestRequestGuard } from "./use-latest-request-guard";
 
@@ -16,8 +15,7 @@ export function useProjectUsageDetail({
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const mockEnabled = isMockEnabled();
-  const beginRequest = useLatestRequestGuard([projectKey, from, to, timeZone, tzOffsetMinutes, mockEnabled]);
+  const beginRequest = useLatestRequestGuard([projectKey, from, to, timeZone, tzOffsetMinutes]);
 
   useEffect(() => {
     const isCurrent = beginRequest();
@@ -43,7 +41,7 @@ export function useProjectUsageDetail({
       .finally(() => {
         if (isCurrent()) setLoading(false);
       });
-  }, [projectKey, from, to, timeZone, tzOffsetMinutes, mockEnabled, beginRequest]);
+  }, [projectKey, from, to, timeZone, tzOffsetMinutes, beginRequest]);
 
   return { data, loading, error };
 }

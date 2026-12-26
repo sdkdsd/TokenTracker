@@ -1,7 +1,4 @@
 using System.Globalization;
-using System.IO;
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace TokenTrackerWin;
@@ -15,15 +12,6 @@ internal static partial class NativeLocalization
     public const string TraditionalChineseLocale = "zh-TW";
     public const string JapaneseLocale = "ja";
     public const string KoreanLocale = "ko";
-
-    private static readonly string SettingsPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "TokenTracker",
-        "native-settings.json");
-
-    public static string CurrentPreference => ReadStoredPreference() ?? SystemPreference;
-
-    public static string CurrentResolvedLocale => ResolveLocale(CurrentPreference);
 
     public static string NormalizePreference(string? value)
     {
@@ -44,48 +32,6 @@ internal static partial class NativeLocalization
             primary = CultureInfo.CurrentUICulture.Name;
         }
         return Classify(primary);
-    }
-
-    public static void StorePreference(string? value)
-    {
-        var normalized = NormalizePreference(value);
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            var settings = ReadSettingsObject();
-            settings["Locale"] = normalized;
-            File.WriteAllText(SettingsPath, settings.ToJsonString());
-        }
-        catch { /* best-effort native preference cache */ }
-    }
-
-    private static string? ReadStoredPreference()
-    {
-        try
-        {
-            if (!File.Exists(SettingsPath)) return null;
-            var settings = JsonNode.Parse(File.ReadAllText(SettingsPath))?.AsObject();
-            return settings?["Locale"]?.GetValue<string>() is { Length: > 0 } locale
-                ? NormalizePreference(locale)
-                : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static JsonObject ReadSettingsObject()
-    {
-        try
-        {
-            if (!File.Exists(SettingsPath)) return new JsonObject();
-            return JsonNode.Parse(File.ReadAllText(SettingsPath))?.AsObject() ?? new JsonObject();
-        }
-        catch
-        {
-            return new JsonObject();
-        }
     }
 
     private static string Classify(string tag)

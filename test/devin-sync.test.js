@@ -268,7 +268,7 @@ sqliteTest("Devin sync emits only source=devin rows, reconciles with local API, 
   }
 });
 
-sqliteTest("Devin sync skips cleanly and status reports detection", () => {
+sqliteTest("Devin sync skips cleanly with no requests", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "devin-status-"));
   try {
     const dbPath = createDevinDb(dir);
@@ -290,26 +290,6 @@ sqliteTest("Devin sync skips cleanly and status reports detection", () => {
     );
     assert.equal(emptySync.status, 0, `sync failed: ${emptySync.stderr || emptySync.stdout}`);
 
-    const status = cp.spawnSync(process.execPath, [TRACKER, "status", "--json"], {
-      env,
-      encoding: "utf8",
-      timeout: 60_000,
-    });
-    assert.equal(status.status, 0, `status failed: ${status.stderr || status.stdout}`);
-    assert.deepEqual(JSON.parse(status.stdout).providers.devin, {
-      installed: true,
-      detail: dbPath,
-    });
-
-    // Without the database the provider reports not installed.
-    const envMissing = { ...env, TOKENTRACKER_DEVIN_DB: path.join(dir, "absent", "sessions.db") };
-    const statusMissing = cp.spawnSync(process.execPath, [TRACKER, "status", "--json"], {
-      env: envMissing,
-      encoding: "utf8",
-      timeout: 60_000,
-    });
-    assert.equal(statusMissing.status, 0);
-    assert.deepEqual(JSON.parse(statusMissing.stdout).providers.devin, { installed: false });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

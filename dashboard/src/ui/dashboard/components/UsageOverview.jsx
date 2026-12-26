@@ -234,7 +234,6 @@ function ProviderDistributionSkeleton() {
 }
 
 export function UsageOverview({
-  cloudNotice,
   period,
   periods,
   onPeriodChange,
@@ -264,8 +263,6 @@ export function UsageOverview({
   selectedDevice = "",
   dataRevision = 0,
   onDeviceChange,
-  accountView = false,
-  accountScopeSwitchable = false,
 }) {
   const tabs = normalizePeriods(periods);
   const dateLocale = getDateFnsLocale(getCopyLocale());
@@ -477,29 +474,13 @@ export function UsageOverview({
             })}
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Data-scope labeling (issue 979 / unify with device filter):
-                When both local and account scopes are live, DashboardPage folds
-                This device / Account-wide into the device Select below — no
-                separate segmented control. On public hosts (pinned cloud) keep
-                the static Account-wide badge so the card still names its scope.
-                Local scope stays unlabeled for signed-out / share views. */}
-            {!accountScopeSwitchable && accountView ? (
-              <span
-                title={copy("usage.overview.scope_account_tip")}
-                className="inline-flex shrink-0 items-center h-8 px-2.5 text-xs font-medium rounded-md bg-oai-gray-100 dark:bg-oai-gray-800 text-oai-gray-700 dark:text-oai-gray-300"
-              >
-                {copy("usage.overview.scope_account")}
-              </span>
-            ) : null}
             {deviceOptions.length > 1 ? (
               <Select
                 value={selectedDevice}
                 onValueChange={onDeviceChange}
                 options={deviceOptions}
                 ariaLabel={
-                  accountScopeSwitchable
-                    ? copy("usage.overview.scope_switch_aria")
-                    : copy("dashboard.device_filter.aria")
+                  copy("dashboard.device_filter.aria")
                 }
                 matchTriggerWidth
                 className="h-8 px-3 text-xs font-medium rounded-md border-oai-gray-300 dark:border-oai-gray-700 bg-oai-white dark:bg-oai-gray-900 text-oai-black dark:text-oai-white hover:border-oai-brand hover:text-oai-brand hover:[&_svg]:text-oai-brand transition-colors duration-200"
@@ -521,8 +502,6 @@ export function UsageOverview({
             )}
           </div>
         </div>
-
-        {cloudNotice}
 
         {/* Main Stats */}
         <div className="text-center mb-8">

@@ -23,7 +23,6 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { cmdSync } = require("../src/commands/sync");
-const { cmdStatus } = require("../src/commands/status");
 
 const ENV_KEYS = [
   "HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CODE_HOME", "GEMINI_HOME",
@@ -206,9 +205,6 @@ test("relative CODEX_HOME from a foreign cwd: discovery and cursor roots agree o
       store = await readV2Store(home);
       assert.ok(rollout in store.shards["2026-06-30"]);
 
-      const out = await captureStdout(() => cmdStatus([]));
-      // Template literal: [\\\\/] survives as [\\/] in the regex source, matching either separator.
-      assert.match(out, new RegExp(`- Codex CLI: sessions found \\(native: ${realRoot.replace(/[\\/]/g, "[\\\\/]")}[\\\\/]sessions\\)`));
     } finally {
       process.chdir(originalCwd);
       await fsp.rm(cwdA, { recursive: true, force: true });
@@ -244,13 +240,10 @@ test("Claude: config.scanRoots.claude and CLAUDE_CONFIG_DIR are scanned in addit
     const s1Keys = Object.keys(cursors.files || {}).filter((key) => key.endsWith(path.join("p1", "s1.jsonl")));
     assert.deepEqual(s1Keys, [nativeFile], "the symlinked profile must not produce a second cursor for the same file");
 
-    const out = await captureStdout(() => cmdStatus([]));
-    assert.match(out, /- Extra scan roots: claude CLAUDE_CONFIG_DIR: .*env-home[\\/]claude \| claude scanRoots: .*agent-home[\\/]claude \| claude scanRoots: .*profile-b/);
-    assert.match(out, /- Claude Code: projects found \(native: .*[\\/]\.claude[\\/]projects \| CLAUDE_CONFIG_DIR: .*env-home[\\/]claude[\\/]projects \| scanRoots: .*agent-home[\\/]claude[\\/]projects \| scanRoots: .*profile-b[\\/]projects\)/);
   });
 });
 
-test("a configured root that is not on disk is ignored by sync and flagged by status", async () => {
+test("a configured root that is not on disk is ignored by sync", async () => {
   await withTempSyncEnv(async (home) => {
     const native = path.join(home, ".codex");
     await writeCodexRollout(native, "2026-06-30", "019f16bd-3333-7444-8555-666666666666", 12);
@@ -260,18 +253,6 @@ test("a configured root that is not on disk is ignored by sync and flagged by st
     await cmdSync([]);
     assert.equal(await latestTotals(home, "codex"), 12);
 
-    const out = await captureStdout(() => cmdStatus([]));
-    assert.match(out, /- Extra scan roots: codex scanRoots: .*gone[\\/]codex \(missing\) \| claude scanRoots: .*gone[\\/]claude \(missing\)/);
-    assert.doesNotMatch(out, /scanRoots: .*gone[\\/]codex[\\/]sessions/);
-
-    // Structured output carries the same records.
-    const json = JSON.parse(await captureStdout(() => cmdStatus(["--json"])));
-    assert.deepEqual(json.extra_scan_roots, [
-      { provider: "codex", origin: "scanRoots", path: missing, exists: false, error: null },
-      { provider: "claude", origin: "scanRoots", path: path.join(home, "gone", "claude"), exists: false, error: null },
-    ]);
-    const light = await captureStdout(() => cmdStatus(["--light"]));
-    assert.match(light, /Scan root · codex.*scanRoots: .*gone[\\/]codex \(missing\)/);
   });
 });
 

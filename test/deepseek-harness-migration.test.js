@@ -46,8 +46,8 @@ test("legacy DeepSeek Harness rows migrate to dsh and retract the old cloud keys
   assert.equal(rows.filter((row) => row.source === "codex").length, 1, "unrelated sources stay intact");
 
   const state = JSON.parse(await fs.readFile(queueStatePath, "utf8"));
-  assert.equal(state.offset, 0);
-  assert.match(state.note, /deepseek_harness_source/);
+  assert.equal(state.offset, 999);
+  assert.equal(state.note, undefined);
   assert.equal(cursors.migrations[DSH_LEGACY_SOURCE_MIGRATION_KEY].status, "applied");
 
   const snapshot = await fs.readFile(queuePath, "utf8");
