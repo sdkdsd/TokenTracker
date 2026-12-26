@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { ChevronDown, Info, Loader2, RefreshCw, SquareArrowOutUpRight } from "lucide-react";
+import { CalendarDays, ChevronDown, Info, Loader2, RefreshCw, SquareArrowOutUpRight } from "lucide-react";
 
 // Solid (fill-based) monochrome all-tools mark — matches the fill-based
 // mono provider icons, unlike lucide's stroke-only Layers3. Drawn bold and
@@ -30,7 +30,7 @@ import { useTokenFormat } from "../../../hooks/useTokenFormat.js";
 import { copy, getCopyLocale } from "../../../lib/copy";
 import { CURRENCY_USD, getCurrencySymbol } from "../../../lib/currency";
 import { formatProviderDisplayName } from "../../../lib/provider-display";
-import { DateRangePopover, formatDateShort, getDateFnsLocale } from "./DateRangePopover.jsx";
+import { DatePopup, DateRangePanel, formatDateShort, getDateFnsLocale } from "../../components/DatePicker.jsx";
 import { ProviderIcon } from "./ProviderIcon.jsx";
 import { formatUsdCurrency } from "../../../lib/format";
 import {
@@ -96,6 +96,8 @@ const PROVIDER_COLORS = {
   ZCODE: "#14b8a6",        // teal-500 (Z.ai / GLM — distinct from the blues)
   ANYTHINGLLM: "var(--provider-anythingllm)", // AnythingLLM primary cyan
   LMSTUDIO: "var(--provider-lmstudio)", // LM Studio icon gradient lead
+  OLLAMA: "var(--provider-ollama)", // Ollama neutral gray
+  MLX: "var(--provider-mlx)", // Apple MLX dark slate
   UNSLOTH: "var(--provider-unsloth)",  // Unsloth green
 };
 
@@ -107,7 +109,7 @@ function getProviderColor(label, index) {
 function resolveContextBreakdownSource(provider) {
   const source = String(provider?.source || "").trim().toLowerCase();
   const label = String(provider?.label || "").trim().toLowerCase();
-  if (source === "claude" || label === "claude") return "claude";
+  if (source === "claude" || source.startsWith("claude@") || label === "claude") return "claude";
   if (source === "codex" || label === "codex") return "codex";
   if (source === "grok" || label === "grok" || label.includes("grok")) return "grok";
   return null;
@@ -171,34 +173,24 @@ function getPeriodLabel(key) {
 }
 
 // Refresh button with rotation animation
-function RefreshButton({ loading, onClick }) {
+function RefreshIcon({ loading }) {
   const shouldReduceMotion = useReducedMotion();
-
   return (
-    <Button
-      variant="secondary"
-      size="sm"
-      disabled={loading}
-      onClick={onClick}
-      aria-label={copy("usage.button.refresh")}
-      className="w-8 p-0"
+    <motion.span
+      aria-hidden="true"
+      animate={loading ? { rotate: 360 } : { rotate: 0 }}
+      transition={
+        loading && !shouldReduceMotion
+          ? { duration: 1, repeat: Infinity, ease: "linear" }
+          : { duration: 0.3 }
+      }
+      style={{ display: "inline-flex" }}
     >
-      <motion.span
-        aria-hidden="true"
-        animate={loading ? { rotate: 360 } : { rotate: 0 }}
-        transition={
-          loading && !shouldReduceMotion
-            ? { duration: 1, repeat: Infinity, ease: "linear" }
-            : { duration: 0.3 }
-        }
-        style={{ display: "inline-flex" }}
-      >
-        {/* Real arc geometry: the previous "↻" text glyph is a non-circular,
-            font-dependent shape whose glyph-box center sits off the arc's
-            visual center, so the spin wobbled instead of reading as a circle. */}
-        <RefreshCw className="h-3.5 w-3.5" strokeWidth={2} />
-      </motion.span>
-    </Button>
+      {/* Real arc geometry: the previous "↻" text glyph is a non-circular,
+          font-dependent shape whose glyph-box center sits off the arc's
+          visual center, so the spin wobbled instead of reading as a circle. */}
+      <RefreshCw className="h-3.5 w-3.5" strokeWidth={2} />
+    </motion.span>
   );
 }
 
@@ -220,7 +212,7 @@ function ProviderDistributionSkeleton() {
       className="space-y-6"
     >
       <div className="h-1.5 w-full rounded-full bg-oai-gray-100 dark:bg-oai-gray-800 animate-pulse motion-reduce:animate-none" />
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(140px,1fr))] gap-3">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(140px,1fr))]">
         {[0, 1, 2, 3].map((index) => (
           <div
             key={index}
@@ -253,6 +245,9 @@ export function UsageOverview({
   className = "",
   customFrom,
   customTo,
+  allowTimes = false,
+  timeWindow,
+  customTimes,
   onCustomRangeApply,
   customRangeOpen,
   onCustomRangeOpenChange,
@@ -263,6 +258,9 @@ export function UsageOverview({
   selectedDevice = "",
   dataRevision = 0,
   onDeviceChange,
+  profileOptions = [],
+  selectedProfile = "",
+  onProfileChange,
 }) {
   const tabs = normalizePeriods(periods);
   const dateLocale = getDateFnsLocale(getCopyLocale());
@@ -277,8 +275,9 @@ export function UsageOverview({
     typeof from === "string" &&
     typeof to === "string" &&
     from.slice(0, 7) !== to.slice(0, 7);
-  const periodRangeLabel =
-    period !== "day" && from && to
+  const periodRangeLabel = period === "custom" && allowTimes && customTimes && from && to
+    ? `${formatDateShort(from, dateLocale)} ${customTimes.start} — ${from === to ? "" : formatDateShort(to, dateLocale) + " "}${customTimes.end}`
+    : period !== "day" && from && to
       ? `${formatDateShort(from, dateLocale)} — ${formatDateShort(to, dateLocale)}`
       : null;
   // The digit-by-digit Counter renders at a fixed 72px and would clip on
@@ -317,13 +316,16 @@ export function UsageOverview({
   const gradientTo = isDark ? "rgba(10,10,10,0)" : "rgba(255,255,255,0)";
 
   const showSummarySkeleton = summaryLoading && !hasSummary;
+  // Only offered when a provider was split into profiles: one option is "All".
+  const showProfileSelect = profileOptions.length > 1;
+  const wrapActions = deviceOptions.length > 1 || showProfileSelect;
   const showProviderSkeleton = providersLoading && !fleetData.some(hasProviderModels);
 
   // A new time/device scope collapses back to the card grid — drill-down
   // stays an explicit user action rather than a forced default.
   useEffect(() => {
     setExpandedProvider(null);
-  }, [period, from, to, selectedDevice, dataRevision]);
+  }, [period, from, to, customTimes, selectedDevice, selectedProfile, dataRevision]);
 
   const handleTablistKeyDown = (event) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -385,7 +387,7 @@ export function UsageOverview({
   );
   const allModels = useMemo(() => buildAllModels(fleetData), [fleetData]);
   const allUsage = allModels.reduce((sum, model) => sum + (Number(model.usage) || 0), 0);
-  const allCost = providers.reduce((sum, provider) => sum + (Number(provider.usd) || 0), 0);
+  const allCost = fleetData.reduce((sum, provider) => sum + (Number(provider.usd) || 0), 0);
   const activeProvider =
     expandedProvider == null
       ? null
@@ -405,8 +407,8 @@ export function UsageOverview({
         ) : null}
         {/* Header: Period Tabs + Refresh. Tabs are a single horizontal-scroll
             strip (never wrap into stacked rows); actions stay pinned right. */}
-        <div className="flex items-center gap-2 mb-6">
-          <div ref={tablistRef} role="tablist" aria-label={copy("usage.overview.tablist_aria")} onKeyDown={handleTablistKeyDown} className="flex flex-1 min-w-0 gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div className={`tt-period-row flex items-center gap-2 mb-6 ${wrapActions ? "flex-wrap [&>.tt-period-tabs]:basis-auto" : ""}`}>
+          <div ref={tablistRef} role="tablist" aria-label={copy("usage.overview.tablist_aria")} onKeyDown={handleTablistKeyDown} className="tt-period-tabs overflow-x-auto flex flex-1 min-w-0 gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {tabs.map((p) => {
               const isActive = period === p.key;
               const tabClass = `shrink-0 whitespace-nowrap text-xs font-medium px-3 py-1.5 rounded-md transition-colors ${
@@ -416,9 +418,7 @@ export function UsageOverview({
               }`;
 
               if (p.key === "custom") {
-                const customLabel = isActive && customFrom && customTo
-                  ? `${formatDateShort(customFrom, dateLocale)} — ${formatDateShort(customTo, dateLocale)}`
-                  : p.label;
+                const customLabel = isActive && customFrom && customTo ? periodRangeLabel || p.label : p.label;
 
                 return (
                   <Popover.Root
@@ -433,6 +433,7 @@ export function UsageOverview({
                       render={
                         <button
                           role="tab"
+                          aria-label={customLabel}
                           aria-selected={isActive}
                           tabIndex={isActive ? 0 : -1}
                           type="button"
@@ -440,20 +441,19 @@ export function UsageOverview({
                         />
                       }
                     >
-                      {customLabel}
+                      <CalendarDays className="tt-period-calendar" size={14} aria-hidden />
+                      <span className="tt-period-custom">{customLabel}</span>
                     </Popover.Trigger>
-                    <Popover.Portal>
-                      <Popover.Positioner sideOffset={8} side="bottom" align="start" className="!z-[9999]">
-                        <Popover.Popup className="bg-white dark:bg-oai-gray-900 border border-oai-gray-200 dark:border-oai-gray-700 rounded-xl shadow-lg">
-                          <DateRangePopover
-                            from={customFrom}
-                            to={customTo}
-                            onApply={onCustomRangeApply}
-                            onCancel={() => onCustomRangeOpenChange?.(false)}
-                          />
-                        </Popover.Popup>
-                      </Popover.Positioner>
-                    </Popover.Portal>
+                    <DatePopup>
+                      <DateRangePanel
+                        from={customFrom || from}
+                        to={customTo || to}
+                        allowTimes={allowTimes}
+                        times={customTimes}
+                        onApply={onCustomRangeApply}
+                        onCancel={() => onCustomRangeOpenChange?.(false)}
+                      />
+                    </DatePopup>
                   </Popover.Root>
                 );
               }
@@ -473,7 +473,7 @@ export function UsageOverview({
               );
             })}
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className={`tt-period-actions flex items-center gap-1.5 shrink-0 ${wrapActions ? "ml-auto max-w-full flex-wrap justify-end max-sm:w-full" : ""}`}>
             {deviceOptions.length > 1 ? (
               <Select
                 value={selectedDevice}
@@ -486,22 +486,35 @@ export function UsageOverview({
                 className="h-8 px-3 text-xs font-medium rounded-md border-oai-gray-300 dark:border-oai-gray-700 bg-oai-white dark:bg-oai-gray-900 text-oai-black dark:text-oai-white hover:border-oai-brand hover:text-oai-brand hover:[&_svg]:text-oai-brand transition-colors duration-200"
               />
             ) : null}
-            {onOpenShare ? (
-              <button
-                type="button"
-                onClick={onOpenShare}
-                aria-label={copy("share.button.aria")}
-                className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md border border-oai-gray-300 dark:border-oai-gray-700 bg-oai-white dark:bg-oai-gray-900 text-oai-black dark:text-oai-white hover:border-oai-brand hover:text-oai-brand transition-colors duration-200"
-              >
-                <SquareArrowOutUpRight className="h-3.5 w-3.5" strokeWidth={2} />
-                {copy("share.button.label")}
-              </button>
+            {showProfileSelect ? (
+              <Select
+                value={selectedProfile}
+                onValueChange={onProfileChange}
+                options={profileOptions}
+                ariaLabel={copy("dashboard.profile_filter.aria")}
+                matchTriggerWidth
+                className="h-8 px-3 text-xs font-medium rounded-md border-oai-gray-300 dark:border-oai-gray-700 bg-oai-white dark:bg-oai-gray-900 text-oai-black dark:text-oai-white hover:border-oai-brand hover:text-oai-brand hover:[&_svg]:text-oai-brand transition-colors duration-200"
+              />
             ) : null}
-            {onRefresh && (
-              <RefreshButton loading={loading} onClick={onRefresh} />
-            )}
+              {onOpenShare ? (
+                <button
+                  type="button"
+                  onClick={onOpenShare}
+                  aria-label={copy("share.button.aria")}
+                  className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md border border-oai-gray-300 dark:border-oai-gray-700 bg-oai-white dark:bg-oai-gray-900 text-oai-black dark:text-oai-white hover:border-oai-brand hover:text-oai-brand transition-colors duration-200"
+                >
+                  <SquareArrowOutUpRight className="h-3.5 w-3.5" strokeWidth={2} />
+                  <span className="tt-share-label">{copy("share.button.label")}</span>
+                </button>
+              ) : null}
+              {onRefresh && (
+                <Button variant="secondary" size="sm" disabled={loading} onClick={onRefresh} aria-label={copy("usage.button.refresh")} className="w-8 p-0">
+                  <RefreshIcon loading={loading} />
+                </Button>
+              )}
           </div>
         </div>
+
 
         {/* Main Stats */}
         <div className="text-center mb-8">
@@ -544,7 +557,7 @@ export function UsageOverview({
             </div>
           )}
           {periodRangeLabel ? (
-            <div className="mt-3 flex flex-col items-center gap-1 text-[11px] leading-snug text-oai-gray-400 dark:text-oai-gray-500">
+            <div className="mt-3 flex flex-col items-center gap-1 text-[11px] leading-snug text-oai-gray-500 dark:text-oai-gray-400">
               <span className="tabular-nums">{periodRangeLabel}</span>
               {showCrossMonthHint ? (
                 <span>{copy("usage.overview.week_cross_month_hint")}</span>
@@ -597,9 +610,13 @@ export function UsageOverview({
               </div>
             )}
 
+            {/* Wrap the card grid and the request-only notice as one space-y-6
+                child so the notice stays under the grid when a card expands.
+                Do not put the notice in space-y-6 directly — that gap is 24px. */}
+            <div>
             {/* Provider Cards — responsive grid keeps cells equal-width so the
                 last row never stretches when the count doesn't divide evenly. */}
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(140px,1fr))] gap-3">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(140px,1fr))]">
               <button
                 type="button"
                 aria-expanded={activeProvider === ALL_PROVIDERS_KEY}
@@ -629,7 +646,7 @@ export function UsageOverview({
                 <div className="text-lg font-semibold text-oai-black dark:text-oai-white tabular-nums">
                   {FULL_SHARE_LABEL}
                 </div>
-                <div className="mt-0.5 text-[11px] text-oai-gray-400 dark:text-oai-gray-400 tabular-nums">
+                <div className="mt-0.5 text-[11px] text-oai-gray-500 dark:text-oai-gray-400 tabular-nums">
                   {copy("usage.overview.model_count", { count: allModels.length })}
                 </div>
               </button>
@@ -660,17 +677,22 @@ export function UsageOverview({
                   >
                     <div className="flex items-center gap-1.5 mb-1 min-w-0">
                       <ProviderIcon provider={provider.label} size={15} color={color} className="text-oai-gray-700 dark:text-oai-gray-300 shrink-0" />
-                      <span className="text-sm font-medium text-oai-black dark:text-oai-white truncate" title={displayLabel}>{displayLabel}</span>
+                      <span className="text-xs sm:text-sm font-medium text-oai-black dark:text-oai-white truncate" title={displayLabel}>{displayLabel}</span>
                     </div>
                     <div className="text-lg font-semibold text-oai-black dark:text-oai-white tabular-nums">
                       {percentLabel}%
                     </div>
-                    <div className="mt-0.5 text-[11px] text-oai-gray-400 dark:text-oai-gray-400 tabular-nums">
+                    <div className="mt-0.5 text-[11px] text-oai-gray-500 dark:text-oai-gray-400 tabular-nums">
                       {copy("usage.overview.model_count", { count: provider.models.length })}
+                      {provider.usagePrecision && <span className="block">{copy("usage.precision." + provider.usagePrecision)}</span>}
                     </div>
                   </button>
                 );
               })}
+            </div>
+              {requestOnlyProviders.length > 0 && (
+                <RequestOnlyNotice providers={requestOnlyProviders} />
+              )}
             </div>
 
             {/* A card toggles its details region; collapsed by default. (Two
@@ -717,6 +739,8 @@ export function UsageOverview({
                         providerHeading={providerHeading}
                         contextSource={contextSource}
                         deviceId={selectedDevice}
+                        profile={contextSource === "claude" ? provider.source : selectedProfile}
+                        timeWindow={timeWindow}
                         from={from}
                         to={to}
                         sortedModels={sortedModels}
@@ -727,9 +751,6 @@ export function UsageOverview({
             )}
 
           </div>
-        )}
-        {requestOnlyProviders.length > 0 && (
-          <RequestOnlyNotice providers={requestOnlyProviders} />
         )}
       </div>
       </Card>
@@ -764,7 +785,7 @@ function ModelTokenSplits({ tokens }) {
         const value = Math.max(0, Number(tokens?.[def.key]) || 0);
         return (
           <span key={def.key} className="inline-flex items-baseline gap-1 text-[11px] tabular-nums">
-            <span className="text-oai-gray-400 dark:text-oai-gray-500">{copy(def.labelKey)}</span>
+            <span className="text-oai-gray-500 dark:text-oai-gray-400">{copy(def.labelKey)}</span>
             <span
               title={formatTokensTooltip(value)}
               className="text-oai-gray-600 dark:text-oai-gray-300"
@@ -848,6 +869,7 @@ function ModelRowHeader({ model, tokensLabel, costLabel, unpricedLabel, costHint
         title={model.name}
       >
         {model.name}
+        {model.usagePrecision && <span className="block text-xs">{copy("usage.precision." + model.usagePrecision)}</span>}
       </span>
       <span
         title={formatTokensTooltip(model.usage)}
@@ -871,7 +893,7 @@ function ModelRowHeader({ model, tokensLabel, costLabel, unpricedLabel, costHint
             <ChevronDown
               size={14}
               aria-hidden
-              className={`shrink-0 text-oai-gray-400 transition-transform duration-200 ease-out motion-reduce:transition-none dark:text-oai-gray-500 ${
+              className={`shrink-0 text-oai-gray-500 transition-transform duration-200 ease-out motion-reduce:transition-none dark:text-oai-gray-400 ${
                 isExpanded ? "rotate-180" : ""
               }`}
             />
@@ -897,7 +919,10 @@ function ModelUsageRows({ models, color }) {
     <div className="space-y-3">
       {models.map((model) => {
         const tokensLabel = modelTokensCellLabel(model, formatTokens);
-        const costLabel = formatCost(model.cost, currency, rate);
+        const recorded = ["provider_reported", "allocated"].includes(model.costSource);
+        const amount = formatCost(model.cost, currency, rate) ||
+          (model.cost === 0 && recorded ? formatUsdCurrency(0, { currency, rate }) : null);
+        const costLabel = amount && isUnpricedModel(model) ? "≥ " + amount : amount;
         // A blank cost cell on a token-backed row means "no published rate",
         // not "free" — spell it out instead of leaving an empty column that
         // reads as broken. Request-only rows (no tokens) keep the blank cell:
@@ -937,6 +962,13 @@ function ModelUsageRows({ models, color }) {
               <>
                 <ModelTokenSplits tokens={model.tokens} />
                 <ModelSpeedTierRows model={model} />
+                <p className="pb-2 text-[11px] leading-relaxed text-oai-gray-500 dark:text-oai-gray-400">
+                  {copy(model.costSource === "provider_reported" ? "usage.evidence.reported"
+                    : model.costSource === "allocated" ? "usage.evidence.allocated"
+                    : model.costSource === "mixed" ? "usage.evidence.mixed" : isUnpricedModel(model) ? "usage.evidence.unpriced" : "usage.evidence.estimated")}
+                  {model.hasAllocatedCost && model.costSource !== "allocated" ? ` ${copy("usage.evidence.allocated")}` : ""}
+                  {model.pricing?.source === "cursor_subscription" ? <> {copy("usage.evidence.subscription")}</> : null}
+                </p>
               </>
             )}
             <div
@@ -981,7 +1013,7 @@ function AllModelsSection({ models }) {
 
 function DevinPricingNotice() {
   return (
-    <p className="mb-3 text-[10px] leading-snug text-oai-gray-400 dark:text-oai-gray-500">
+    <p className="mb-3 text-[10px] leading-snug text-oai-gray-500 dark:text-oai-gray-400">
       <span className="font-medium text-oai-gray-500 dark:text-oai-gray-400">
         {copy("usage.overview.devin_notice_title")}.
       </span>{" "}
@@ -992,7 +1024,7 @@ function DevinPricingNotice() {
 
 function KiroEstimateNotice() {
   return (
-    <p className="mb-3 text-[10px] leading-snug text-oai-gray-400 dark:text-oai-gray-500">
+    <p className="mb-3 text-[10px] leading-snug text-oai-gray-500 dark:text-oai-gray-400">
       <span className="font-medium text-oai-gray-500 dark:text-oai-gray-400">
         {copy("usage.overview.kiro_notice_title")}.
       </span>{" "}
@@ -1015,8 +1047,9 @@ function RequestOnlyNotice({ providers }) {
     )
     .join(copy("usage.overview.request_only_separator"));
   return (
-    <p className="mb-3 text-[10px] leading-snug text-oai-gray-400 dark:text-oai-gray-500">
-      {copy("usage.overview.request_only_note", { items })}
+    <p className="mt-3 inline-flex max-w-full items-center gap-1.5 text-[10px] leading-snug text-oai-gray-500 dark:text-oai-gray-400">
+      <Info size={12} strokeWidth={2} className="shrink-0 -translate-y-[2px] opacity-80" aria-hidden="true" />
+      <span>{copy("usage.overview.request_only_note", { items })}</span>
     </p>
   );
 }
@@ -1024,7 +1057,7 @@ function RequestOnlyNotice({ providers }) {
 // Renders a single expanded provider section. Hosts loading state for the
 // inline Context Breakdown so the spinner can sit next to the heading instead
 // of taking its own row.
-function ProviderExpandedSection({ provider, color, providerHeading, contextSource, from, to, sortedModels, deviceId }) {
+function ProviderExpandedSection({ provider, color, providerHeading, contextSource, from, to, sortedModels, deviceId, profile, timeWindow }) {
   const { formatTokens } = useTokenFormat();
   const [breakdownLoading, setBreakdownLoading] = useState(false);
   const isAntigravity =
@@ -1046,7 +1079,7 @@ function ProviderExpandedSection({ provider, color, providerHeading, contextSour
                           {contextSource && breakdownLoading && (
                             <Loader2
                               size={12}
-                              className="text-oai-gray-400 dark:text-oai-gray-500 animate-spin shrink-0"
+                              className="text-oai-gray-500 dark:text-oai-gray-400 animate-spin shrink-0"
                               aria-label={copy("dashboard.context_breakdown.loading_aria")}
                             />
                           )}
@@ -1073,7 +1106,7 @@ function ProviderExpandedSection({ provider, color, providerHeading, contextSour
                             SQLite generation metadata when available, falling back to
                             a ~4-char/token estimate for raw transcripts. */}
                         {isAntigravity && (
-                          <p className="mb-3 text-[10px] leading-snug text-oai-gray-400 dark:text-oai-gray-500">
+                          <p className="mb-3 text-[10px] leading-snug text-oai-gray-500 dark:text-oai-gray-400">
                             <span className="font-medium text-oai-gray-500 dark:text-oai-gray-400">
                               {copy("usage.overview.antigravity_notice_title")}.
                             </span>{" "}
@@ -1098,6 +1131,8 @@ function ProviderExpandedSection({ provider, color, providerHeading, contextSour
                               to={to}
                               source={contextSource}
                               deviceId={deviceId}
+                              profile={profile}
+                              timeWindow={timeWindow}
                               referenceTotalTokens={provider.usage}
                               onLoadingChange={setBreakdownLoading}
                             />

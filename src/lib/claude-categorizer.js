@@ -28,7 +28,7 @@ const {
   buildExecStatsEntry,
   allocateByLargestRemainder,
 } = require("./categorizer-utils");
-const { claudeMessageDedupKey } = require("./rollout");
+const { claudeMessageDedupKeys, claudeMessageAlreadySeen, rememberClaudeMessage } = require("./rollout");
 
 const CATEGORY_KEYS = [
   "system_prefix",
@@ -495,7 +495,7 @@ function classifyOneMessage(obj, sessionState, breakdown, toolLedger = null, ski
 }
 
 // Read one session jsonl streaming, in timestamp range, dedup by msgId+reqId.
-async function categorizeSessionFile(filePath, { fromIso, toIso, seenHashes }, breakdown, toolLedger = null, skillLedger = null, execLedger = null) {
+async function categorizeSessionFile(filePath, { fromIso, toIso, seenHashes, includeTimestamp }, breakdown, toolLedger = null, skillLedger = null, execLedger = null) {
   let stream;
   try {
     stream = fssync.createReadStream(filePath, { encoding: "utf8" });
@@ -516,11 +516,12 @@ async function categorizeSessionFile(filePath, { fromIso, toIso, seenHashes }, b
     }
     const ts = typeof obj?.timestamp === "string" ? obj.timestamp : null;
     if (!ts) continue;
+    if (includeTimestamp && !includeTimestamp(ts)) continue;
     if (fromIso && ts < fromIso) continue;
     if (toIso && ts > toIso) continue;
 
-    const hash = claudeMessageDedupKey(obj);
-    if (hash && seenHashes.has(hash)) continue;
+    const keys = claudeMessageDedupKeys(obj);
+    if (claudeMessageAlreadySeen(seenHashes, keys)) continue;
 
     // Defer the hash-add until we've confirmed this entry carries non-zero
     // usage. Mirrors the same fix in rollout.js parseClaudeFile. Without it,
@@ -532,7 +533,7 @@ async function categorizeSessionFile(filePath, { fromIso, toIso, seenHashes }, b
     const usage = obj?.message?.usage;
     if (!hasNonZeroClaudeUsage(usage)) continue;
 
-    if (hash) seenHashes.add(hash);
+    rememberClaudeMessage(seenHashes, keys);
 
     classifyOneMessage(obj, sessionState, breakdown, toolLedger, skillLedger, execLedger);
     counted += 1;
@@ -625,11 +626,14 @@ function maxMtimeMs(files) {
   return max;
 }
 
-async function computeClaudeCategoryBreakdown({ from = null, to = null, rootDir = null, projectDir = null } = {}) {
-  const root = rootDir || defaultClaudeProjectsDir();
+async function computeClaudeCategoryBreakdown({
+  from = null, to = null, rootDir = null, projectDir = null,
+  rootDirs = null, includeTimestamp = null, windowKey = "",
+} = {}) {
+  const roots = rootDirs || [rootDir || defaultClaudeProjectsDir()];
   let files = [];
   try {
-    files = listSessionFiles(root);
+    files = roots.flatMap(dir => listSessionFiles(dir));
   } catch (_e) {
     return {
       source: "claude",
@@ -645,7 +649,7 @@ async function computeClaudeCategoryBreakdown({ from = null, to = null, rootDir 
     };
   }
 
-  const cacheKey = `${CACHE_SCHEMA_VERSION}|${root}|${from || ""}|${to || ""}|${files.length}|${maxMtimeMs(files)}`;
+  const cacheKey = `${CACHE_SCHEMA_VERSION}|${JSON.stringify(roots)}|${windowKey}|${from || ""}|${to || ""}|${files.length}|${maxMtimeMs(files)}`;
   const cached = CACHE.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
     return cached.value;
@@ -656,7 +660,7 @@ async function computeClaudeCategoryBreakdown({ from = null, to = null, rootDir 
     return onDisk;
   }
 
-  const { fromIso, toIso } = dayKeyToIsoBounds(from, to);
+  const { fromIso, toIso } = includeTimestamp ? {} : dayKeyToIsoBounds(from, to);
   const breakdown = emptyCategoryMap();
   const seenHashes = new Set();
   let messageCount = 0;
@@ -688,7 +692,7 @@ async function computeClaudeCategoryBreakdown({ from = null, to = null, rootDir 
       if (idx >= files.length) return;
       const counted = await categorizeSessionFile(
         files[idx],
-        { fromIso, toIso, seenHashes },
+        { fromIso, toIso, seenHashes, includeTimestamp },
         breakdown,
         toolLedger,
         skillLedger,
@@ -1268,11 +1272,9 @@ async function computeClaudeGroundTruthBuckets({ rootDir = null, rootDirs = null
       const totals = readClaudeUsageTotals(usage);
       if (!totals || !hasNonZeroClaudeUsage(usage)) continue;
 
-      const hash = claudeMessageDedupKey(obj);
-      if (hash) {
-        if (seenHashes.has(hash)) continue;
-        seenHashes.add(hash);
-      }
+      const keys = claudeMessageDedupKeys(obj);
+      if (claudeMessageAlreadySeen(seenHashes, keys)) continue;
+      rememberClaudeMessage(seenHashes, keys);
 
       const model = (obj?.message?.model || obj?.model || "unknown").trim() || "unknown";
       const ts = typeof obj?.timestamp === "string" ? obj.timestamp : null;

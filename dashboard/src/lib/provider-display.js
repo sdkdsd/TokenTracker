@@ -11,6 +11,10 @@ const SPECIAL_PROVIDER_NAMES = {
   muse: "Muse Code",
   pidots: "Pi · Dots",
   lmstudio: "LM Studio",
+  mlx: "MLX-LM",
+  ollama: "Ollama",
+  workbuddy: "WorkBuddy",
+  workbuddyai: "WorkBuddy AI",
   opensquilla: "OpenSquilla",
   unsloth: "Unsloth Studio",
 };
@@ -20,9 +24,13 @@ const SPECIAL_PROVIDER_COPY_KEYS = {
   dsh: "provider.display.deepseek_harness",
   omp: "provider.display.omp",
   pi: "provider.display.pi",
+  freepi: "provider.display.free_pi",
   omo: "provider.display.omo",
   minimaxcode: "provider.display.minimax_code",
   commandcode: "provider.display.command_code",
+  openkodo: "provider.display.openkodo",
+  deepai: "provider.display.deepai",
+  doubao: "provider.display.doubao",
   trae: "provider.display.trae",
   traecn: "provider.display.trae_work_cn",
   traeworkcn: "provider.display.trae_work_cn",
@@ -62,6 +70,13 @@ function formatRoutedProvider(suffix) {
 export function formatProviderDisplayName(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
+
+  // A split profile ("claude@work", see src/lib/profile-source.js) reads as
+  // "Claude · work": the provider name, then the profile as the user named it.
+  const at = raw.indexOf("@");
+  if (at > 0 && at < raw.length - 1) {
+    return `${formatProviderDisplayName(raw.slice(0, at))} · ${raw.slice(at + 1)}`;
+  }
 
   const normalized = normalizedProviderKey(raw);
   if (normalized === "primeagent") return "Prime Agent";

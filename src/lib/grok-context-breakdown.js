@@ -104,13 +104,14 @@ function dayKeyFromIso(iso, timeZoneContext) {
     }
   }
   if (Number.isFinite(offsetMinutes)) {
-    const shifted = new Date(dt.getTime() - Number(offsetMinutes) * 60_000);
+    const shifted = new Date(dt.getTime() + Number(offsetMinutes) * 60_000);
     return `${String(shifted.getUTCFullYear()).padStart(4, "0")}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
   }
   return iso.slice(0, 10);
 }
 
 function isIsoInRange(iso, { from, to, timeZoneContext } = {}) {
+  if (timeZoneContext?.inWindow && !timeZoneContext.inWindow({ hour_start: iso })) return false;
   if (!from && !to) return true;
   const day = dayKeyFromIso(iso, timeZoneContext);
   if (!day) return false;
@@ -306,6 +307,7 @@ function fileParseCacheKey(updatesPath, { from, to, timeZoneContext } = {}, stat
     updatesPath,
     from || "",
     to || "",
+    timeZoneContext?.windowKey || "",
     timeZoneContext?.timeZone || "",
     timeZoneContext?.offsetMinutes ?? "",
     Number(stat?.size || 0),
@@ -512,7 +514,7 @@ async function parseGrokUpdatesFile(updatesPath, { from, to, timeZoneContext } =
       }
 
       if (sessionUpdate !== "turn_completed") continue;
-      if (ts && !isIsoInRange(ts, { from, to, timeZoneContext })) {
+      if ((ts || timeZoneContext?.inWindow) && !isIsoInRange(ts, { from, to, timeZoneContext })) {
         turns.delete(promptId);
         continue;
       }
@@ -623,6 +625,7 @@ function buildGrokResultCacheKey({ from, to, top, timeZoneContext, inventorySig 
     from || "",
     to || "",
     top,
+    timeZoneContext?.windowKey || "",
     timeZoneContext?.timeZone || "",
     timeZoneContext?.offsetMinutes ?? "",
     inventorySig || "",

@@ -33,6 +33,17 @@ test("Claude 5.5 SKUs use official rates and Claude thinking is already billed i
   assert.deepEqual(pricing.getModelPricing("k3-256k"), pricing.getModelPricing("k3"));
 });
 
+test("free-pi reasoning is a subset of output and is never billed twice", () => {
+  pricing.resetPricingForTests();
+  const row = { source: "free-pi", model: "claude-sonnet-5", input_tokens: 0,
+    output_tokens: 60, reasoning_output_tokens: 20 };
+  assert.equal(
+    pricing.computeRowCost(row),
+    pricing.computeRowCost({ ...row, reasoning_output_tokens: 0 }),
+  );
+  assert.ok(pricing.computeRowCost(row) > 0);
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 
@@ -303,6 +314,34 @@ test("index: Antigravity Gemini 3.6/3.7/3.8 Flash use published Standard promo r
   const effort = pricing.getModelPricingInfo("gemini-3.8-flash-high", { source: "antigravity" });
   assert.equal(effort.status, "priced");
   assert.equal(effort.input, 0.75);
+  for (const variant of [
+    "gemini-3.8-flash-control",
+    "gemini-3.7-flash-control",
+    "gemini-3.6-flash-control",
+    "gemini-3.7-flash-tiered",
+    "gemini-3.7-flash-tiered-high",
+    "gemini-3.8-flash-minimal",
+  ]) {
+    const info = pricing.getModelPricingInfo(variant, { source: "antigravity" });
+    assert.equal(info.status, "priced", variant);
+    assert.equal(info.input, 0.75, variant);
+    assert.equal(info.output, 3.75, variant);
+    assert.equal(info.cache_read, 0.075, variant);
+  }
+  // Cline gateway namespaces bill at zero even when the Flash suffix is
+  // otherwise unpriced (e.g. -n), while ordinary gemini-3.8-flash-n stays unpriced.
+  for (const gatewayId of [
+    "cline-free/gemini-3.8-flash-n",
+    "cline-pass/gemini-3.8-flash-n",
+    "cline-free/gemini-3.8-flash-control",
+    "cline-pass/google/gemini-3.7-flash-lite",
+  ]) {
+    const info = pricing.getModelPricingInfo(gatewayId, { source: "cline" });
+    assert.equal(info.status, "free", gatewayId);
+    assert.equal(info.source, "curated:cline-gateway", gatewayId);
+    assert.equal(info.input, 0, gatewayId);
+    assert.equal(info.output, 0, gatewayId);
+  }
 });
 
 test("matcher: lookupPricing fuzzy match restores `digit-digit` to `digit.digit` (droid GLM parity)", () => {
@@ -360,24 +399,13 @@ test("matcher: lookupPricing strips a LiteLLM provider prefix for bare queue mod
   assert.equal(r.value.input, 1);
 });
 
-test("matcher: prefix-strip is deterministic across providers (smallest key wins, order-independent)", () => {
-  const curated = { exact: {}, alias: {}, fuzzy: [] };
-  // Two providers expose the same model at different cache rates. JSON
-  // insertion order must NOT decide the winner — the lexicographically
-  // smallest key ("novita/..." < "openrouter/...") always wins.
-  const a = { input: 0.1, output: 0.3, cache_read: 0.01 };
-  const b = { input: 0.1, output: 0.3, cache_read: 0.02 };
-  const r1 = matcher.lookupPricing("mimo-v2-flash", {
-    curated,
-    litellm: { "openrouter/xiaomi/mimo-v2-flash": a, "novita/xiaomimimo/mimo-v2-flash": b },
-  });
-  const r2 = matcher.lookupPricing("mimo-v2-flash", {
-    curated,
-    litellm: { "novita/xiaomimimo/mimo-v2-flash": b, "openrouter/xiaomi/mimo-v2-flash": a },
-  });
-  assert.equal(r1.source, "litellm:prefix-strip");
-  assert.equal(r1.value.cache_read, 0.02, "novita key (smallest) wins");
-  assert.equal(r2.value.cache_read, 0.02, "winner independent of insertion order");
+test("matcher: conflicting provider aliases stay unpriced independent of ordering", () => {
+  const entries = { "zprovider/ambiguous-model": { input: 1 }, "aprovider/ambiguous-model": { input: 2 } };
+  for (const litellm of [entries, Object.fromEntries(Object.entries(entries).reverse())]) {
+    const result = matcher.lookupPricing("ambiguous-model", { curated: { exact: {}, alias: {}, fuzzy: [] }, litellm });
+    assert.equal(result.hit, false);
+    assert.equal(result.source, "ambiguous");
+  }
 });
 
 test("matcher: CURATED alias beats a LiteLLM provider-prefixed bare collision (auto → composer-1)", () => {
@@ -522,6 +550,13 @@ test("matcher: Antigravity Gemini 3.x Flash keeps published names and rates (#10
   // No independent official SKU was published for the -n suffix; do not invent
   // a dedicated rate or a special alias. The raw normalized id is preserved.
   assert.equal(matcher.normalizeAntigravityModel("gemini-3.8-flash-n"), "gemini-3.8-flash-n");
+  // Effort level `minimal` strips cleanly like low/medium/high/xhigh.
+  assert.equal(matcher.normalizeAntigravityModel("gemini-4-hydrogen-minimal"), "gemini-4-hydrogen");
+  assert.equal(matcher.normalizeAntigravityModel("gemini-4-carbon-minimal"), "gemini-4-carbon");
+  assert.equal(matcher.normalizeAntigravityModel("gemini-4-neon-minimal"), "gemini-4-neon");
+  // -free suffix must survive normalization so the free-suffix guard runs.
+  assert.equal(matcher.normalizeAntigravityModel("gpt-oss-120b-free"), "gpt-oss-120b-free");
+  assert.equal(matcher.normalizeAntigravityModel("gemini-gpt-oss-120b-free"), "gpt-oss-120b-free");
   // Confirmed Claude / gpt-oss aliases are unchanged.
   assert.equal(matcher.normalizeAntigravityModel("Gemini 3.5 Pro"), "gemini-2.5-pro");
 });
@@ -890,7 +925,7 @@ test("index: getModelPricing resolves GLM-5.2 from CURATED for ZCode rows", asyn
 test("index: iFlytek MaaS 使用附件中的完整来源级价格表", () => {
   pricing.resetPricingForTests();
   const iFlytekMaasPricing = curatedPricing.source_exact.acode;
-  assert.equal(Object.keys(iFlytekMaasPricing).length, 64);
+  assert.equal(Object.keys(iFlytekMaasPricing).length, 67);
   assert.equal(curatedPricing.source_alias?.acode, undefined);
   for (const [model, value] of Object.entries(iFlytekMaasPricing)) {
     for (const field of ["input", "output", "cache_read", "cache_write"]) {
@@ -911,6 +946,10 @@ test("index: iFlytek MaaS 使用附件中的完整来源级价格表", () => {
     ["spark-x2.5", { input: 0.13, output: 0.5, cache_read: 0.02, cache_write: 0.13 }],
     ["Spark-X2.5", { input: 0.13, output: 0.5, cache_read: 0.02, cache_write: 0.13 }],
     ["spark-x2.5-4b", { input: 0, output: 0, cache_read: 0, cache_write: 0 }],
+    ["spark-x2.6", { input: 0.13, output: 0.5, cache_read: 0.01, cache_write: 0.13 }],
+    ["Spark-X2.6", { input: 0.13, output: 0.5, cache_read: 0.01, cache_write: 0.13 }],
+    ["spark-x2.6-4b", { input: 0, output: 0, cache_read: 0, cache_write: 0 }],
+    ["spark-x2.6-1.7b", { input: 0, output: 0, cache_read: 0, cache_write: 0 }],
   ];
   for (const [model, expected] of cases) {
     assert.deepEqual(pricing.getModelPricing(model, { source: "acode" }), expected);
@@ -927,9 +966,37 @@ test("index: iFlytek MaaS 使用附件中的完整来源级价格表", () => {
     pricing.ZERO_PRICING,
   );
 
+  // Verify Spark-X2.6 billing math & units (cache_read/cache_write included, reasoning not double-billed for acode)
+  const sparkX26Cost = pricing.computeRowCost({
+    source: "acode",
+    model: "spark-x2.6",
+    input_tokens: 1_000_000,
+    output_tokens: 1_000_000,
+    cached_input_tokens: 1_000_000,
+    cache_creation_input_tokens: 1_000_000,
+    reasoning_output_tokens: 500_000,
+  });
+  assert.ok(Math.abs(sparkX26Cost - 0.77) < 1e-12, `expected 0.77 USD, got ${sparkX26Cost}`);
+  for (const freeModel of ["spark-x2.6-4b", "spark-x2.6-1.7b"]) {
+    assert.equal(
+      pricing.computeRowCost({
+        source: "acode",
+        model: freeModel,
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        cached_input_tokens: 1_000_000,
+        cache_creation_input_tokens: 1_000_000,
+      }),
+      0,
+      freeModel,
+    );
+  }
+
   // AStudio source-specific prices must not override public prices for same-named
-  // models from other sources.
+  // models from other sources, and Spark-X2.6 remains acode-scoped.
   assert.deepEqual(pricing.getModelPricing("GLM-5.2"), { input: 1.4, output: 4.4, cache_read: 0.26 });
+  assert.deepEqual(pricing.getModelPricing("spark-x2.6"), pricing.ZERO_PRICING);
+  assert.deepEqual(pricing.getModelPricing("spark-x2.6", { source: "cursor" }), pricing.ZERO_PRICING);
 });
 
 test("index: unresolved AStudio routers stay unpriced without affecting other sources", () => {
@@ -1794,4 +1861,42 @@ test("index: DeepSeek V4.1 Flash (deepseek-v4.1-flash / deepseek-flash) prices a
   assert.equal(pricing.computeRowCost(row("deepseek/deepseek-v4.1-flash", "2026-08-21T01:00:00Z")), 1.806);
   assert.equal(pricing.computeRowCost(row("deepseek/deepseek-v4.1-flash", "2026-08-21T04:00:00Z")), 0.903);
   assert.equal(pricing.computeRowCost(row("deepseek-flash", "2026-08-21T04:00:00Z")), 0.903);
+});
+
+test("computeRowCost bills a router row's backend shares by their own sources (#1078)", () => {
+  pricing.resetPricingForTests();
+  const row = { source: "pi", model: "claude-sonnet-4-5", input_tokens: 60, output_tokens: 20, total_tokens: 80 };
+  const atApiRate = (input, output, total) => pricing.computeRowCost({
+    source: "pi-anthropic", model: row.model, input_tokens: input, output_tokens: output, total_tokens: total,
+  });
+  assert.ok(atApiRate(20, 10, 30) > 0);
+
+  // Two shares, and a remainder with no backend that the row's own source prices.
+  const split = {
+    ...row,
+    backend_usage: [
+      { backend: "anthropic", source: "pi-anthropic", input_tokens: 20, output_tokens: 10, total_tokens: 30 },
+      { backend: "github-copilot", source: "pi-github-copilot", input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    ],
+  };
+  const remainder = pricing.computeRowCost({ ...row, input_tokens: 20, output_tokens: 5, total_tokens: 25 });
+  assert.equal(pricing.computeRowCost(split), atApiRate(20, 10, 30) + remainder);
+  // The totals are the row's and stay untouched.
+  assert.equal(split.total_tokens, 80);
+  assert.equal(split.input_tokens, 60);
+
+  // Fully routed through a subscription: nothing is left to the row's source.
+  const copilotOnly = {
+    ...row,
+    backend_usage: [{ backend: "github-copilot", source: "pi-github-copilot", input_tokens: 60, output_tokens: 20, total_tokens: 80 }],
+  };
+  assert.equal(pricing.computeRowCost(copilotOnly), 0);
+
+  // Claude's own parts are gateway identities, not router shares: the custom
+  // gateway's tokens stay unpriced and the rest is estimated as before.
+  const claude = {
+    source: "claude", model: row.model, input_tokens: 60, output_tokens: 20, total_tokens: 80,
+    backend_usage: [{ backend: "custom", backend_origin: "https://gw.example", input_tokens: 20, output_tokens: 10, total_tokens: 30 }],
+  };
+  assert.equal(pricing.computeRowCost(claude), pricing.computeRowCost({ ...row, source: "claude", input_tokens: 40, output_tokens: 10, total_tokens: 50 }));
 });

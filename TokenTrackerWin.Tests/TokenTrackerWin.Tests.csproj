@@ -18,6 +18,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../TokenTrackerWin/NativeLocalization.cs" Link="NativeLocalization.cs" />
+    <Compile Include="../TokenTrackerWin/TrayStrings.cs" Link="TrayStrings.cs" />
+    <Compile Include="../TokenTrackerWin/WindowBehavior.cs" Link="WindowBehavior.cs" />
     <Compile Include="../TokenTrackerWin/StartupScan.cs" Link="StartupScan.cs" />
     <Compile Include="../TokenTrackerWin/LocalSyncClient.cs" Link="LocalSyncClient.cs" />
     <Compile Include="../TokenTrackerWin/Constants.cs" Link="Constants.cs" />

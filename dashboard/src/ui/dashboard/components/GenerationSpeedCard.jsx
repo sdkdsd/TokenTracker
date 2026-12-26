@@ -42,15 +42,15 @@ function coverage(row) {
   return whole.format(samples) + "/" + whole.format(row.total_requests) + " · " + pct.format(samples / row.total_requests);
 }
 
-export function GenerationSpeedCard({ from, to, device, revision, fleetData = EMPTY }) {
+export function GenerationSpeedCard({ from, to, device, profile, timeWindow, revision, fleetData = EMPTY }) {
   const [source, setSource] = useState("all");
   const [model, setModel] = useState("all");
   const [state, setState] = useState(null);
-  const key = JSON.stringify([from, to, device]);
+  const key = JSON.stringify([from, to, device, profile, timeWindow]);
   useEffect(() => {
     let current = true;
     getGenerationSpeed({
-      from, to, device,
+      from, to, device, profile, timeWindow,
       timeZone: getBrowserTimeZone(),
       tzOffsetMinutes: getBrowserTimeZoneOffsetMinutes(),
     }).then(payload => {
@@ -59,7 +59,7 @@ export function GenerationSpeedCard({ from, to, device, revision, fleetData = EM
       if (current) setState({ key, error: true, rows: EMPTY });
     });
     return () => { current = false; };
-  }, [from, to, device, key, revision]);
+  }, [from, to, device, profile, timeWindow, key, revision]);
 
   const pending = state?.key !== key;
   const timing = pending ? EMPTY : state.rows;

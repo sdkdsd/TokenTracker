@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { copy } from "../../lib/copy";
-import { safeWriteClipboardImage } from "../../lib/safe-browser";
+import { shareCaption } from "./build-share-card-data";
+import { safeWriteClipboard, safeWriteClipboardImage } from "../../lib/safe-browser";
 import {
   captureShareCard,
   downloadBlobAsFile,
@@ -70,11 +71,27 @@ export function ShareModal({ open, onClose, data }: any) {
     setHandleOverride(data?.handle || "");
   }, [open, data?.handle]);
 
-  const cardData = data ? { ...data, handle: handleOverride || data.handle } : data;
+  const cardData = useMemo(() => data ? { ...data, handle: handleOverride.trim() || data.handle } : data,
+    [data, handleOverride]);
+  const captionRef = useRef<HTMLTextAreaElement | null>(null);
+  const caption = open && cardData ? shareCaption(cardData) : "";
+  const canvasPoster = variant === "stats" || variant === "orbit";
+  const [viewport, setViewport] = useState({ width: 1280, height: 900 });
+  useEffect(() => {
+    if (!open) return;
+    const resize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    resize();
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [open]);
 
   // Variant-aware dimensions
   const { width: cardW, height: cardH } = getVariantSize(variant);
-  const previewScale = PREVIEW_MAX_WIDTH / cardW;
+  const previewScale = Math.min(
+    PREVIEW_MAX_WIDTH / cardW,
+    Math.max(140, viewport.width - 88) / cardW,
+    Math.max(200, viewport.height * (viewport.width < 1024 ? 0.55 : 0.92) - 64) / cardH,
+  );
 
   // ESC to close
   useEffect(() => {
@@ -112,8 +129,8 @@ export function ShareModal({ open, onClose, data }: any) {
   }, [busy, ensureCardBlob, push]);
 
   const buildFilename = useCallback(
-    () => `tokentracker-share-${Date.now()}.png`,
-    [],
+    () => `tokentracker-share-${variant}-${Date.now()}.png`,
+    [variant],
   );
 
   const handleDownload = useCallback(async () => {
@@ -144,11 +161,9 @@ export function ShareModal({ open, onClose, data }: any) {
         if (e.target === e.currentTarget) onClose?.();
       }}
     >
-      {/* Hidden render target for html-to-image — variant-sized.
-          Uses clip + opacity to hide visually while keeping the element
-          in-layout so WKWebView actually paints it (off-screen positioning
-          with left:-20000 causes WKWebView to skip rendering). */}
-      <div
+      {/* The older HTML layouts need an unscaled capture node. Canvas layouts
+          export their preview directly, avoiding a second high-resolution surface. */}
+      {!canvasPoster && <div
         aria-hidden
         style={{
           position: "fixed",
@@ -164,16 +179,16 @@ export function ShareModal({ open, onClose, data }: any) {
         }}
       >
         <ShareCard ref={cardRef} data={cardData} variant={variant} />
-      </div>
+      </div>}
 
       <motion.div
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0, y: 12 }}
         transition={{ duration: 0.18, ease: [0.2, 0.8, 0.2, 1] }}
-        className="relative w-full max-w-[1040px] max-h-[92vh] overflow-hidden rounded-2xl border border-oai-gray-200 dark:border-oai-gray-800 bg-white dark:bg-oai-black shadow-oai-lg"
+        className="relative w-full max-w-[1040px] max-h-[92vh] overflow-x-hidden overflow-y-auto rounded-2xl border border-oai-gray-200 dark:border-oai-gray-800 bg-white dark:bg-oai-black shadow-oai-lg"
       >
-        <div className="flex flex-col lg:flex-row max-h-[92vh]">
+        <div className="flex flex-col lg:flex-row lg:max-h-[92vh]">
           {/* Preview column */}
           <div className="flex-1 min-w-0 p-4 sm:p-7 bg-oai-gray-50 dark:bg-oai-gray-950 flex items-center justify-center overflow-auto">
             <div
@@ -202,13 +217,13 @@ export function ShareModal({ open, onClose, data }: any) {
                   transformOrigin: "top left",
                 }}
               >
-                <ShareCard data={cardData} variant={variant} />
+                <ShareCard ref={canvasPoster ? cardRef : undefined} data={cardData} variant={variant} />
               </div>
             </div>
           </div>
 
           {/* Actions column */}
-          <div className="w-full lg:w-[340px] flex-shrink-0 border-t lg:border-t-0 lg:border-l border-oai-gray-200 dark:border-oai-gray-800 p-5 sm:p-6 flex flex-col gap-5 overflow-y-auto">
+          <div className="w-full lg:w-[350px] flex-shrink-0 border-t lg:border-t-0 lg:border-l border-oai-gray-200 dark:border-oai-gray-800 p-5 sm:p-6 flex flex-col gap-5 overflow-y-auto">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h2 className="text-lg font-semibold text-oai-black dark:text-oai-white">
@@ -251,6 +266,8 @@ export function ShareModal({ open, onClose, data }: any) {
                 id="share-handle"
                 type="text"
                 value={handleOverride}
+                disabled={Boolean(busy)}
+                maxLength={64}
                 onChange={(e) => setHandleOverride(e.target.value)}
                 placeholder={copy("share.modal.name_placeholder")}
                 className="w-full px-3 py-2 text-sm rounded-lg border border-oai-gray-200 dark:border-oai-gray-800 bg-white dark:bg-oai-gray-900 text-oai-black dark:text-oai-white placeholder:text-oai-gray-400 dark:placeholder:text-oai-gray-600 focus:outline-none focus:ring-1 focus:ring-inset focus:ring-oai-brand transition-colors"
@@ -264,12 +281,14 @@ export function ShareModal({ open, onClose, data }: any) {
               >
                 {copy("share.modal.style_label")}
               </label>
-              <div className="flex gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 {(SHARE_VARIANTS as { id: string; labelKey?: string }[]).map((v) => (
                   <button
                     key={v.id}
                     type="button"
                     onClick={() => setVariant(v.id)}
+                    aria-pressed={variant === v.id}
+                    disabled={Boolean(busy)}
                     className={[
                       "flex-1 px-3 py-2 text-sm rounded-lg border transition-colors",
                       variant === v.id
@@ -314,6 +333,26 @@ export function ShareModal({ open, onClose, data }: any) {
                 </span>
               </ActionButton>
 
+            </div>
+
+            <div>
+              <textarea
+                ref={captionRef}
+                value={caption}
+                aria-label={copy("share.modal.action.copy_caption")}
+                readOnly
+                rows={3}
+                onFocus={event => event.currentTarget.select()}
+                className="w-full resize-none rounded-lg border border-oai-gray-200 bg-transparent p-2 text-xs leading-5 dark:border-oai-gray-800"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  if (await safeWriteClipboard(caption)) push(copy("usage.analysis.copied"), "success");
+                  else { captionRef.current?.focus(); captionRef.current?.select(); }
+                }}
+                className="mt-1 text-sm font-medium underline underline-offset-4"
+              >{copy("share.modal.action.copy_caption")}</button>
             </div>
 
             <div className="mt-auto pt-4 border-t border-oai-gray-200 dark:border-oai-gray-800">

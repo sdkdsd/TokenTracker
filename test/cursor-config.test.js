@@ -816,7 +816,7 @@ describe("fetchCursorUsageCsv — injectable fetch", () => {
     );
   });
 
-  it("surfaces fetchUrlRaw non-200 as Cursor API returned <status> from <url>", async () => {
+  it("surfaces fetchUrlRaw non-200 as Cursor API returned <status> after redirect", async () => {
     const location = "https://www.cursor.com/api/dashboard/export-usage-events-csv?strategy=tokens";
     await assert.rejects(
       () =>
@@ -829,7 +829,7 @@ describe("fetchCursorUsageCsv — injectable fetch", () => {
             return jsonLikeResponse({ status: 502 });
           },
         }),
-      { message: `Cursor API returned 502 from ${location}` },
+      { message: "Cursor API returned 502 after redirect" },
     );
   });
 

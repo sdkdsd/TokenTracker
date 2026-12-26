@@ -78,6 +78,17 @@ async function cmdServe(argv) {
     }
   }
   const url = `http://${HOST}:${server.address().port}`;
+  const trackerDir = path.dirname(resolveQueuePath());
+  if (require("../lib/local-models").readLocalModels(trackerDir).ollama) {
+    const { createOllamaProxyServer, resolveOllamaLedgerPath, DEFAULT_LISTEN_PORT } = require("../lib/ollama-proxy");
+    const proxy = createOllamaProxyServer({
+      ledgerPath: resolveOllamaLedgerPath(trackerDir),
+      onError: () => console.warn("Could not record local Ollama usage"),
+    });
+    proxy.on("error", () => console.warn("Ollama tracking unavailable. Check ports 11434 and 11435."));
+    proxy.listen(DEFAULT_LISTEN_PORT, HOST);
+    server.once("close", () => proxy.close());
+  }
   console.log(`TokenTracker Windows Local ${url}`);
   // The bundled price list is usable before the cache has been read.
   const online = process.env.TOKENTRACKER_REFRESH_PRICING === "1";

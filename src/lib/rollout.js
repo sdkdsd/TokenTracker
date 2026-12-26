@@ -1,3 +1,5 @@
+const { baseSource } = require("./profile-source");
+const { COST_TOKEN_FIELDS, mergeCostCoverage, eventCostCoverage } = require("./cost-provenance");
 const { preserveLegacyClaudeGroups, preserveLegacyClaudePrefix, createBackendResolver, mergeBackendUsage, claudeLines } = require("./claude-backend");
 const { claudeUserIdentity, collectClaudeForkAliases } = require("./claude-user-identity");
 const fs = require("node:fs/promises");
@@ -11,6 +13,7 @@ const crypto = require("node:crypto");
 const { ensureDir, writeJson, chmod600IfPossible } = require("./fs");
 const { physicalJsonlRecords } = require("./jsonl-lines");
 const { readSqliteJsonRows, readSqliteJsonRowsAsync } = require("./sqlite-reader");
+const { findAntigravityProtoFields, extractAntigravityGenInfo, antigravityGenerationIdentity } = require("./antigravity-usage");
 const wsl = require("./wsl-probe");
 const { resolveInstallPaths } = require("./install-resolver");
 const { expandHome } = require("./scan-roots");
@@ -51,8 +54,14 @@ const {
   devinUsageSql,
   buildDevinUsageEvents,
 } = require("./devin-usage");
-const { USD_TICKS_PER_USD, normalizeGrokUsage } = require("./grok-usage");
+const { USD_TICKS_PER_USD, normalizeGrokUsage, readGrokReportedCost } = require("./grok-usage");
 const { resolveTraeDbPaths, readTraeUsageRows } = require("./trae-db");
+const {
+  scanDoubaoIdbStore,
+  resolveDoubaoIdbStoreDiscovery,
+  resolveDoubaoIdbStoreDirs,
+  usageSignature: doubaoUsageSignature,
+} = require("./doubao-idb");
 const { normalizeTraeUsage, normalizeTraeModel, traeTimestamp } = require("./trae-usage");
 
 const DEFAULT_SOURCE = "codex";
@@ -207,7 +216,7 @@ function isCompressedRolloutPath(filePath) {
   return isCompressedRolloutFileName(path.basename(filePath));
 }
 
-async function readCodexRolloutSnapshot(filePath, { maxOutputBytes = CODEX_ROLLOUT_TEXT_MAX_BYTES } = {}) {
+async function readCodexRolloutSnapshot(filePath, { maxOutputBytes = CODEX_ROLLOUT_TEXT_MAX_BYTES, contentHasher = null } = {}) {
   const handle = await fs.open(filePath, "r").catch(() => null);
   if (!handle) return null;
   try {
@@ -219,6 +228,7 @@ async function readCodexRolloutSnapshot(filePath, { maxOutputBytes = CODEX_ROLLO
     let data;
     try {
       data = await handle.readFile();
+      contentHasher?.update(data);
     } catch (_error) {
       // Transient mount/IO failures (e.g. WSL ESTALE) must not abort the rest
       // of sync; treat like a missing archive and keep the prior cursor.
@@ -264,26 +274,177 @@ function directoryInventoryStatKey(st) {
   ].join(":");
 }
 
-// Collect rollout-*.jsonl at ANY depth under dir. listRolloutFiles requires the
-// strict YYYY/MM/DD/ nesting Codex itself writes, but Codex-Manager archives
-// sessions FLAT into ~/.codex/archived_sessions/ (issue #187), so the strict
-// scanner misses them. This recursive variant handles both flat and nested
-// layouts; safe because the codex event dedup keys on sessionUUID + timestamp,
-// so an archived copy of an already-counted session re-reads as a no-op.
-async function listRolloutFilesDeep(dir) {
+function isValidInventorySubdirName(name) {
+  if (typeof name !== "string" || name.length === 0) return false;
+  if (name === "." || name === "..") return false;
+  if (name.includes("/") || name.includes("\\")) return false;
+  return name === path.basename(name);
+}
+
+function sameStringArray(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isArchivedRolloutPath(filePath) {
+  if (typeof filePath !== "string") return false;
+  return /(?:^|[\\/])archived_sessions[\\/]/.test(filePath);
+}
+
+// Collect rollout-*.jsonl(.zst/.zstd) at ANY depth under dir. listRolloutFiles
+// requires the strict YYYY/MM/DD/ nesting Codex itself writes, but Codex-Manager
+// and Codex Desktop archive sessions FLAT into ~/.codex/archived_sessions/
+// (issues #187, #1336), so the strict scanner misses them. This recursive
+// variant handles both flat and nested layouts, and optionally caches per-dir
+// inventory keyed on directoryInventoryStatKey(st) so unchanged archive trees
+// require 0 readdir() calls across routine background syncs.
+async function listRolloutFilesDeep(dir, options = {}) {
   const out = [];
-  async function walk(d) {
-    const entries = await safeReadDir(d);
-    for (const e of entries) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) {
-        await walk(p);
-      } else if (e.isFile() && isRolloutFileName(e.name)) {
-        out.push(p);
+  const dirInventoryCache =
+    options?.dirInventoryCache &&
+    typeof options.dirInventoryCache === "object" &&
+    !Array.isArray(options.dirInventoryCache)
+      ? options.dirInventoryCache
+      : null;
+  const bypassCache = Boolean(options?.bypassCache);
+  const stats = options?.stats && typeof options.stats === "object" ? options.stats : null;
+
+  if (!dirInventoryCache) {
+    async function walk(d) {
+      const entries = await safeReadDir(d);
+      for (const e of entries) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) {
+          await walk(p);
+        } else if (e.isFile() && isRolloutFileName(e.name)) {
+          out.push(p);
+        }
       }
     }
+    await walk(dir);
+    out.sort((a, b) => a.localeCompare(b));
+    return out;
   }
-  await walk(dir);
+
+  let cacheDirty = false;
+  if (
+    dirInventoryCache.version !== 1 ||
+    !dirInventoryCache.dirs ||
+    typeof dirInventoryCache.dirs !== "object" ||
+    Array.isArray(dirInventoryCache.dirs)
+  ) {
+    dirInventoryCache.version = 1;
+    dirInventoryCache.dirs = {};
+    cacheDirty = true;
+  }
+  const cacheDirs = dirInventoryCache.dirs;
+  const rawDir = String(dir || "");
+  const rootDir =
+    rawDir.length > 1 && !/^[a-zA-Z]:[\\/]$/.test(rawDir)
+      ? rawDir.replace(/[\\/]+$/, "") || rawDir
+      : rawDir;
+  const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
+  const visitedDirs = new Set();
+
+  async function walkCached(d) {
+    const st = await fs.stat(d).catch(() => null);
+    if (!st || !st.isDirectory()) return;
+    visitedDirs.add(d);
+
+    const statKey = directoryInventoryStatKey(st);
+    const cached = Object.prototype.hasOwnProperty.call(cacheDirs, d) ? cacheDirs[d] : null;
+    const cacheValid = Boolean(
+      !bypassCache &&
+      cached &&
+      typeof cached === "object" &&
+      !Array.isArray(cached) &&
+      cached.statKey === statKey &&
+      Array.isArray(cached.files) &&
+      cached.files.every(isRolloutFileName) &&
+      Array.isArray(cached.subdirs) &&
+      cached.subdirs.every(isValidInventorySubdirName),
+    );
+
+    let files;
+    let subdirs;
+    if (cacheValid) {
+      if (stats) stats.dirInventoryCacheHits = Number(stats.dirInventoryCacheHits || 0) + 1;
+      files = cached.files;
+      subdirs = cached.subdirs;
+    } else {
+      if (stats) stats.dirInventoryCacheMisses = Number(stats.dirInventoryCacheMisses || 0) + 1;
+      let entries;
+      try {
+        entries = await fs.readdir(d, { withFileTypes: true });
+      } catch (_error) {
+        // Unreadable or concurrently removed directory: avoid caching an empty
+        // inventory for a directory whose contents could not be listed.
+        if (!(await fs.stat(d).catch(() => null))) {
+          visitedDirs.delete(d);
+        }
+        return;
+      }
+      files = [];
+      subdirs = [];
+      for (const e of entries) {
+        if (e.isDirectory()) {
+          if (isValidInventorySubdirName(e.name)) subdirs.push(e.name);
+        } else if (e.isFile() && isRolloutFileName(e.name)) {
+          files.push(e.name);
+        }
+      }
+      files.sort((a, b) => a.localeCompare(b));
+      subdirs.sort((a, b) => a.localeCompare(b));
+      const unchanged = Boolean(
+        cached &&
+        typeof cached === "object" &&
+        !Array.isArray(cached) &&
+        cached.statKey === statKey &&
+        sameStringArray(cached.files, files) &&
+        sameStringArray(cached.subdirs, subdirs),
+      );
+      if (!unchanged) {
+        cacheDirs[d] = {
+          statKey,
+          files,
+          subdirs,
+          updatedAt: new Date().toISOString(),
+        };
+        cacheDirty = true;
+      }
+    }
+
+    for (const fileName of files) {
+      out.push(path.join(d, fileName));
+    }
+    if (subdirs.length > 0) {
+      await mapConcurrent(
+        subdirs,
+        FILE_METADATA_CONCURRENCY,
+        (subdirName) => walkCached(path.join(d, subdirName)),
+      );
+    }
+  }
+
+  await walkCached(rootDir);
+
+  for (const cachedDir of Object.keys(cacheDirs)) {
+    if (
+      (cachedDir === rootDir || cachedDir.startsWith(rootPrefix)) &&
+      !visitedDirs.has(cachedDir)
+    ) {
+      delete cacheDirs[cachedDir];
+      cacheDirty = true;
+    }
+  }
+
+  if (stats && cacheDirty) {
+    stats.dirInventoryCacheDirty = true;
+  }
+
   out.sort((a, b) => a.localeCompare(b));
   return out;
 }
@@ -304,7 +465,7 @@ async function listGeminiSessionFiles(tmpDir) {
     const chats = await safeReadDir(chatsDir);
     for (const entry of chats) {
       if (!entry.isFile()) continue;
-      if (!entry.name.startsWith("session-") || !entry.name.endsWith(".json")) continue;
+      if (!entry.name.startsWith("session-") || (!entry.name.endsWith(".json") && !entry.name.endsWith(".jsonl"))) continue;
       out.push(path.join(chatsDir, entry.name));
     }
   }
@@ -351,7 +512,7 @@ async function parseRolloutIncremental({
   const projectFreshnessNowMs = Date.now();
   const touchedBuckets = new Set();
   const defaultSource = normalizeSourceInput(source) || DEFAULT_SOURCE;
-  preserveCodexModelBuckets(hourlyState, touchedBuckets);
+  await preserveCodexModelBuckets(hourlyState, touchedBuckets, queuePath);
   const syncDiagnostics = diagnostics && typeof diagnostics === "object" ? diagnostics : null;
 
   if (!cursors.files || typeof cursors.files !== "object") {
@@ -500,6 +661,7 @@ async function parseRolloutIncremental({
   };
   const needsHistoricalRolloutDedup = ({
     filePath,
+    fileSource,
     prev,
     sameInode,
     truncated,
@@ -529,6 +691,13 @@ async function parseRolloutIncremental({
     // Steady state: one path, already read past, not rotated. Everything after
     // our own offset is genuinely new, so skip the persisted-set construction.
     if (sameInode && !truncated && startOffset > 0) return false;
+    // A newly discovered file under archived_sessions/ (or any unseen Codex
+    // path backed by the day-sharded v2 event store) may have been moved from a
+    // sessions/YYYY/MM/DD/ shard not loaded into cursors.files in this run
+    // (issue #1336). Always consult persisted event dedup so only unseen turns
+    // are counted.
+    if (isArchivedRolloutPath(filePath)) return true;
+    if (!prev && fileSource === DEFAULT_SOURCE && externalCodexEventStore) return true;
     if (prev?.lastTotal) return true;
     return false;
   };
@@ -661,6 +830,7 @@ async function parseRolloutIncremental({
       ? (compressedSnapshotRescan
           || needsHistoricalRolloutDedup({
           filePath,
+          fileSource,
           prev,
           sameInode,
           truncated,
@@ -1059,6 +1229,7 @@ async function parseClaudeIncremental({
   onProgress,
   source,
   publicRepoResolver,
+  recoverSkippedSdkUsage = false,
 }) {
   await ensureDir(path.dirname(queuePath));
   let filesProcessed = 0;
@@ -1083,9 +1254,32 @@ async function parseClaudeIncremental({
   // (e.g. subagent file created after main session was already parsed).
   const prevHashes = Array.isArray(cursors.claudeHashes) ? cursors.claudeHashes : [];
   const seenMessageHashes = new Set(prevHashes);
+  // Also index bare message.id values so a persisted `msgId:requestId` matches a
+  // later `sdk-cli` copy that only carries message.id (#1167).
+  for (const hash of prevHashes) {
+    const bare = claudeBareMessageId(hash);
+    if (bare) seenMessageHashes.add(bare);
+  }
   const defaultSource = normalizeSourceInput(source) || "claude";
+  const omoResponseIds = new Set(cursors.omo?.claudeResponseIds || []);
+  const hasPendingSdkRecovery = recoverSkippedSdkUsage && files.some((entry) => {
+    const filePath = typeof entry === "string" ? entry : entry?.path;
+    const fileSource = typeof entry === "string"
+      ? defaultSource
+      : normalizeSourceInput(entry?.source) || defaultSource;
+    const cursor = cursors.files?.[filePath];
+    return fileSource === "claude" && cursor?.offset > 0 &&
+      !cursor.duplicateOf && cursor.claudeSdkRecoveryDone !== true;
+  });
+  // Only repair windows whose old usage is provably absent. An older client
+  // may have counted SDK records before #788 and already evicted their IDs.
+  // Do not add guessed deltas to windows that contain accounting history.
+  const occupiedSdkWindows = hasPendingSdkRecovery
+    ? await readOccupiedClaudeSdkWindows([queuePath, projectQueuePath], hourlyState, projectState)
+    : null;
+  let sdkRecoveryDeferred = 0;
   preserveLegacyClaudeGroups(files.filter((entry) =>
-    (typeof entry === "string" ? defaultSource : normalizeSourceInput(entry?.source) || defaultSource) === "claude"
+    baseSource(typeof entry === "string" ? defaultSource : normalizeSourceInput(entry?.source) || defaultSource) === "claude"
   ).map((entry) => typeof entry === "string" ? entry : entry?.path), path.dirname(queuePath));
   // Resolve all changed-file lineage before counting: fork files may sort first.
   const forkTimes = new Map();
@@ -1155,8 +1349,10 @@ async function parseClaudeIncremental({
     const prevOffset = sameInode ? prev.offset || 0 : 0;
     const truncated = sameInode && prevOffset > st.size;
     const startOffset = sameInode && !truncated ? prevOffset : 0;
+    const recoverSdkPrefix = occupiedSdkWindows && startOffset > 0 &&
+      fileSource === "claude" && !prev.duplicateOf && prev.claudeSdkRecoveryDone !== true;
 
-    if (fileSource === "claude") preserveLegacyClaudePrefix(filePath, path.dirname(queuePath), startOffset);
+    if (baseSource(fileSource) === "claude") preserveLegacyClaudePrefix(filePath, path.dirname(queuePath), startOffset);
     let fileId = null;
     if (seenFileIds) {
       const cachedFileId =
@@ -1237,7 +1433,7 @@ async function parseClaudeIncremental({
     const projectSettled =
       !projectEnabled || (idle && projectKnownAbsent) || projectContextFresh;
 
-    if (idle && projectSettled) {
+    if (idle && projectSettled && !recoverSdkPrefix) {
       if (cb) {
         cb({
           index: idx + 1,
@@ -1268,9 +1464,15 @@ async function parseClaudeIncremental({
           publicRepoResolver,
           projectState,
         });
-        projectRef = projectContext?.projectRef || null;
-        projectKey = projectContext?.projectKey || null;
-        nextProjectFileContext = buildProjectFileContext(projectContext);
+        if (projectContext?.configError) {
+          // Inconclusive lookup: keep the last verified attribution and mark
+          // the cached context retryable (#1242).
+          nextProjectFileContext = buildProjectFileContext(projectContext);
+        } else {
+          projectRef = projectContext?.projectRef || null;
+          projectKey = projectContext?.projectKey || null;
+          nextProjectFileContext = buildProjectFileContext(projectContext);
+        }
       } else {
         projectRef = null;
         projectKey = null;
@@ -1291,7 +1493,9 @@ async function parseClaudeIncremental({
       projectKey,
       seenMessageHashes,
       forkAliases,
-      backendResolver: fileSource === "claude" ? createBackendResolver(filePath, path.dirname(queuePath)) : null,
+      backendResolver: baseSource(fileSource) === "claude" ? createBackendResolver(filePath, path.dirname(queuePath)) : null,
+      omoResponseIds,
+      occupiedSdkWindows: recoverSdkPrefix ? occupiedSdkWindows : null,
     });
 
     cursors.files[key] = {
@@ -1299,6 +1503,8 @@ async function parseClaudeIncremental({
       offset: result.endOffset,
       claudeForkIndexed: true,
       updatedAt: new Date().toISOString(),
+      ...(recoverSdkPrefix || startOffset === 0 || prev?.claudeSdkRecoveryDone
+        ? { claudeSdkRecoveryDone: true } : {}),
       ...(fileId ? { fileId, fileIdSize: st.size } : {}),
       ...(projectEnabled
         ? {
@@ -1312,6 +1518,7 @@ async function parseClaudeIncremental({
 
     filesProcessed += 1;
     eventsAggregated += result.eventsAggregated;
+    sdkRecoveryDeferred += result.sdkRecoveryDeferred || 0;
 
     if (cb) {
       cb({
@@ -1341,7 +1548,36 @@ async function parseClaudeIncremental({
   cursors.claudeHashes =
     allHashes.length > 100_000 ? allHashes.slice(allHashes.length - 100_000) : allHashes;
 
-  return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
+  return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued, sdkRecoveryDeferred };
+}
+
+async function readOccupiedClaudeSdkWindows(queuePaths, hourlyState, projectState) {
+  const occupied = new Set();
+  const remember = (source, hour, tokens) => {
+    if (["claude", "claude-mem", "omo"].includes(source) && hour && Number(tokens) > 0) occupied.add(hour);
+  };
+  for (const [key, bucket] of Object.entries(hourlyState.buckets)) {
+    const { source, hourStart } = parseBucketKey(key);
+    remember(source, hourStart, bucket?.totals?.total_tokens);
+  }
+  for (const bucket of Object.values(projectState?.buckets || {})) {
+    remember(bucket?.source, bucket?.hour_start, bucket?.totals?.total_tokens);
+  }
+  for (const queuePath of queuePaths) {
+    if (!queuePath) continue;
+    try {
+      const input = fssync.createReadStream(queuePath);
+      for await (const line of readline.createInterface({ input, crlfDelay: Infinity })) {
+        if (!line.trim()) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { return null; }
+        remember(row?.source, row?.hour_start, row?.total_tokens);
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") return null;
+    }
+  }
+  return occupied;
 }
 
 async function parseGeminiIncremental({
@@ -1562,11 +1798,22 @@ async function parseOpencodeIncremental({
     const inode = st.ino || 0;
     const size = Number.isFinite(st.size) ? st.size : 0;
     const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0;
+    const ctimeMs = Number.isFinite(st.ctimeMs) ? st.ctimeMs : 0;
+    const nlink = Number.isFinite(st.nlink) ? st.nlink : 0;
+    // OpenCode message files are small JSON snapshots. Hash the bytes even
+    // when stat metadata matches because Linux can reuse an inode and preserve
+    // size, mtime, ctime and nlink across a rewrite.
+    const raw = await fs.readFile(filePath).catch(() => null);
+    if (raw === null) continue;
+    const contentHash = crypto.createHash("sha256").update(raw).digest("hex");
     const unchanged =
       prev &&
       prev.inode === inode &&
       prev.size === size &&
       prev.mtimeMs === mtimeMs &&
+      prev.ctimeMs === ctimeMs &&
+      prev.nlink === nlink &&
+      prev.contentHash === contentHash &&
       prev.opencodeForkRepairVersion === 1;
     if (unchanged) {
       filesProcessed += 1;
@@ -1602,6 +1849,7 @@ async function parseOpencodeIncremental({
 
     const result = await parseOpencodeMessageFile({
       filePath,
+      raw,
       messageIndex,
       fingerprintIndex,
       fallbackTotals,
@@ -1619,6 +1867,9 @@ async function parseOpencodeIncremental({
       inode,
       size,
       mtimeMs,
+      ctimeMs,
+      nlink,
+      contentHash,
       lastTotals: result.lastTotals,
       messageKey: result.messageKey || null,
       opencodeForkRepairVersion: 1,
@@ -3140,27 +3391,32 @@ async function parseClaudeFile({
   seenMessageHashes,
   forkAliases,
   backendResolver,
+  omoResponseIds,
+  occupiedSdkWindows,
 }) {
   const st = fileStat || (await fs.stat(filePath).catch(() => null));
   if (!st || !st.isFile()) return { endOffset: startOffset, eventsAggregated: 0 };
 
   const endOffset = st.size;
-  if (startOffset >= endOffset) return { endOffset, eventsAggregated: 0 };
+  if (startOffset >= endOffset && !occupiedSdkWindows) return { endOffset, eventsAggregated: 0 };
 
   let eventsAggregated = 0;
+  let sdkRecoveryDeferred = 0;
   // Separator-agnostic: WSL installs are scanned over \\wsl$ UNC paths where
   // path.join produces backslashes, and a forward-slash-only check would
   // misclassify subagent transcripts as main sessions (#307).
   const isMainSession = !/[\\/]subagents[\\/]/.test(filePath);
   let byteOffset = startOffset;
-  for await (const { line, start: lineStart, end } of claudeLines(filePath, startOffset, endOffset)) {
-    byteOffset = end;
+  const readOffset = occupiedSdkWindows ? 0 : startOffset;
+  for await (const { line, start: lineStart, end } of claudeLines(filePath, readOffset, endOffset)) {
+    byteOffset = Math.max(byteOffset, end);
+    const historical = lineStart < startOffset;
     if (!line) continue;
 
     // Count user-typed messages as conversations (main sessions only).
     // Exclude tool_result messages — those are auto-generated by tool calls,
     // not manually typed by the user. Only count messages with a "text" block.
-    if (isMainSession && line.includes('"type":"user"')) {
+    if (!historical && isMainSession && line.includes('"type":"user"')) {
       let userObj;
       try {
         userObj = JSON.parse(line);
@@ -3199,13 +3455,15 @@ async function parseClaudeFile({
       continue;
     }
 
-    if (isOmOClaudeSdkMirror(obj)) continue;
+    const responseId = normalizeModelInput(obj?.message?.id);
+    if (responseId && omoResponseIds?.has(responseId)) continue;
+    if (historical && !wasSkippedByClaudeSdkFilter(obj)) continue;
 
     const usage = obj?.message?.usage || obj?.usage;
     if (!usage || typeof usage !== "object") continue;
 
-    const dedupHash = seenMessageHashes ? claudeMessageDedupKey(obj) : null;
-    if (dedupHash && seenMessageHashes.has(dedupHash)) continue;
+    const dedupKeys = seenMessageHashes ? claudeMessageDedupKeys(obj) : [];
+    if (dedupKeys.some((key) => seenMessageHashes.has(key))) continue;
 
     const model = normalizeModelInput(obj?.message?.model || obj?.model) || DEFAULT_MODEL;
     const tokenTimestamp = typeof obj?.timestamp === "string" ? obj.timestamp : null;
@@ -3214,13 +3472,18 @@ async function parseClaudeFile({
     const delta = normalizeClaudeUsage(usage);
     if (!delta || isAllZeroUsage(delta)) continue;
 
-    if (dedupHash) seenMessageHashes.add(dedupHash);
+    const bucketStart = toUtcHalfHourStart(tokenTimestamp);
+    if (!bucketStart) continue;
+    if (historical && (!responseId || Date.parse(tokenTimestamp) < CLAUDE_SDK_FILTER_RELEASE_MS ||
+        occupiedSdkWindows.has(bucketStart))) {
+      sdkRecoveryDeferred += 1;
+      continue;
+    }
+
+    for (const key of dedupKeys) seenMessageHashes.add(key);
     delta.conversation_count = 0;
     const backend = backendResolver?.(obj, lineStart, byteOffset);
     if (backend) delta.backend_usage = [{ ...delta, ...backend }];
-
-    const bucketStart = toUtcHalfHourStart(tokenTimestamp);
-    if (!bucketStart) continue;
 
     const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
     addTotals(bucket.totals, delta);
@@ -3239,7 +3502,46 @@ async function parseClaudeFile({
     eventsAggregated += 1;
   }
 
-  return { endOffset: byteOffset, eventsAggregated };
+  return { endOffset: byteOffset, eventsAggregated, sdkRecoveryDeferred };
+}
+
+function parseGeminiSessionMessages(raw, filePath) {
+  if (typeof filePath === "string" && filePath.endsWith(".jsonl")) {
+    const messages = [];
+    const seenTokensById = new Map();
+    const lines = raw.split(/\r?\n/);
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx].trim();
+      if (!line) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch (_e) {
+        continue;
+      }
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+      if (lineIdx === 0 && !obj.type && typeof obj.sessionId === "string") continue;
+      if ("$set" in obj && !obj.type) continue;
+      if (typeof obj.id === "string" && obj.id) {
+        const tok = normalizeGeminiTokens(obj.tokens);
+        if (seenTokensById.has(obj.id)) {
+          const prevTok = seenTokensById.get(obj.id);
+          if (!tok || (prevTok && sameGeminiTotals(tok, prevTok))) continue;
+        }
+        seenTokensById.set(obj.id, tok);
+      }
+      messages.push(obj);
+    }
+    return messages;
+  }
+
+  let session;
+  try {
+    session = JSON.parse(raw);
+  } catch (_e) {
+    return null;
+  }
+  return Array.isArray(session?.messages) ? session.messages : [];
 }
 
 async function parseGeminiFile({
@@ -3259,14 +3561,10 @@ async function parseGeminiFile({
   const raw = await fs.readFile(filePath, "utf8").catch(() => "");
   if (!raw.trim()) return { lastIndex: startIndex, lastTotals, lastModel, eventsAggregated: 0 };
 
-  let session;
-  try {
-    session = JSON.parse(raw);
-  } catch (_e) {
+  const messages = parseGeminiSessionMessages(raw, filePath);
+  if (messages === null) {
     return { lastIndex: startIndex, lastTotals, lastModel, eventsAggregated: 0 };
   }
-
-  const messages = Array.isArray(session?.messages) ? session.messages : [];
   if (startIndex >= messages.length) {
     startIndex = -1;
     lastTotals = null;
@@ -3372,6 +3670,7 @@ async function parseGeminiFile({
 
 async function parseOpencodeMessageFile({
   filePath,
+  raw: rawInput = null,
   messageIndex,
   fingerprintIndex,
   fallbackTotals,
@@ -3395,7 +3694,11 @@ async function parseOpencodeMessageFile({
       ? fallbackEntry.lastTotals
       : legacyTotals;
 
-  const raw = await fs.readFile(filePath, "utf8").catch(() => "");
+  const raw = rawInput === null
+    ? await fs.readFile(filePath, "utf8").catch(() => "")
+    : Buffer.isBuffer(rawInput)
+      ? rawInput.toString("utf8")
+      : String(rawInput);
   if (!raw.trim()) {
     return {
       messageKey: fallbackKey,
@@ -3519,6 +3822,30 @@ async function parseOpencodeMessageFile({
   };
 }
 
+// Recover the latest per-model rows for legacy groups that were already split
+// in the queue. A cursor can still contain an older, partial split (#1130).
+async function readLegacyCodexRows(queuePath, legacyGroups) {
+  const groups = new Map();
+  if (!legacyGroups.size) return groups;
+  const stream = fssync.createReadStream(queuePath);
+  try {
+    for await (const { line, terminated } of physicalJsonlRecords(stream)) {
+      if (!line || !terminated) continue;
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row?.kind || row?.source !== DEFAULT_SOURCE || !row.hour_start) continue;
+      const hour = toUtcHalfHourStart(row.hour_start);
+      const group = groupBucketKey(DEFAULT_SOURCE, hour);
+      if (!legacyGroups.has(group) || !Number.isFinite(row.total_tokens)) continue;
+      if (!groups.has(group)) groups.set(group, new Map());
+      groups.get(group).set(normalizeModelInput(row.model) || DEFAULT_MODEL, row);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return groups;
+}
+
 // Codex models are observed per rollout/turn. A busier sibling agent in the
 // same half-hour is not evidence for the model of an unnamed request (#927).
 // Re-emit stored buckets once on upgrade, including idle historical groups:
@@ -3530,7 +3857,7 @@ async function parseOpencodeMessageFile({
 // rows (#1052). Re-emitting that flattened unknown invents an `unknown`
 // sibling (and can zero a stale alignedModel) beside the named rows. Skip
 // re-emit for those flattened legacy groups; clear the marker only.
-function preserveCodexModelBuckets(hourlyState, touchedBuckets) {
+async function preserveCodexModelBuckets(hourlyState, touchedBuckets, queuePath) {
   const upgrading = hourlyState.modelAttributionPolicy?.codex !== "observed";
   const groupQueued =
     hourlyState.groupQueued && typeof hourlyState.groupQueued === "object"
@@ -3565,11 +3892,23 @@ function preserveCodexModelBuckets(hourlyState, touchedBuckets) {
     if (!entry || !entry.named) flattenedLegacyGroups.add(groupKey);
   }
 
+  const queued = await readLegacyCodexRows(queuePath, legacyGroups);
+  const restored = new Set();
+  for (const [group, rows] of queued) {
+    if (Array.from(rows).some(([model, row]) => model !== DEFAULT_MODEL && row.total_tokens > 0)) {
+      restored.add(group);
+    }
+  }
+
   for (const [key, bucket] of Object.entries(hourlyState.buckets || {})) {
     const parsed = parseBucketKey(key);
     if (parsed.source !== DEFAULT_SOURCE || !bucket?.totals) continue;
     const groupKey = groupBucketKey(parsed.source, parsed.hourStart);
     const legacy = legacyGroups.has(groupKey);
+    if (restored.has(groupKey)) {
+      delete hourlyState.buckets[key];
+      continue;
+    }
     if (flattenedLegacyGroups.has(groupKey)) continue;
     if (!upgrading && !legacy) continue;
     bucket.queuedKey = null;
@@ -3577,6 +3916,18 @@ function preserveCodexModelBuckets(hourlyState, touchedBuckets) {
     touchedBuckets.add(key);
   }
   for (const groupKey of legacyGroups) {
+    if (restored.has(groupKey)) {
+      const hour = groupKey.slice(DEFAULT_SOURCE.length + BUCKET_SEPARATOR.length);
+      for (const [model, row] of queued.get(groupKey)) {
+        const bucket = getHourlyBucket(hourlyState, DEFAULT_SOURCE, model, hour);
+        bucket.totals = cloneTotals(row);
+        const key = totalsKey(bucket.totals);
+        if (row.usage_precision) bucket.usage_precision = row.usage_precision;
+        bucket.queuedKey = row.usage_precision ? `${key}|${row.usage_precision}` : key;
+      }
+      delete groupQueued[groupKey];
+      continue;
+    }
     if (flattenedLegacyGroups.has(groupKey)) {
       delete groupQueued[groupKey];
       continue;
@@ -3718,6 +4069,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: zeroTotals.total_tokens,
           billable_total_tokens: zeroTotals.billable_total_tokens,
           total_cost_usd: zeroTotals.total_cost_usd,
+          ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
           conversation_count: zeroTotals.conversation_count,
         }));
       }
@@ -3739,6 +4091,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: totals.total_tokens,
           billable_total_tokens: totals.billable_total_tokens ?? totals.total_tokens,
           total_cost_usd: totals.total_cost_usd || 0,
+          ...(totals.cost_coverage ? { cost_coverage: totals.cost_coverage } : {}),
           usage_precision: usagePrecision || undefined,
           ...prioritySubsetOf(totals),
           ...(totals.backend_usage ? { backend_usage: totals.backend_usage } : {}),
@@ -3773,6 +4126,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
             total_tokens: zeroTotals.total_tokens,
             billable_total_tokens: zeroTotals.billable_total_tokens,
             total_cost_usd: zeroTotals.total_cost_usd,
+            ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
             conversation_count: zeroTotals.conversation_count,
           }),
         );
@@ -3797,6 +4151,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
               total_tokens: zeroTotals.total_tokens,
               billable_total_tokens: zeroTotals.billable_total_tokens,
               total_cost_usd: zeroTotals.total_cost_usd,
+              ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
               conversation_count: zeroTotals.conversation_count,
             }),
           );
@@ -3827,6 +4182,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
             total_tokens: totals.total_tokens,
             billable_total_tokens: totals.billable_total_tokens ?? totals.total_tokens,
             total_cost_usd: totals.total_cost_usd || 0,
+            ...(totals.cost_coverage ? { cost_coverage: totals.cost_coverage } : {}),
             usage_precision: usagePrecision || undefined,
             ...prioritySubsetOf(totals),
             ...(totals.backend_usage ? { backend_usage: totals.backend_usage } : {}),
@@ -3859,6 +4215,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: zeroTotals.total_tokens,
           billable_total_tokens: zeroTotals.billable_total_tokens,
           total_cost_usd: zeroTotals.total_cost_usd,
+          ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
           conversation_count: zeroTotals.conversation_count,
         }),
       );
@@ -3883,6 +4240,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
             total_tokens: zeroTotals.total_tokens,
             billable_total_tokens: zeroTotals.billable_total_tokens,
             total_cost_usd: zeroTotals.total_cost_usd,
+            ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
             conversation_count: zeroTotals.conversation_count,
           }),
         );
@@ -3909,6 +4267,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
         total_tokens: unknownBucket.totals.total_tokens,
         billable_total_tokens: unknownBucket.totals.billable_total_tokens ?? unknownBucket.totals.total_tokens,
         total_cost_usd: unknownBucket.totals.total_cost_usd || 0,
+        ...(unknownBucket.totals.cost_coverage ? { cost_coverage: unknownBucket.totals.cost_coverage } : {}),
         usage_precision: usagePrecision || undefined,
         ...prioritySubsetOf(unknownBucket.totals),
         ...(unknownBucket.totals.backend_usage ? { backend_usage: unknownBucket.totals.backend_usage } : {}),
@@ -3960,6 +4319,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: group.totals.total_tokens,
           billable_total_tokens: group.totals.billable_total_tokens ?? group.totals.total_tokens,
           total_cost_usd: group.totals.total_cost_usd || 0,
+          ...(group.totals.cost_coverage ? { cost_coverage: group.totals.cost_coverage } : {}),
           ...prioritySubsetOf(group.totals),
           ...(group.totals.backend_usage ? { backend_usage: group.totals.backend_usage } : {}),
           conversation_count: group.totals.conversation_count,
@@ -4019,6 +4379,7 @@ async function enqueueTouchedProjectBuckets({
         total_tokens: totals.total_tokens,
         billable_total_tokens: totals.billable_total_tokens ?? totals.total_tokens,
         total_cost_usd: totals.total_cost_usd || 0,
+        ...(totals.cost_coverage ? { cost_coverage: totals.cost_coverage } : {}),
         conversation_count: totals.conversation_count,
       }),
     );
@@ -4205,11 +4566,20 @@ function normalizeProjectState(raw) {
 function normalizeOpencodeState(raw) {
   const state = raw && typeof raw === "object" ? raw : {};
   const messages = state.messages && typeof state.messages === "object" ? state.messages : {};
-  return {
+  const out = {
     messages,
     dbCursor: state.dbCursor && typeof state.dbCursor === "object" ? state.dbCursor : null,
     updatedAt: typeof state.updatedAt === "string" ? state.updatedAt : null,
   };
+  if (state.dbCursors && typeof state.dbCursors === "object" && !Array.isArray(state.dbCursors)) {
+    const dbCursors = {};
+    for (const [key, value] of Object.entries(state.dbCursors)) {
+      if (!key || !value || typeof value !== "object" || Array.isArray(value)) continue;
+      dbCursors[key] = value;
+    }
+    out.dbCursors = dbCursors;
+  }
+  return out;
 }
 
 function normalizeQoderState(raw) {
@@ -4384,6 +4754,7 @@ function recordOpencodeMessage({
   fingerprint,
   attribution,
   dedupedForkCopy = false,
+  sourceUpdatedAt = null,
 }) {
   if (!messageIndex || !messageKey) return;
   const prev = messageIndex[messageKey];
@@ -4393,11 +4764,21 @@ function recordOpencodeMessage({
   const prevAttribution = normalizeOpencodeAttribution(prev?.attribution);
   const nextAttribution = normalizeOpencodeAttribution(attribution) || prevAttribution;
   const prevDeduped = prev?.dedupedForkCopy === true;
+  const prevUpdatedAt =
+    Number.isFinite(Number(prev?.sourceUpdatedAt)) && Number(prev.sourceUpdatedAt) > 0
+      ? Math.floor(Number(prev.sourceUpdatedAt))
+      : null;
+  const incomingUpdatedAt =
+    Number.isFinite(Number(sourceUpdatedAt)) && Number(sourceUpdatedAt) > 0
+      ? Math.floor(Number(sourceUpdatedAt))
+      : null;
+  const nextUpdatedAt = incomingUpdatedAt || prevUpdatedAt;
   if (
     sameGeminiTotals(totals, prevTotals) &&
     prevFingerprint === nextFingerprint &&
     sameOpencodeAttribution(prevAttribution, nextAttribution) &&
-    prevDeduped === Boolean(dedupedForkCopy)
+    prevDeduped === Boolean(dedupedForkCopy) &&
+    prevUpdatedAt === nextUpdatedAt
   ) return;
 
   if (
@@ -4417,6 +4798,7 @@ function recordOpencodeMessage({
   if (nextFingerprint) entry.fingerprint = nextFingerprint;
   if (nextAttribution) entry.attribution = encodeOpencodeAttribution(nextAttribution);
   if (dedupedForkCopy) entry.dedupedForkCopy = true;
+  if (nextUpdatedAt) entry.sourceUpdatedAt = nextUpdatedAt;
   messageIndex[messageKey] = entry;
   if (fingerprintIndex && nextFingerprint && !dedupedForkCopy) {
     if (!fingerprintIndex.has(nextFingerprint)) {
@@ -4621,6 +5003,7 @@ function prioritySubsetOf(totals) {
 }
 
 function addTotals(target, delta) {
+  mergeCostCoverage(target, delta);
   mergeBackendUsage(target, delta);
   for (const [field] of SPEED_TIER_SUBSET_FIELDS) {
     const value = Number(delta?.[field]) || 0;
@@ -4640,6 +5023,7 @@ function addTotals(target, delta) {
 }
 
 function subtractTotals(target, totals) {
+  mergeCostCoverage(target, totals, -1);
   for (const [field] of PRIORITY_SUBSET_FIELDS) {
     const current = Number(target[field]) || 0;
     if (current <= 0) continue;
@@ -4693,7 +5077,7 @@ function totalsKey(totals) {
   // tier keep their previously persisted queuedKey and are not re-enqueued.
   const priority = PRIORITY_SUBSET_FIELDS.map(([field]) => Number(totals[field]) || 0);
   const ultrafast = ULTRAFAST_SUBSET_FIELDS.map(([field]) => Number(totals[field]) || 0);
-  let key = base;
+  let key = totals.cost_coverage ? base + "|c:" + JSON.stringify(totals.cost_coverage) : base;
   if (priority.some((value) => value > 0)) key += `|p:${priority.join(",")}`;
   if (ultrafast.some((value) => value > 0)) key += `|u:${ultrafast.join(",")}`;
   return key;
@@ -4832,6 +5216,11 @@ async function resolveProjectMetaForPath(startDir, cache) {
   const visited = [];
   let current = startDir;
   const root = path.parse(startDir).root;
+  let configError = null;
+  const onConfigError = (error) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") configError = error;
+    return null;
+  };
   while (current) {
     if (cache && cache.has(current)) {
       const cached = cache.get(current);
@@ -4840,13 +5229,14 @@ async function resolveProjectMetaForPath(startDir, cache) {
     }
     visited.push(current);
 
-    const configPath = await resolveGitConfigPath(current);
-    if (configPath) {
-      const configStat = await fs.stat(configPath).catch(() => null);
-      const remoteUrl = await readGitRemoteUrl(configPath);
+    const configPath = await resolveGitConfigPath(current, onConfigError);
+    if (configPath || configError) {
+      const configStat = configPath && await fs.stat(configPath).catch(onConfigError);
+      const remoteUrl = configPath && await readGitRemoteUrl(configPath, onConfigError);
       const projectRef = canonicalizeProjectRef(remoteUrl);
       const meta = {
         projectRef: projectRef || null,
+        configError,
         repoRoot: current,
         configPath,
         configMtimeMs:
@@ -4873,6 +5263,10 @@ async function resolveProjectMetaForPath(startDir, cache) {
 
 function addProjectFileContext(contexts, projectContext) {
   if (!Array.isArray(contexts) || !projectContext || typeof projectContext !== "object") return;
+  if (projectContext.configError) {
+    contexts.push(projectContext);
+    return;
+  }
   const configPath =
     typeof projectContext.configPath === "string" && projectContext.configPath
       ? projectContext.configPath
@@ -4900,6 +5294,10 @@ function buildProjectFileContext(projectContexts, checkedAtMs = Date.now()) {
       configSize: Number.isFinite(context.configSize) ? context.configSize : null,
     });
   }
+  if (contexts.some((context) => context?.configError)) {
+    // Inconclusive lookup: never fresh, so the next sync retries.
+    return { retry: true };
+  }
   if (configs.length === 0) return { absent: true, checkedAtMs };
   if (configs.length > 1) return { configs };
   const [config] = configs;
@@ -4919,6 +5317,7 @@ async function isProjectFileContextFresh(projectFileContext, options = {}) {
     options.freshnessCache && typeof options.freshnessCache === "object"
       ? options.freshnessCache
       : null;
+  if (projectFileContext.retry === true) return false;
   if (projectFileContext.absent === true) {
     const checkedAtMs = Number(projectFileContext.checkedAtMs);
     return Number.isFinite(checkedAtMs) && checkedAtMs > 0 && nowMs - checkedAtMs < absentTtlMs;
@@ -5081,17 +5480,31 @@ async function resolveProjectContextForPath({
   publicRepoCache,
   publicRepoResolver,
   projectState,
+  onProjectMeta = (meta) => recordProjectMeta(projectState, meta),
 }) {
   if (!startDir) return null;
   const projectMeta = await resolveProjectMetaForPath(startDir, projectMetaCache);
   if (!projectMeta) return null;
+  // A worktree can still supply a remote through its common config. Without
+  // a readable remote, an access failure is insufficient evidence for a purge.
   const resolver =
     typeof publicRepoResolver === "function" ? publicRepoResolver : defaultPublicRepoResolver;
-  const meta = await resolver({
+  const canResolve = !projectMeta.configError || projectMeta.projectRef;
+  const meta = canResolve && await resolver({
     projectRef: projectMeta.projectRef,
     repoRoot: projectMeta.repoRoot,
     cache: publicRepoCache,
   });
+  if (projectMeta.configError && meta?.status !== "public_verified") {
+    // Keep the config fingerprint so cached contexts stay retryable instead
+    // of being stored as "confirmed absent" (#1242).
+    return {
+      configError: projectMeta.configError,
+      configPath: projectMeta.configPath || null,
+      configMtimeMs: projectMeta.configMtimeMs ?? null,
+      configSize: projectMeta.configSize ?? null,
+    };
+  }
   const repoRootHash = projectMeta.repoRoot ? hashRepoRoot(projectMeta.repoRoot) : null;
   const normalized = {
     ...(meta || {}),
@@ -5103,7 +5516,7 @@ async function resolveProjectContextForPath({
     configMtimeMs: projectMeta.configMtimeMs ?? null,
     configSize: projectMeta.configSize ?? null,
   };
-  recordProjectMeta(projectState, normalized);
+  onProjectMeta(normalized);
   const configFields = {
     configPath: projectMeta.configPath || null,
     configMtimeMs: projectMeta.configMtimeMs ?? null,
@@ -5160,18 +5573,32 @@ async function resolveClaudeFileCwd(filePath) {
   return null;
 }
 
-async function resolveGitConfigPath(rootDir) {
+async function readGitPointerFile(gitPath) {
+  const handle = await fs.open(gitPath, "r");
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) return null;
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function resolveGitConfigPath(rootDir, onError = () => null) {
   const gitPath = path.join(rootDir, ".git");
-  const st = await fs.stat(gitPath).catch(() => null);
+  const st = await fs.stat(gitPath).catch(onError);
   if (!st) return null;
   if (st.isDirectory()) {
     const configPath = path.join(gitPath, "config");
-    const cfg = await fs.stat(configPath).catch(() => null);
+    const cfg = await fs.stat(configPath).catch(onError);
     return cfg && cfg.isFile() ? configPath : null;
   }
   if (st.isFile()) {
-    const content = await fs.readFile(gitPath, "utf8").catch(() => "");
-    const match = content.match(/gitdir:\s*(.+)/i);
+    // Read through the opened handle and re-check the type on that handle, so
+    // the content comes from the same file that was checked (CodeQL
+    // js/file-system-race).
+    const content = await readGitPointerFile(gitPath).catch(onError);
+    const match = content?.match(/gitdir:\s*(.+)/i);
     if (!match) return null;
     let gitDir = match[1].trim();
     if (!gitDir) return null;
@@ -5179,26 +5606,26 @@ async function resolveGitConfigPath(rootDir) {
       gitDir = path.resolve(rootDir, gitDir);
     }
     const configPath = path.join(gitDir, "config");
-    const cfg = await fs.stat(configPath).catch(() => null);
+    const cfg = await fs.stat(configPath).catch(onError);
     if (cfg && cfg.isFile()) return configPath;
 
-    const commonDirRaw = await fs.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "");
-    const commonDirRel = commonDirRaw.trim();
+    const commonDirRaw = await fs.readFile(path.join(gitDir, "commondir"), "utf8").catch(onError);
+    const commonDirRel = commonDirRaw?.trim();
     if (!commonDirRel) return null;
     let commonDir = commonDirRel;
     if (!path.isAbsolute(commonDir)) {
       commonDir = path.resolve(gitDir, commonDir);
     }
     const commonConfigPath = path.join(commonDir, "config");
-    const commonCfg = await fs.stat(commonConfigPath).catch(() => null);
+    const commonCfg = await fs.stat(commonConfigPath).catch(onError);
     return commonCfg && commonCfg.isFile() ? commonConfigPath : null;
   }
   return null;
 }
 
-async function readGitRemoteUrl(configPath) {
-  const raw = await fs.readFile(configPath, "utf8").catch(() => "");
-  if (!raw.trim()) return null;
+async function readGitRemoteUrl(configPath, onError = () => null) {
+  const raw = await fs.readFile(configPath, "utf8").catch(onError);
+  if (!raw?.trim()) return null;
 
   const remotes = new Map();
   let current = null;
@@ -5418,19 +5845,38 @@ function normalizeUsage(u) {
 // backward compatibility for the (msgId, reqId) format already persisted in
 // cursors.claudeHashes (msgId strings don't contain `:`, so the two formats
 // share the same Set without collision).
-// OmO Native routes Anthropic-subscription turns through the Claude Agent SDK,
-// which mirrors the same usage into ~/.claude/projects with entrypoint "sdk-ts"
-// and userType "external". OmO's passive reader already counts those turns
-// under source=omo — skip the mirrored Claude transcript copy (#726).
-function isOmOClaudeSdkMirror(obj) {
+// v1.3.14 introduced #788. Earlier transcript rows could already have been
+// ingested by a build that still counted all Claude Agent SDK hosts.
+const CLAUDE_SDK_FILTER_RELEASE_MS = Date.parse("2026-10-13T13:56:42Z");
+
+function wasSkippedByClaudeSdkFilter(obj) {
   return obj?.entrypoint === "sdk-ts" && obj?.userType === "external";
 }
 
-function claudeMessageDedupKey(obj) {
+function claudeBareMessageId(hash) {
+  if (typeof hash !== "string" || !hash || hash.startsWith("u:")) return null;
+  const colon = hash.indexOf(":");
+  return colon > 0 ? hash.slice(0, colon) : null;
+}
+
+function claudeMessageDedupKeys(obj) {
   const msgId = typeof obj?.message?.id === "string" && obj.message.id ? obj.message.id : null;
-  if (!msgId) return null;
+  if (!msgId) return [];
   const reqId = typeof obj?.requestId === "string" && obj.requestId ? obj.requestId : null;
-  return reqId ? `${msgId}:${reqId}` : msgId;
+  return reqId ? [`${msgId}:${reqId}`, msgId] : [msgId];
+}
+
+function claudeMessageDedupKey(obj) {
+  return claudeMessageDedupKeys(obj)[0] || null;
+}
+
+function claudeMessageAlreadySeen(seen, keys) {
+  return Boolean(seen) && (keys || []).some((key) => seen.has(key));
+}
+
+function rememberClaudeMessage(seen, keys) {
+  if (!seen) return;
+  for (const key of keys || []) seen.add(key);
 }
 
 function normalizeClaudeUsage(u) {
@@ -5620,11 +6066,27 @@ function opencodeDbIncrementalPredicate(alias, watermark) {
   return clauses.length > 0 ? ` AND (${clauses.join(" OR ")})` : "";
 }
 
-function buildV1Sql(watermark = null) {
+// The usage sync needs identity, billing and project metadata only. Project
+// inside SQLite so tool payloads never fill the CLI buffer or the JS heap.
+// OpenCode forks have their own discriminators and still request full rows.
+function opencodeUsageData(column) {
+  const fields = ["id", "sessionID", "tokens", "time", "model", "modelID", "modelId", "providerID", "providerId", "provider"];
+  const pairs = fields.map((key) => `'${key}', json_extract(${column}, '$.${key}')`);
+  return `json_object(${pairs.join(", ")}, 'path', json_object('cwd', json_extract(${column}, '$.path.cwd')))`;
+}
+
+function opencodeDbBeforePredicate(alias, beforeUpdatedAt) {
+  if (!Number.isFinite(beforeUpdatedAt) || beforeUpdatedAt <= 0) return "";
+  const limitMs = Math.ceil(beforeUpdatedAt) + 1;
+  const col = `CAST(${alias}time_updated AS REAL)`;
+  return ` AND ${col} > 0 AND (CASE WHEN ${col} < 1000000000000 THEN ${col} * 1000 ELSE ${col} END) < ${limitMs}`;
+}
+
+function buildV1Sql(watermark = null, usageOnly = false, beforeUpdatedAt = null) {
   return (
-    `SELECT rowid AS row_id, id, session_id, time_updated, data FROM message ` +
-    `WHERE json_extract(data, '$.role') = 'assistant'` +
-    `${opencodeDbIncrementalPredicate("", watermark)} ORDER BY time_created ASC`
+    `SELECT rowid AS row_id, id, session_id, time_updated, ${usageOnly ? opencodeUsageData("data") : "data"} AS data FROM message ` +
+    `WHERE 1${opencodeDbIncrementalPredicate("", watermark)}${opencodeDbBeforePredicate("", beforeUpdatedAt)} ` +
+    `AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant' ORDER BY time_created ASC`
   );
 }
 
@@ -5632,7 +6094,7 @@ function buildV1Sql(watermark = null) {
 // project directory for downstream attribution; when it does not (type B
 // without session_v2, or an exotic fork) the join and directory column are
 // omitted and tokens are counted as-is.
-function buildV2Sql(sessionTable, watermark = null) {
+function buildV2Sql(sessionTable, watermark = null, usageOnly = false, beforeUpdatedAt = null) {
   const joinClause = sessionTable
     ? `LEFT JOIN ${sessionTable} s ON s.id = sm.session_id `
     : "";
@@ -5641,10 +6103,10 @@ function buildV2Sql(sessionTable, watermark = null) {
     : "";
   return (
     `SELECT sm.rowid AS row_id, sm.id AS id, sm.session_id AS session_id, sm.time_updated AS time_updated, ` +
-    `${directorySelect}sm.data AS data ` +
+    `${directorySelect}${usageOnly ? `CASE WHEN json_valid(sm.data) THEN ${opencodeUsageData("sm.data")} END` : "sm.data"} AS data ` +
     `FROM session_message sm ${joinClause}` +
     `WHERE sm.type = 'assistant'` +
-    `${opencodeDbIncrementalPredicate("sm.", watermark)} ORDER BY sm.time_created ASC`
+    `${opencodeDbIncrementalPredicate("sm.", watermark)}${opencodeDbBeforePredicate("sm.", beforeUpdatedAt)} ORDER BY sm.time_created ASC`
   );
 }
 
@@ -5700,7 +6162,7 @@ function isMissingSqliteTableError(error) {
   return messages.some((m) => typeof m === "string" && m.includes("no such table"));
 }
 
-function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqliteOptions = {}, { propagateReadFailure = false, includeZeroMessage } = {}) {
+function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqliteOptions = {}, { propagateReadFailure = false, includeZeroMessage, usageOnly = false, beforeUpdatedAt = null } = {}) {
   if (!dbPath || !fssync.existsSync(dbPath)) return { messages: [], cursor: null };
 
   const identity = opencodeDbIdentity(dbPath);
@@ -5726,8 +6188,11 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
   // by the existing cursor-key + #426 fingerprint dedup in
   // parseOpencodeDbIncremental, so unioning here is safe — the downstream
   // parser collapses identical sessionID|messageID pairs before bucketing.
-  const appendRows = (rows, isV2, out) => {
+  const parseRows = (rows, isV2) => {
+    const out = [];
+    let maxUpdatedAt = 0;
     for (const row of rows) {
+      maxUpdatedAt = Math.max(maxUpdatedAt, Math.floor(Number(row?.time_updated) || 0));
       if (!row || typeof row.data !== "string") continue;
       let data;
       try {
@@ -5758,18 +6223,19 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
       }
       out.push(message);
     }
+    return { messages: out, maxUpdatedAt };
   };
 
-  const readGeneration = (sql) => {
+  const readGeneration = (sql, consumeRows) => {
     try {
-      const rows = readSqliteJsonRows(effectiveDbPath, sql, {
+      return readSqliteJsonRows(effectiveDbPath, sql, {
         label: "OpenCode",
         maxBuffer: 50 * 1024 * 1024,
         timeout: 30_000,
         ...sqliteOptions,
+        consumeRows,
         throwOnReadFailure: true,
       });
-      return Array.isArray(rows) ? rows : [];
     } catch (error) {
       // A missing table is the normal "other generation's layout" miss; an
       // unreadable database is not — with propagateReadFailure the session
@@ -5798,7 +6264,7 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
       ? normalizeOpencodeDbWatermark(previousCursor?.[isV2 ? "v2" : "v1"])
       : null;
     let forceReplay = false;
-    let lastRows = [];
+    let lastMessages = [];
 
     // Each query uses a separate SQLite reader. Verify the same immutable head
     // row before and after the data query so an in-place database replacement
@@ -5817,21 +6283,18 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
         previousAnchor === previous.anchor
           ? previous
           : null;
-      const rows = readGeneration(sql(watermark));
-      if (!rows) return null;
-      lastRows = rows;
+      const result = readGeneration(sql(watermark), (rows) => parseRows(rows, isV2));
+      if (!result) return null;
+      lastMessages = result.messages;
 
       if (readRowAnchor(table, currentMaxRowId) !== currentAnchor) {
         forceReplay = true;
         continue;
       }
 
-      let maxUpdatedAt = watermark?.maxUpdatedAt || 0;
-      for (const row of rows) {
-        maxUpdatedAt = Math.max(maxUpdatedAt, Math.floor(Number(row?.time_updated) || 0));
-      }
+      const maxUpdatedAt = Math.max(watermark?.maxUpdatedAt || 0, result.maxUpdatedAt);
       return {
-        rows,
+        messages: lastMessages,
         // Advance only to the head whose anchor bracketed this query. Rows
         // appended concurrently may be returned now and harmlessly reread on
         // the next sync; advancing to them would require an unverified anchor.
@@ -5844,7 +6307,7 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
     }
 
     // Keep parsed usage but refuse to advance while the database is unstable.
-    return { rows: lastRows, cursor: null };
+    return { messages: lastMessages, cursor: null };
   };
 
   try {
@@ -5864,10 +6327,10 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
     const v1 = readCursorGeneration({
       table: "message",
       isV2: false,
-      sql: buildV1Sql,
+      sql: (watermark) => buildV1Sql(watermark, usageOnly, beforeUpdatedAt),
     });
     if (v1) {
-      appendRows(v1.rows, false, out);
+      for (const message of v1.messages) out.push(message);
       nextCursor.v1 = v1.cursor;
     }
 
@@ -5875,10 +6338,10 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
       const v2 = readCursorGeneration({
         table: "session_message",
         isV2: true,
-        sql: (watermark) => buildV2Sql(probe.sessionTable, watermark),
+        sql: (watermark) => buildV2Sql(probe.sessionTable, watermark, usageOnly, beforeUpdatedAt),
       });
       if (v2) {
-        appendRows(v2.rows, true, out);
+        for (const message of v2.messages) out.push(message);
         nextCursor.v2 = v2.cursor;
       }
     }
@@ -5892,8 +6355,8 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
   }
 }
 
-function readOpencodeDbMessages(dbPath, sqliteOptions = {}, { propagateReadFailure = false, includeZeroMessage } = {}) {
-  return readOpencodeDbMessagesIncremental(dbPath, null, sqliteOptions, { propagateReadFailure, includeZeroMessage }).messages;
+function readOpencodeDbMessages(dbPath, sqliteOptions = {}, { propagateReadFailure = false, includeZeroMessage, usageOnly = false, beforeUpdatedAt = null } = {}) {
+  return readOpencodeDbMessagesIncremental(dbPath, null, sqliteOptions, { propagateReadFailure, includeZeroMessage, usageOnly, beforeUpdatedAt }).messages;
 }
 
 // mimocode mirrors the user's Claude Code + claude-mem history into its own
@@ -6256,24 +6719,36 @@ function readZcodeNativeUsageMessages(dbPath, sqliteOptions = {}, { propagateRea
 // table is authoritative from its first completed row onward, but it is not a
 // historical backfill. Keep legacy rows before that boundary so merely adding
 // the new table cannot make older usage disappear from TokenTracker.
-function readZcodeDbMessages(dbPath, sqliteOptions = {}, { propagateReadFailure = false } = {}) {
+function readZcodeDbMessages(dbPath, sqliteOptions = {}, { propagateReadFailure = false, usageOnly = false } = {}) {
   if (!dbPath || !fssync.existsSync(dbPath)) return [];
   const nativeMessages = readZcodeNativeUsageMessages(dbPath, sqliteOptions, { propagateReadFailure });
-  const legacyMessages = readOpencodeDbMessages(dbPath, sqliteOptions, { propagateReadFailure })
-    .filter((message) => isZcodeNativeMessage(message.data))
-    .map(normalizeZcodeLegacyMessage);
-  if (nativeMessages === null) return legacyMessages;
+  if (nativeMessages === null) {
+    return readOpencodeDbMessages(dbPath, sqliteOptions, { propagateReadFailure, usageOnly })
+      .filter((message) => isZcodeNativeMessage(message.data))
+      .map(normalizeZcodeLegacyMessage);
+  }
 
   const nativeStartMs = nativeMessages.reduce((earliest, message) => {
     const timestampMs = coerceEpochMs(message?.timeUpdated);
     return timestampMs > 0 ? Math.min(earliest, timestampMs) : earliest;
   }, Number.POSITIVE_INFINITY);
-  if (!Number.isFinite(nativeStartMs)) return legacyMessages;
+  if (!Number.isFinite(nativeStartMs)) {
+    return readOpencodeDbMessages(dbPath, sqliteOptions, { propagateReadFailure, usageOnly })
+      .filter((message) => isZcodeNativeMessage(message.data))
+      .map(normalizeZcodeLegacyMessage);
+  }
 
-  const historicalMessages = legacyMessages.filter((message) => {
-    const timestampMs = coerceEpochMs(message?.timeUpdated);
-    return timestampMs > 0 && timestampMs < nativeStartMs;
-  });
+  const historicalMessages = readOpencodeDbMessages(dbPath, sqliteOptions, {
+    propagateReadFailure,
+    usageOnly,
+    beforeUpdatedAt: nativeStartMs,
+  })
+    .filter((message) => {
+      if (!isZcodeNativeMessage(message.data)) return false;
+      const timestampMs = coerceEpochMs(message?.timeUpdated);
+      return timestampMs > 0 && timestampMs < nativeStartMs;
+    })
+    .map(normalizeZcodeLegacyMessage);
   return [...historicalMessages, ...nativeMessages];
 }
 
@@ -6281,6 +6756,8 @@ async function parseOpencodeDbIncremental({
   dbMessages,
   dbPath,
   dbCursor,
+  dbCursorKey = null,
+  updateLegacyDbCursor = true,
   cursors,
   queuePath,
   projectQueuePath,
@@ -6352,6 +6829,21 @@ async function parseOpencodeDbIncremental({
 
     // Skip messages already indexed (from prior JSON-file parsing or previous DB sync)
     const prev = messageIndex[messageKey];
+    const entryUpdatedAt =
+      Number.isFinite(Number(entry?.timeUpdated)) && Number(entry.timeUpdated) > 0
+        ? Math.floor(Number(entry.timeUpdated))
+        : 0;
+    const prevSourceUpdatedAt = Number(prev?.sourceUpdatedAt);
+    if (
+      prev &&
+      Number.isFinite(prevSourceUpdatedAt) &&
+      prevSourceUpdatedAt > 0 &&
+      entryUpdatedAt > 0 &&
+      entryUpdatedAt < Math.floor(prevSourceUpdatedAt)
+    ) {
+      messagesProcessed += 1;
+      continue;
+    }
     const lastTotals = prev && typeof prev.lastTotals === "object" ? prev.lastTotals : null;
 
     const currentTotals = normalizeOpencodeTokens(msg?.tokens);
@@ -6401,6 +6893,7 @@ async function parseOpencodeDbIncremental({
         totals: currentTotals,
         fingerprint,
         dedupedForkCopy: true,
+        sourceUpdatedAt: entryUpdatedAt,
       });
       messagesProcessed += 1;
       continue;
@@ -6460,6 +6953,7 @@ async function parseOpencodeDbIncremental({
         fingerprint,
         attribution: prev?.attribution ? attribution : null,
         dedupedForkCopy: false,
+        sourceUpdatedAt: entryUpdatedAt,
       });
       messagesProcessed += 1;
       if (cb) {
@@ -6514,6 +7008,7 @@ async function parseOpencodeDbIncremental({
       fingerprint,
       attribution,
       dedupedForkCopy: false,
+      sourceUpdatedAt: entryUpdatedAt,
     });
     messagesProcessed += 1;
     if (delta && !isAllZeroUsage(delta)) eventsAggregated += 1;
@@ -6535,7 +7030,19 @@ async function parseOpencodeDbIncremental({
     : 0;
   hourlyState.updatedAt = new Date().toISOString();
   cursors.hourly = hourlyState;
-  if (dbCursor && typeof dbCursor === "object") opencodeState.dbCursor = dbCursor;
+  if (dbCursor && typeof dbCursor === "object") {
+    if (typeof dbCursorKey === "string" && dbCursorKey.length > 0) {
+      opencodeState.dbCursors = {
+        ...(opencodeState.dbCursors && typeof opencodeState.dbCursors === "object"
+          ? opencodeState.dbCursors
+          : {}),
+        [dbCursorKey]: dbCursor,
+      };
+      if (updateLegacyDbCursor) opencodeState.dbCursor = dbCursor;
+    } else {
+      opencodeState.dbCursor = dbCursor;
+    }
+  }
   opencodeState.updatedAt = new Date().toISOString();
   cursors[cursorNamespace] = opencodeState;
   if (projectState) {
@@ -6646,7 +7153,13 @@ function resolveQoderCnDbPaths({
 }
 
 async function readQoderDbMessages(dbPath, sqliteOptions = {}) {
-  if (!dbPath || !fssync.existsSync(dbPath)) return [];
+  if (!dbPath) return [];
+  try {
+    fssync.statSync(dbPath);
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return [];
+    throw error;
+  }
   return readSqliteJsonRowsAsync(dbPath, QODER_USAGE_SQL, {
     label: "Qoder",
     ...sqliteOptions,
@@ -6816,8 +7329,15 @@ async function parseQoderDbIncremental({
           publicRepoResolver,
           projectState,
         });
-        projectKey = context?.projectKey || null;
-        projectRef = context?.projectRef || null;
+        if (context?.configError && previous) {
+          // Inconclusive lookup: keep the row's previous project attribution
+          // instead of retracting its project contribution (#1242).
+          projectKey = previous.projectKey || null;
+          projectRef = previous.projectRef || null;
+        } else {
+          projectKey = context?.projectKey || null;
+          projectRef = context?.projectRef || null;
+        }
       }
     }
 
@@ -6954,7 +7474,85 @@ async function parseQoderDbIncremental({
 // cursor namespaces (qoder vs qoderNew) via disjoint messageKey prefixes
 // (row: vs jsonl:) but upload under the same source="qoder".
 
-function resolveQoderProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {} } = {}) {
+// existsSync() cannot tell a missing path from one that exists but cannot be
+// accessed. Callers that must not silently drop a WSL root use this instead.
+function probePathAccess(p, statSync = fssync.statSync) {
+  try {
+    statSync(p);
+    return { exists: true, unreadable: false, code: null };
+  } catch (e) {
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return { exists: false, unreadable: false, code: e.code };
+    return { exists: true, unreadable: true, code: e?.code || null };
+  }
+}
+
+// Returns { projects, incomplete, code }:
+// - projects: the WSL projects dir to use, or null to fall back to native.
+// - incomplete: WSL discovery failed or the WSL install could not be read, so
+//   the caller must treat the scan as partial instead of a native snapshot.
+function resolveQoderWslProjectsDir(providerDir, env, deps, nativeProjects) {
+  if (!wsl.shouldProbeWsl(env)) return { projects: null };
+  const discoverWslHome = deps.discoverWslHome || wsl.discoverWslHome;
+  const unreadableHomes = [];
+  let wslRoot = null;
+  let discoveryError = null;
+  try {
+    // strict: a failed distro enumeration or whoami (e.g. EACCES) throws
+    // instead of looking like "no WSL install" (#1242).
+    wslRoot = discoverWslHome(providerDir, {
+      ...deps, env, strict: true,
+      existsSync(candidate) {
+        const probe = probePathAccess(candidate, deps.statSync);
+        // An unreadable alias (\\wsl$) must not hide the readable alternate
+        // spelling (\\wsl.localhost) of the same distro home.
+        if (probe.unreadable) {
+          unreadableHomes.push({ candidate, code: probe.code });
+          return false;
+        }
+        return probe.exists;
+      },
+    });
+  } catch (e) {
+    discoveryError = e;
+  }
+  const mode = wsl.getWslMode(env);
+  const nativeAllowed = wsl.shouldProbeNative(env);
+  const nativeProbe = nativeAllowed ? probePathAccess(nativeProjects, deps.statSync) : { exists: false };
+  const preferNative = mode === "native-first" && nativeProbe.exists;
+
+  if (discoveryError) {
+    if (preferNative) return { projects: null };
+    return { projects: null, incomplete: true, code: discoveryError?.code || null };
+  }
+  if (wslRoot) {
+    if (preferNative) return { projects: null };
+    // A second UNC alias covers the same home. Another distro does not.
+    const homeKey = (p) => p.toLowerCase().replace(/^\\\\wsl(?:\$|\.localhost)\\/, "");
+    const missed = unreadableHomes.find(({ candidate }) => homeKey(candidate) !== homeKey(wslRoot));
+    if (missed) return { projects: path.join(missed.candidate, "projects"), incomplete: true, code: missed.code };
+    const projects = path.join(wslRoot, "projects");
+    const probe = probePathAccess(projects, deps.statSync);
+    if (!probe.exists) return { projects: null };
+    return probe.unreadable ? { projects, incomplete: true, code: probe.code } : { projects };
+  }
+  if (unreadableHomes.length > 0) {
+    if (preferNative) return { projects: null };
+    const { candidate, code } = unreadableHomes[0];
+    return { projects: path.join(candidate, "projects"), incomplete: true, code };
+  }
+  return { projects: null };
+}
+
+function applyQoderWslResolution(providerDir, { home, env, deps, unreadable }) {
+  const nativeProjects = path.join(home, providerDir, "projects");
+  const resolved = resolveQoderWslProjectsDir(providerDir, env, deps, nativeProjects);
+  if (resolved.incomplete && Array.isArray(unreadable)) {
+    unreadable.push({ path: resolved.projects || nativeProjects, code: resolved.code || null });
+  }
+  return resolved.projects || nativeProjects;
+}
+
+function resolveQoderProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {}, unreadable = null } = {}) {
   const override = typeof env.QODER_PROJECTS_DIR === "string" && env.QODER_PROJECTS_DIR.trim()
     ? path.resolve(env.QODER_PROJECTS_DIR.trim())
     : null;
@@ -6963,17 +7561,12 @@ function resolveQoderProjectsDir({ home = os.homedir(), env = process.env, platf
   // projects dir is always ~/.qoder regardless of QODER_HOME.
   // On Windows also probe WSL distro home (same pattern as other providers).
   if (platform === "win32" && !env.QODER_PROJECTS_DIR) {
-    const discoverWslHome = deps.discoverWslHome || wsl.discoverWslHome;
-    const wslRoot = wsl.shouldProbeWsl(env) ? discoverWslHome(".qoder", { ...deps, env }) : null;
-    if (wslRoot) {
-      const wslProjects = path.join(wslRoot, "projects");
-      if ((deps.existsSync || fssync.existsSync)(wslProjects)) return wslProjects;
-    }
+    return applyQoderWslResolution(".qoder", { home, env, deps, unreadable });
   }
   return path.join(home, ".qoder", "projects");
 }
 
-function resolveQoderCnProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {} } = {}) {
+function resolveQoderCnProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {}, unreadable = null } = {}) {
   const override = typeof env.QODER_CN_PROJECTS_DIR === "string" && env.QODER_CN_PROJECTS_DIR.trim()
     ? path.resolve(env.QODER_CN_PROJECTS_DIR.trim())
     : null;
@@ -6985,21 +7578,40 @@ function resolveQoderCnProjectsDir({ home = os.homedir(), env = process.env, pla
   // so new-version CN JSONL usage was silently never parsed (and on
   // international-only installs would have double-counted under qoder-cn).
   if (platform === "win32" && !env.QODER_CN_PROJECTS_DIR) {
-    const discoverWslHome = deps.discoverWslHome || wsl.discoverWslHome;
-    const wslRoot = wsl.shouldProbeWsl(env) ? discoverWslHome(".qoder-cn", { ...deps, env }) : null;
-    if (wslRoot) {
-      const wslProjects = path.join(wslRoot, "projects");
-      if ((deps.existsSync || fssync.existsSync)(wslProjects)) return wslProjects;
-    }
+    return applyQoderWslResolution(".qoder-cn", { home, env, deps, unreadable });
   }
   return path.join(home, ".qoder-cn", "projects");
 }
 
-async function listQoderNewSessionFiles(projectsDir) {
+async function listQoderNewSessionFiles(projectsDir, { unreadable = null } = {}) {
   const out = [];
-  if (!projectsDir || !fssync.existsSync(projectsDir)) return out;
+  // existsSync() is also false when the directory exists but cannot be
+  // accessed, so probe with stat to tell "absent" from "unreadable" (#1242).
+  if (!projectsDir) return out;
+  try {
+    await fs.stat(projectsDir);
+  } catch (e) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR" && Array.isArray(unreadable)) {
+      unreadable.push({ path: projectsDir, code: e?.code || null });
+    }
+    return out;
+  }
   async function walk(dir) {
-    const entries = await safeReadDir(dir);
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      // A directory that vanished between checks is simply gone; any other
+      // failure (EPERM/EACCES from macOS privacy controls, EIO) means the
+      // listing is partial, so callers must not treat it as a full snapshot.
+      // readdir({ withFileTypes: true }) can also reject with ENOENT when a
+      // single entry disappears while Node lstats it, so only an ENOENT whose
+      // path is this directory itself counts as "directory deleted".
+      const dirGone = (e?.code === "ENOENT" || e?.code === "ENOTDIR")
+        && (typeof e?.path !== "string" || path.resolve(e.path) === path.resolve(dir));
+      if (!dirGone && Array.isArray(unreadable)) unreadable.push({ path: dir, code: e?.code || null });
+      return;
+    }
     for (const e of entries) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
@@ -7052,13 +7664,14 @@ function qoderRuntimeSessionId(record) {
 // Assistant rows that only say "auto" inherit the latest config at or before
 // their timestamp (#1092). A later config in the same session must not rewrite
 // earlier turns, and a session that really selected Auto stays "auto".
-function collectQoderRuntimeModels(files) {
+function collectQoderRuntimeModels(files, unreadable = null) {
   const bySession = new Map();
   for (const filePath of files) {
     let raw;
     try {
       raw = fssync.readFileSync(filePath, "utf8");
-    } catch (_e) {
+    } catch (e) {
+      if (e?.code !== "ENOENT" && Array.isArray(unreadable)) unreadable.push({ path: filePath, code: e?.code || null });
       continue;
     }
     const lines = raw.split("\n");
@@ -7224,6 +7837,45 @@ function qoderRowCountsAsUsage(totals) {
   return (totals?.total_tokens || 0) > 0 || (totals?.conversation_count || 0) > 0;
 }
 
+// Legacy JSONL keys can sit either at the top level of the legacy cursor or,
+// on multi-install Windows setups, inside its `native` / `wsl` install
+// namespaces. Collect every container that may hold them (#1242).
+function legacyQoderCursorContainers(legacyCursor) {
+  if (!legacyCursor || typeof legacyCursor !== "object") return [];
+  const out = [[legacyCursor, null]];
+  for (const key of ["native", "wsl"]) {
+    const ns = legacyCursor[key];
+    if (ns && typeof ns === "object") out.push([ns, key]);
+  }
+  return out;
+}
+
+function migrateLegacyQoderJsonlKeys(cursors, legacyName, newName) {
+  if (!cursors?.[legacyName]) return false;
+  // Merge legacy JSONL keys the new namespace does not have yet; on a
+  // collision the new namespace's entry wins.
+  const existing = cursors?.[newName] && typeof cursors[newName] === "object"
+    ? normalizeQoderState(cursors[newName])
+    : null;
+  const migrated = {};
+  for (const [container, install] of legacyQoderCursorContainers(cursors[legacyName])) {
+    const state = normalizeQoderState(container);
+    for (const [k, v] of Object.entries(state.messages)) {
+      if (!k.startsWith("jsonl:")) continue;
+      if (!(k in migrated)) migrated[k] = install ? { ...v, install } : v;
+      delete state.messages[k];
+    }
+  }
+  if (Object.keys(migrated).length > 0) {
+    cursors[newName] = {
+      messages: { ...migrated, ...(existing ? existing.messages : {}) },
+      updatedAt: (existing && existing.updatedAt) || new Date().toISOString(),
+    };
+    return true;
+  }
+  return false;
+}
+
 async function parseQoderNewIncremental({
   sessionFiles,
   cursors,
@@ -7233,36 +7885,18 @@ async function parseQoderNewIncremental({
   sourceKey = "qoder",
   cursorKey = "qoderNew",
   publicRepoResolver,
+  listingUnreadable = null,
 } = {}) {
   await ensureDir(path.dirname(queuePath));
   const files = Array.isArray(sessionFiles) ? sessionFiles : [];
   // One-time migration: pre-#549 stored JSONL keys under the legacy "qoder"
   // cursor (same namespace as SQLite). Move them to the new isolated namespace
   // so history is not double-counted and legacy multi-install state is preserved.
-  if (cursorKey === "qoderNew" && cursors?.qoder && !cursors?.qoderNew) {
-    const legacy = normalizeQoderState(cursors.qoder);
-    const jsonlEntries = Object.entries(legacy.messages).filter(([k]) => k.startsWith("jsonl:"));
-    if (jsonlEntries.length > 0) {
-      const migrated = {};
-      for (const [k, v] of jsonlEntries) {
-        migrated[k] = v;
-        delete legacy.messages[k];
-      }
-      cursors.qoderNew = { messages: migrated, updatedAt: legacy.updatedAt || new Date().toISOString() };
-    }
-  }
-  if (cursorKey === "qoderCnNew" && cursors?.["qoder-cn"] && !cursors?.["qoderCnNew"]) {
-    const legacy = normalizeQoderState(cursors["qoder-cn"]);
-    const jsonlEntries = Object.entries(legacy.messages).filter(([k]) => k.startsWith("jsonl:"));
-    if (jsonlEntries.length > 0) {
-      const migrated = {};
-      for (const [k, v] of jsonlEntries) {
-        migrated[k] = v;
-        delete legacy.messages[k];
-      }
-      cursors["qoderCnNew"] = { messages: migrated, updatedAt: legacy.updatedAt || new Date().toISOString() };
-    }
-  }
+  if (cursorKey === "qoderNew") migrateLegacyQoderJsonlKeys(cursors, "qoder", "qoderNew");
+  if (cursorKey === "qoderCnNew") migrateLegacyQoderJsonlKeys(cursors, "qoder-cn", "qoderCnNew");
+  const hadCursorNamespace = Boolean(
+    cursors?.[cursorKey] && typeof cursors[cursorKey] === "object",
+  );
   const hourlyState = normalizeHourlyState(cursors?.hourly);
   const qoderState = normalizeQoderState(cursors?.[cursorKey]);
   const projectEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
@@ -7272,7 +7906,12 @@ async function parseQoderNewIncremental({
   const publicRepoCache = projectEnabled ? new Map() : null;
   const touchedBuckets = new Set();
   const cb = typeof onProgress === "function" ? onProgress : null;
-  const runtimeModels = collectQoderRuntimeModels(files);
+  // Files/directories that exist but could not be read (e.g. EPERM from the
+  // macOS provenance sandbox on the embedded Node, #1242). When non-empty the
+  // scan below is partial: previously recorded messages missing from it were
+  // not deleted, they were unreadable, so they must be kept as-is.
+  const unreadableFiles = Array.isArray(listingUnreadable) ? [...listingUnreadable] : [];
+  const runtimeModels = collectQoderRuntimeModels(files, unreadableFiles);
 
   // Build current snapshot from all JSONL files
   const currentByKey = new Map();
@@ -7282,7 +7921,8 @@ async function parseQoderNewIncremental({
     let raw;
     try {
       raw = await fs.readFile(filePath, "utf8");
-    } catch (_e) {
+    } catch (e) {
+      if (e?.code !== "ENOENT") unreadableFiles.push({ path: filePath, code: e?.code || null });
       continue;
     }
     // Separator-agnostic: WSL installs are walked over \\wsl$ UNC paths where
@@ -7360,6 +8000,11 @@ async function parseQoderNewIncremental({
             publicRepoResolver,
             projectState,
           });
+          if (context?.configError) {
+            const { path: configPath, code } = context.configError;
+            unreadableFiles.push({ path: configPath || startDir, code });
+            break;
+          }
           projectKey = context?.projectKey || null;
           projectRef = context?.projectRef || null;
         }
@@ -7398,17 +8043,30 @@ async function parseQoderNewIncremental({
   let messagesProcessed = currentByKey.size;
   let eventsAggregated = 0;
 
+  // A partial scan cannot tell "deleted" from "unreadable", and a missing
+  // runtime-config in an unreadable file could re-attribute "auto" rows, so
+  // keep every previously recorded message untouched, and do not admit new
+  // keys either (see below) (#1242).
+  const snapshotIncomplete = unreadableFiles.length > 0;
+  const install = wsl.wslUncRoot(files[0]) ? "wsl" : "native";
+
   // Subtract contributions that disappeared or changed
   for (const [key, prev] of Object.entries(qoderState.messages)) {
     if (!key.startsWith("jsonl:")) continue;
+    if (snapshotIncomplete) continue;
     const cur = currentByKey.get(key);
+    // A complete snapshot covers only the selected installation.
+    if (!cur && prev.install && prev.install !== install) continue;
     const unchanged = cur
       && totalsKey(prev.totals) === totalsKey(cur.totals)
       && prev.bucketStart === cur.bucketStart
       && prev.model === cur.model
       && (prev.projectKey || null) === (cur.projectKey || null)
       && (prev.totals?.total_cost_usd || 0) === (cur.totals.total_cost_usd || 0);
-    if (unchanged) continue;
+    if (unchanged) {
+      if (prev.install || process.platform === "win32") prev.install = install;
+      continue;
+    }
     if (prev.totals && prev.bucketStart && prev.model && qoderRowCountsAsUsage(prev.totals)) {
       const oldBucket = getHourlyBucket(hourlyState, sourceKey, prev.model, prev.bucketStart);
       subtractTotals(oldBucket.totals, prev.totals);
@@ -7433,6 +8091,7 @@ async function parseQoderNewIncremental({
         }
       }
       qoderState.messages[key] = {
+        ...(process.platform === "win32" ? { install } : {}),
         totals: cur.totals,
         conversationCount: cur.totals.conversation_count,
         bucketStart: cur.bucketStart,
@@ -7448,9 +8107,13 @@ async function parseQoderNewIncremental({
     }
   }
 
-  // Add brand-new keys
+  // Add brand-new keys. Not during a partial scan: a record without ids is
+  // keyed by file path + line number, so inserting a line above it (or a
+  // legacy key stored without the line suffix) yields a new key for an
+  // already-counted row, and admitting it would double-count (#1242).
   for (const [key, cur] of currentByKey.entries()) {
     if (qoderState.messages[key]) continue;
+    if (snapshotIncomplete) break;
     if (qoderRowCountsAsUsage(cur.totals)) {
       const bucket = getHourlyBucket(hourlyState, sourceKey, cur.model, cur.bucketStart);
       addTotals(bucket.totals, cur.totals);
@@ -7464,6 +8127,7 @@ async function parseQoderNewIncremental({
       }
     }
     qoderState.messages[key] = {
+      ...(process.platform === "win32" ? { install } : {}),
       totals: cur.totals,
       conversationCount: cur.totals.conversation_count,
       bucketStart: cur.bucketStart,
@@ -7483,12 +8147,35 @@ async function parseQoderNewIncremental({
   hourlyState.updatedAt = updatedAt;
   qoderState.updatedAt = updatedAt;
   cursors.hourly = hourlyState;
-  cursors[cursorKey] = qoderState;
+  // A partial scan that recorded nothing must not create an empty cursor
+  // namespace: legacy JSONL keys parked under an install namespace
+  // (qoder.native / qoder.wsl) would then never migrate, and once flattened
+  // the same rows would be booked again (#1242).
+  const skipEmptyNamespace = snapshotIncomplete
+    && !hadCursorNamespace
+    && Object.keys(qoderState.messages).length === 0;
+  if (!skipEmptyNamespace) cursors[cursorKey] = qoderState;
+  // Same for project metadata: while reading rows, project resolution records
+  // each project's status, and an unreadable .git/config reads as "blocked",
+  // which schedules a purge of that project's rows. A partial scan keeps the
+  // previously recorded project attribution, so it must not publish that.
+  // Project status changes recorded during this scan are conclusive: an
+  // unreadable .git/config returns configError before recordProjectMeta, and
+  // marks the scan partial. So publish them even when transcripts were
+  // unreadable; otherwise a stale purge_pending from an earlier sync would
+  // still erase a project that this scan verified (#1242).
   if (projectState) {
     projectState.updatedAt = updatedAt;
     cursors.projectHourly = projectState;
   }
-  return { messagesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
+  return {
+    messagesProcessed,
+    eventsAggregated,
+    bucketsQueued,
+    projectBucketsQueued,
+    unreadableFiles: new Set(unreadableFiles.map((u) => u.path)).size,
+    unreadableCode: unreadableFiles[0]?.code || null,
+  };
 }
 
 // ── Claude Science (Anthropic's local research workbench, issue #246) ──
@@ -7864,6 +8551,50 @@ async function resolveProjectContextForDb({
 
 // ── Cursor (API-based) ──
 
+function mergeCursorGrokBotUsage(csv, events) {
+  const { isCursorGrokBot } = require("./cursor-config");
+  const key = r => JSON.stringify([toUtcHalfHourStart(r.date), r.model.toLowerCase()]);
+  const grouped = records => {
+    const groups = new Map();
+    for (const record of records) {
+      if (!isCursorGrokBot(record.model)) continue;
+      const bucket = key(record);
+      if (!groups.has(bucket)) groups.set(bucket, []);
+      groups.get(bucket).push(record);
+    }
+    return groups;
+  };
+  const csvGroups = grouped(csv);
+  const eventGroups = grouped(events);
+  function tokenBasis(rows) {
+    return ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens"]
+      .map(field => rows.reduce((sum, row) => sum + (row[field] || 0), 0));
+  }
+  const replacements = new Map();
+  for (const [bucket, eventRows] of eventGroups) {
+    const csvRows = csvGroups.get(bucket);
+    // Keep the CSV inventory if the two feeds disagree. The amount belongs to
+    // the Cursor snapshot that reported it, and may cover only part of a bucket.
+    const eventBasis = tokenBasis(eventRows);
+    if (!csvRows || (csvRows.length === eventRows.length &&
+        tokenBasis(csvRows).every((n, i) => n === eventBasis[i]) &&
+        (eventRows.every(row => row.tokenUsage.totalCents !== undefined) ||
+          !csvRows.some(row => row.cost > 0)))) {
+      replacements.set(bucket, eventRows);
+    }
+  }
+  return csv.filter(row => !isCursorGrokBot(row.model) || !replacements.has(key(row)))
+    .concat([...replacements.values()].flat());
+}
+
+// First half-hour bucket that starts at or after `ms`: a bucket that began
+// before the fetched range was only partly fetched and must not be rebuilt.
+function cursorBillingWindowStart(ms) {
+  const floor = toUtcHalfHourStart(ms);
+  if (!floor) return null;
+  return Date.parse(floor) === ms ? floor : new Date(Date.parse(floor) + 30 * 60 * 1000).toISOString();
+}
+
 /**
  * Incremental parser for Cursor usage data fetched via API.
  *
@@ -7871,6 +8602,15 @@ async function resolveProjectContextForDb({
  * CSV records from cursor-config.js and aggregates them into 30-min buckets.
  *
  * Incremental state is tracked in `cursors.cursorApi.lastRecordTimestamp`.
+ *
+ * `grokBotBilling` ({ records, sinceMs, untilMs }) carries Grok Bot usage read
+ * from Cursor's billing items for that range. The first fetch that finds any
+ * Grok Bot item hands Grok Bot over to the billing items from the start of its
+ * range (`cursors.cursorApi.grokBotBillingFrom`): from then on, Grok Bot rows
+ * in the CSV export or the usage-event RPC at or after that point are ignored,
+ * and every fetched range rebuilds its Grok Bot buckets from the billing items
+ * alone. Retract older export-only buckets during hand-over, but do not
+ * retract established billing history on a later empty or sparse read.
  */
 async function parseCursorApiIncremental({
   records,
@@ -7878,6 +8618,8 @@ async function parseCursorApiIncremental({
   queuePath,
   onProgress,
   source,
+  grokBotRecords = [],
+  grokBotBilling = null,
 }) {
   await ensureDir(path.dirname(queuePath));
   const defaultSource = normalizeSourceInput(source) || "cursor";
@@ -7891,9 +8633,53 @@ async function parseCursorApiIncremental({
   let latestTs = lastTs;
   let eventsAggregated = 0;
   const cb = typeof onProgress === "function" ? onProgress : null;
+  const { normalizeCursorUsage, isCursorGrokBot } = require("./cursor-config");
+  const previousBotTotals = new Map();
+  const csvRecords = records;
+  const billing = grokBotBilling && Array.isArray(grokBotBilling.records) &&
+    Number.isFinite(grokBotBilling.sinceMs) && Number.isFinite(grokBotBilling.untilMs) &&
+    grokBotBilling.sinceMs < grokBotBilling.untilMs
+    ? grokBotBilling : null;
+  let billingFrom = cursors?.cursorApi?.grokBotBillingFrom || null;
+  if (billing && !billingFrom && billing.records.length > 0) {
+    billingFrom = cursorBillingWindowStart(billing.sinceMs);
+  }
+  const ownedByBilling = record => Boolean(billingFrom) && isCursorGrokBot(record?.model) &&
+    String(toUtcHalfHourStart(record.date) || "") >= billingFrom;
+  records = mergeCursorGrokBotUsage(
+    billingFrom ? csvRecords.filter(record => !ownedByBilling(record)) : csvRecords,
+    billingFrom ? grokBotRecords.filter(record => !ownedByBilling(record)) : grokBotRecords,
+  );
+
+  if (billing && billingFrom && billing.records.length) {
+    const fetchedStart = cursorBillingWindowStart(billing.sinceMs);
+    const windowStart = fetchedStart > billingFrom ? fetchedStart : billingFrom;
+    const windowStartMs = Date.parse(windowStart);
+    const billed = billing.records.filter(record => {
+      const ms = Date.parse(record?.date);
+      return Number.isFinite(ms) && ms >= windowStartMs && ms < billing.untilMs;
+    });
+    // A 90-day backfill spans several independent API windows. An empty
+    // older window is not proof that its historical CSV usage was zero.
+    const handover = !cursors?.cursorApi?.grokBotBillingFrom;
+    const coverage = hour => handover ? hour.slice(0, 10) : hour;
+    const replacements = new Set(billed.map(record => coverage(toUtcHalfHourStart(record.date))));
+    const windowEnd = new Date(billing.untilMs).toISOString();
+    for (const [key, bucket] of Object.entries(hourlyState.buckets || {})) {
+      const parsed = parseBucketKey(key);
+      if ((normalizeSourceInput(parsed.source) || DEFAULT_SOURCE) !== defaultSource) continue;
+      if (!isCursorGrokBot(parsed.model) || !bucket?.totals) continue;
+      if (!parsed.hourStart || parsed.hourStart < windowStart || parsed.hourStart >= windowEnd) continue;
+      if (!replacements.has(coverage(parsed.hourStart))) continue;
+      previousBotTotals.set(key, bucket.totals);
+      bucket.totals = initTotals();
+      touchedBuckets.add(key);
+    }
+    records = records.concat(billed);
+  }
   const total = records.length;
 
-  if (records.length > 0) {
+  if (csvRecords.length > 0) {
     // Guard (2026-06 audit): only wipe buckets the fetched export can
     // actually rebuild. The wipe-then-refill design assumes the CSV is a
     // FULL-history export; if Cursor ever windows or truncates the export,
@@ -7902,7 +8688,7 @@ async function parseCursorApiIncremental({
     // record onward is identical for full exports and fail-safe for
     // partial ones.
     let earliestBucketStart = null;
-    for (const record of records) {
+    for (const record of csvRecords) {
       if (!record?.date) continue;
       const b = toUtcHalfHourStart(record.date);
       if (b && (!earliestBucketStart || b < earliestBucketStart)) earliestBucketStart = b;
@@ -7914,7 +8700,7 @@ async function parseCursorApiIncremental({
       for (const [key, bucket] of Object.entries(hourlyState.buckets || {})) {
         const parsed = parseBucketKey(key);
         const sourceKey = normalizeSourceInput(parsed.source) || DEFAULT_SOURCE;
-        if (sourceKey !== defaultSource) continue;
+        if (sourceKey !== defaultSource || isCursorGrokBot(parsed.model)) continue;
         if (!bucket?.totals) continue;
         if (parsed.hourStart && parsed.hourStart < earliestBucketStart) continue;
         bucket.totals = initTotals();
@@ -7928,7 +8714,6 @@ async function parseCursorApiIncremental({
     const recordDate = record.date;
     if (!recordDate) continue;
 
-    const { normalizeCursorUsage } = require("./cursor-config");
     const delta = normalizeCursorUsage(record);
     // isAllZeroUsage reads only the token fields, so a request-only row (0
     // tokens across every column — e.g. bot/automation requests, issue #998)
@@ -7944,8 +8729,13 @@ async function parseCursorApiIncremental({
 
     const model = normalizeModelInput(record.model) || DEFAULT_MODEL;
     const bucket = getHourlyBucket(hourlyState, defaultSource, model, bucketStart);
+    const key = bucketKey(defaultSource, model, bucketStart);
+    if (isCursorGrokBot(model) && !touchedBuckets.has(key)) {
+      previousBotTotals.set(key, bucket.totals);
+      bucket.totals = initTotals();
+    }
     addTotals(bucket.totals, delta);
-    touchedBuckets.add(bucketKey(defaultSource, model, bucketStart));
+    touchedBuckets.add(key);
 
     eventsAggregated += 1;
 
@@ -7964,6 +8754,17 @@ async function parseCursorApiIncremental({
     }
   }
 
+  for (const [key, prior] of previousBotTotals) {
+    const current = hourlyState.buckets[key].totals;
+    const previousCost = prior.cost_coverage;
+    if (previousCost?.origins.includes("cursor_total_cents") &&
+        !current.cost_coverage?.origins.includes("cursor_total_cents") &&
+        prior.conversation_count === current.conversation_count &&
+        COST_TOKEN_FIELDS.every(field => prior[field] === current[field])) {
+      current.cost_coverage = previousCost;
+      current.total_cost_usd = prior.total_cost_usd;
+    }
+  }
   const bucketsQueued = await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets });
   hourlyState.updatedAt = new Date().toISOString();
   cursors.hourly = hourlyState;
@@ -7973,6 +8774,7 @@ async function parseCursorApiIncremental({
   if (latestTs && latestTs !== lastTs) {
     cursors.cursorApi.lastRecordTimestamp = latestTs;
   }
+  if (billing && billingFrom) cursors.cursorApi.grokBotBillingFrom = billingFrom;
   cursors.cursorApi.updatedAt = new Date().toISOString();
 
   return { recordsProcessed: total, eventsAggregated, bucketsQueued };
@@ -10269,14 +11071,12 @@ async function parseKimiIncremental({ wireFiles, cursors, queuePath, onProgress,
     const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
     if (stat.size <= startOffset) continue;
 
-    let stream;
-    try {
-      stream = fssync.createReadStream(filePath, { encoding: "utf8", start: startOffset });
-    } catch { continue; }
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    for await (const line of rl) {
-      if (!line || !line.trim()) continue;
+    // Resume after what was actually consumed: claudeLines leaves a half-written
+    // last record for the next sync.
+    let offset = startOffset;
+    for await (const { line, end } of claudeLines(filePath, startOffset, stat.size)) {
+      offset = end;
+      if (!line.trim()) continue;
       let entry;
       try { entry = JSON.parse(line); } catch { continue; }
 
@@ -10333,9 +11133,7 @@ async function parseKimiIncremental({ wireFiles, cursors, queuePath, onProgress,
       }
     }
 
-    let postStat = stat;
-    try { postStat = fssync.statSync(filePath); } catch {}
-    fileOffsets[filePath] = { size: postStat.size, mtimeMs: postStat.mtimeMs, ino: postStat.ino };
+    fileOffsets[filePath] = { size: offset, mtimeMs: stat.mtimeMs, ino: stat.ino };
   }
 
   // Cap seenIds to last 10k to bound cursor state size
@@ -10463,14 +11261,12 @@ async function parseKimiCodeIncremental({ wireFiles, cursors, queuePath, onProgr
     let fileModel = (typeof prevEntry.model === "string" && prevEntry.model) || fallbackModel;
     if (stat.size <= startOffset) continue;
 
-    let stream;
-    try {
-      stream = fssync.createReadStream(filePath, { encoding: "utf8", start: startOffset });
-    } catch { continue; }
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    for await (const line of rl) {
-      if (!line || !line.trim()) continue;
+    // Resume after what was actually consumed: claudeLines leaves a half-written
+    // last record for the next sync.
+    let offset = startOffset;
+    for await (const { line, end } of claudeLines(filePath, startOffset, stat.size)) {
+      offset = end;
+      if (!line.trim()) continue;
       let entry;
       try { entry = JSON.parse(line); } catch { continue; }
 
@@ -10568,9 +11364,7 @@ async function parseKimiCodeIncremental({ wireFiles, cursors, queuePath, onProgr
       }
     }
 
-    let postStat = stat;
-    try { postStat = fssync.statSync(filePath); } catch {}
-    fileOffsets[filePath] = { size: postStat.size, mtimeMs: postStat.mtimeMs, ino: postStat.ino, model: fileModel };
+    fileOffsets[filePath] = { size: offset, mtimeMs: stat.mtimeMs, ino: stat.ino, model: fileModel };
   }
 
   const seenArr = Array.from(seenIds);
@@ -10939,21 +11733,16 @@ async function parseCodebuddyIncremental({
     const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
     if (stat.size <= startOffset) continue;
 
-    let stream;
-    try {
-      stream = fssync.createReadStream(filePath, {
-        encoding: "utf8",
-        start: startOffset,
-      });
-    } catch { continue; }
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
     const isLogFile = filePath.endsWith(".log");
     const modelsByAgent = new Map();
     const agentModelKey = (agentId) => `${filePath}::${agentId}`;
 
-    for await (const line of rl) {
-      if (!line || !line.trim()) continue;
+    // Resume after what was actually consumed: claudeLines leaves a half-written
+    // last record for the next sync.
+    let offset = startOffset;
+    for await (const { line, end } of claudeLines(filePath, startOffset, stat.size)) {
+      offset = end;
+      if (!line.trim()) continue;
 
       if (isLogFile) {
         if (line.includes("[CraftInvokableAgent]") && line.includes("Model prepared:")) {
@@ -11257,13 +12046,7 @@ async function parseCodebuddyIncremental({
       }
     }
 
-    let postStat = stat;
-    try { postStat = fssync.statSync(filePath); } catch {}
-    fileOffsets[filePath] = {
-      size: postStat.size,
-      mtimeMs: postStat.mtimeMs,
-      ino: postStat.ino,
-    };
+    fileOffsets[filePath] = { size: offset, mtimeMs: stat.mtimeMs, ino: stat.ino };
   }
 
   // Cap dedup set to last 10k IDs to bound cursor state size — same convention
@@ -11407,14 +12190,25 @@ function resolveWorkbuddyDefaultModel(env = process.env, variant = "workbuddy") 
 // ~/.workbuddy/traces/<pid>/trace_*.json. Those summaries are useful only when
 // the detailed JSONL for a session is absent, so they are returned as typed
 // entries and parsed after JSONL (JSONL remains authoritative when both exist).
-function resolveWorkbuddyProjectFiles(env = process.env, variant = "workbuddy") {
+function resolveWorkbuddyProjectFiles(env = process.env, variant = "workbuddy", { strict = false } = {}) {
   const workbuddyHome = resolveWorkbuddyHome(env, variant);
   if (!workbuddyHome) return [];
   const projectsDir = path.join(workbuddyHome, "projects");
   const files = [];
+  const visited = new Set();
+  const list = (dir) => {
+    try {
+      const canonical = fssync.realpathSync(dir);
+      if (visited.has(canonical)) return [];
+      visited.add(canonical);
+      return fssync.readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (strict && error.code !== "ENOENT") throw error;
+      return [];
+    }
+  };
   const walkJsonl = (dir) => {
-    let entries;
-    try { entries = fssync.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    const entries = list(dir);
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       let isDir = entry.isDirectory();
@@ -11425,18 +12219,17 @@ function resolveWorkbuddyProjectFiles(env = process.env, variant = "workbuddy") 
           const st = fssync.statSync(full);
           isDir = st.isDirectory();
           isFile = st.isFile();
-        } catch { continue; }
+        } catch (error) { if (strict && error.code !== "ENOENT") throw error; continue; }
       }
       if (isDir) walkJsonl(full);
       else if (isFile && entry.name.endsWith(".jsonl")) files.push(full);
     }
   };
-  if (fssync.existsSync(projectsDir)) walkJsonl(projectsDir);
+  walkJsonl(projectsDir);
 
   const tracesDir = path.join(workbuddyHome, "traces");
   const walkTraces = (dir) => {
-    let entries;
-    try { entries = fssync.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    const entries = list(dir);
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       let isDir = entry.isDirectory();
@@ -11446,7 +12239,7 @@ function resolveWorkbuddyProjectFiles(env = process.env, variant = "workbuddy") 
           const st = fssync.statSync(full);
           isDir = st.isDirectory();
           isFile = st.isFile();
-        } catch { continue; }
+        } catch (error) { if (strict && error.code !== "ENOENT") throw error; continue; }
       }
       if (isDir) walkTraces(full);
       else if (isFile && /^trace_[^/]+\.json$/i.test(entry.name)) {
@@ -11454,7 +12247,7 @@ function resolveWorkbuddyProjectFiles(env = process.env, variant = "workbuddy") 
       }
     }
   };
-  if (fssync.existsSync(tracesDir)) walkTraces(tracesDir);
+  walkTraces(tracesDir);
   files.sort((a, b) => {
     const aPath = typeof a === "string" ? a : a?.path || "";
     const bPath = typeof b === "string" ? b : b?.path || "";
@@ -11600,6 +12393,7 @@ async function parseWorkbuddyIncremental({
   projectFiles,
   cursors,
   queuePath,
+  onSessionUsage,
   projectQueuePath,
   onProgress,
   env,
@@ -11607,7 +12401,7 @@ async function parseWorkbuddyIncremental({
   source = "workbuddy",
   publicRepoResolver,
 } = {}) {
-  await ensureDir(path.dirname(queuePath));
+  if (!onSessionUsage) await ensureDir(path.dirname(queuePath));
   // `source` doubles as the variant selector and the bucket source key, so the
   // CN install (~/.workbuddy) and the international install (~/.workbuddy-ai)
   // get independent cursor namespaces and never share dedup state.
@@ -11718,7 +12512,7 @@ async function parseWorkbuddyIncremental({
   for (let fileIdx = 0; fileIdx < jsonlFiles.length; fileIdx++) {
     const filePath = jsonlFiles[fileIdx];
     let stat;
-    try { stat = fssync.statSync(filePath); } catch { continue; }
+    try { stat = fssync.statSync(filePath); } catch (err) { if (onSessionUsage) throw err; continue; }
 
     const prevEntry = fileOffsets[filePath] || {};
     const prevSize = Number(prevEntry.size) || 0;
@@ -11789,6 +12583,10 @@ async function parseWorkbuddyIncremental({
         normalizeModelInput(entry.model) ||
         fallbackModel;
 
+      onSessionUsage?.({
+        sessionId, id: messageId, model, timestamp: tsIso, delta,
+        parentId: entry.parentSessionId, project: entry.cwd, kind: entry.type,
+      });
       const bucket = getHourlyBucket(hourlyState, variant, model, bucketStart);
       addTotals(bucket.totals, delta);
       touchedBuckets.add(bucketKey(variant, model, bucketStart));
@@ -11811,7 +12609,7 @@ async function parseWorkbuddyIncremental({
           bucketsQueued: touchedBuckets.size,
         });
       }
-    }, { recoverReadErrors: true });
+    }, { recoverReadErrors: !onSessionUsage });
 
     // As in the project pass, acknowledge only records consumed in full. An
     // unfinished tail or an append after EOF must remain visible next sync.
@@ -12005,7 +12803,8 @@ async function parseWorkbuddyIncremental({
       const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
       if (stat.size <= startOffset) continue;
       traceDoc = JSON.parse(fssync.readFileSync(traceFd, "utf8"));
-    } catch {
+    } catch (error) {
+      if (onSessionUsage) throw error;
       continue;
     } finally {
       if (traceFd !== undefined) fssync.closeSync(traceFd);
@@ -12060,6 +12859,7 @@ async function parseWorkbuddyIncremental({
       total_tokens: inputTokens + totalCached + totalOutput,
       conversation_count: 1,
     };
+    onSessionUsage?.({ sessionId, id: traceId, model, timestamp: new Date(tsMs).toISOString(), delta, kind: "trace" });
     const bucket = getHourlyBucket(hourlyState, variant, model, bucketStart);
     addTotals(bucket.totals, delta);
     touchedBuckets.add(bucketKey(variant, model, bucketStart));
@@ -12095,11 +12895,17 @@ async function parseWorkbuddyIncremental({
     let rows = [];
     const snap = snapshotSqliteDb(dbPath);
     try {
-      rows = await readSqliteJsonRowsAsync(snap.path, query, {
-        label: "WorkBuddy",
-        timeout: 10_000,
-        maxBuffer: 16 * 1024 * 1024,
-      });
+      if (onSessionUsage && snap.walCopyFailed) throw new Error("Incomplete WorkBuddy WAL snapshot");
+      const options = {
+        label: "WorkBuddy", readOnly: true, throwOnReadFailure: Boolean(onSessionUsage),
+        timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
+      };
+      // An older client may have no session_usage table at all. Distinguish
+      // that supported JSONL-only case from losing access to an existing DB.
+      const supported = !onSessionUsage || (await readSqliteJsonRowsAsync(snap.path,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sessions','session_usage')",
+        options)).length === 2;
+      if (supported) rows = await readSqliteJsonRowsAsync(snap.path, query, options);
     } finally {
       snap.cleanup();
     }
@@ -12195,6 +13001,7 @@ async function parseWorkbuddyIncremental({
           conversation_count: Object.keys(previousTokens).every((key) => toNonNegativeInt(previousTokens[key]) === 0) || isReset ? 1 : 0,
         };
 
+        onSessionUsage?.({ sessionId, id: sessionId, model, timestamp: tsIso, delta, project: row.session_cwd, kind: "summary" });
         const bucket = getHourlyBucket(hourlyState, variant, model, bucketStart);
         addTotals(bucket.totals, delta);
         touchedBuckets.add(bucketKey(variant, model, bucketStart));
@@ -12208,6 +13015,7 @@ async function parseWorkbuddyIncremental({
         eventsAggregated++;
       }
     } catch (err) {
+      if (onSessionUsage) throw err;
       // SQLite fallback is best effort; detailed JSONL remains authoritative.
     }
   }
@@ -12257,7 +13065,7 @@ async function parseWorkbuddyIncremental({
       })
     : 0;
 
-  const bucketsQueued = await enqueueTouchedBuckets({
+  const bucketsQueued = onSessionUsage ? 0 : await enqueueTouchedBuckets({
     queuePath,
     hourlyState,
     touchedBuckets,
@@ -12483,6 +13291,14 @@ function resolveOmpDefaultModel() {
 
 const PI_STYLE_HEADER_SCAN_MAX_BYTES = 65536;
 
+function piStyleCwdFromLine(line) {
+  if (!line || !line.includes('"session"')) return undefined;
+  let entry;
+  try { entry = JSON.parse(line); } catch { return undefined; }
+  if (entry?.type !== "session") return undefined;
+  return typeof entry.cwd === "string" && entry.cwd.trim() ? entry.cwd.trim() : null;
+}
+
 async function readPiStyleSessionCwd(filePath) {
   let stream;
   try {
@@ -12497,11 +13313,8 @@ async function readPiStyleSessionCwd(filePath) {
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
   try {
     for await (const line of rl) {
-      if (!line || !line.includes('"session"')) continue;
-      let entry;
-      try { entry = JSON.parse(line); } catch { continue; }
-      if (entry?.type !== "session") continue;
-      return typeof entry.cwd === "string" && entry.cwd.trim() ? entry.cwd.trim() : null;
+      const cwd = piStyleCwdFromLine(line);
+      if (cwd !== undefined) return cwd;
     }
   } finally {
     rl.close();
@@ -15038,6 +15851,85 @@ async function parseUnslothIncremental({
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Usage ledgers written by TokenTracker itself for runtimes that keep no
+// history: Ollama (proxy, src/lib/ollama-proxy.js -> ollama-usage.jsonl) and
+// MLX-LM (existing mlx-usage.jsonl ledgers only on Windows).
+//
+// Append-only, one line per response: { at, model, input_tokens,
+// output_tokens, endpoint }. Cursor = byte offset + inode; a replaced or
+// truncated file restarts at 0.
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function parseUsageLedgerIncremental({ source, ledgerPath, cursors, queuePath, onProgress } = {}) {
+  await ensureDir(path.dirname(queuePath));
+  const prior = cursors[source] && typeof cursors[source] === "object" ? cursors[source] : {};
+  let stat = null;
+  try {
+    stat = fssync.statSync(ledgerPath);
+  } catch (_e) {}
+  if (!stat) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  const sameFile = prior.inode === stat.ino && Number(prior.offset) <= stat.size;
+  const start = sameFile ? Number(prior.offset) || 0 : 0;
+  if (start >= stat.size) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+
+  const fd = fssync.openSync(ledgerPath, "r");
+  let text;
+  try {
+    const buffer = Buffer.alloc(stat.size - start);
+    fssync.readSync(fd, buffer, 0, buffer.length, start);
+    text = buffer.toString("utf8");
+  } finally {
+    fssync.closeSync(fd);
+  }
+  // Only consume complete lines; a line still being appended waits for next sync.
+  const lastNewline = text.lastIndexOf("\n");
+  if (lastNewline < 0) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  const consumed = Buffer.byteLength(text.slice(0, lastNewline + 1), "utf8");
+  const lines = text.slice(0, lastNewline).split("\n");
+
+  // Work on a copy: if the queue write below fails, the live cursor state must
+  // not keep totals whose ledger lines will be read again on the next sync.
+  const hourlyState = normalizeHourlyState(cursors?.hourly ? structuredClone(cursors.hourly) : cursors?.hourly);
+  const touchedBuckets = new Set();
+  const cb = typeof onProgress === "function" ? onProgress : null;
+  let recordsProcessed = 0;
+  let eventsAggregated = 0;
+  for (let index = 0; index < lines.length; index++) {
+    recordsProcessed += 1;
+    let row = null;
+    try {
+      row = JSON.parse(lines[index]);
+    } catch (_e) {}
+    const totals = row ? normalizeLocalStudioTokens(row) : null;
+    const bucketStart = row && typeof row.at === "string" ? toUtcHalfHourStart(row.at) : null;
+    const model = row && typeof row.model === "string" ? row.model.trim() : "";
+    if (totals && bucketStart && model) {
+      addTotals(getHourlyBucket(hourlyState, source, model, bucketStart).totals, totals);
+      touchedBuckets.add(bucketKey(source, model, bucketStart));
+      eventsAggregated += 1;
+    }
+    if (cb) {
+      cb({ index: index + 1, total: lines.length, recordsProcessed, eventsAggregated, bucketsQueued: touchedBuckets.size });
+    }
+  }
+
+  const bucketsQueued = await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets });
+  const updatedAt = new Date().toISOString();
+  hourlyState.updatedAt = updatedAt;
+  cursors.hourly = hourlyState;
+  cursors[source] = { inode: stat.ino, offset: start + consumed, updatedAt };
+  return { recordsProcessed, eventsAggregated, bucketsQueued };
+}
+
+function parseOllamaIncremental(options) {
+  return parseUsageLedgerIncremental({ ...options, source: "ollama" });
+}
+
+function parseMlxIncremental(options) {
+  return parseUsageLedgerIncremental({ ...options, source: "mlx" });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // AnythingLLM Desktop (Mintplex Labs)
 //
 // Data: SQLite at
@@ -16654,6 +17546,11 @@ async function parseDroidIncremental({
             projectState,
           })
         : null;
+      if (projectContext?.configError && projectSessionTotals[sessionId]) {
+        // Inconclusive lookup: keep the previous project baseline and retry
+        // later, otherwise recovery would re-add the whole cumulative (#1242).
+        continue;
+      }
       const projectRef = projectContext?.projectRef || null;
       const projectKey = projectContext?.projectKey || null;
       const projectFileContext = buildProjectFileContext(projectContext);
@@ -16963,7 +17860,9 @@ function ompEntryTimestampMs(msg, entry) {
 // records are orders of magnitude smaller.
 const OMP_LIKE_MAX_RECORD_BYTES = 64 * 1024 * 1024;
 
-async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEntry, { recoverReadErrors = false } = {}) {
+const OMP_USAGE_KEY_BYTES = Buffer.from('"usage"');
+
+async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEntry, { mustContain = null, recoverReadErrors = false } = {}) {
   let stream;
   try {
     stream = fssync.createReadStream(filePath, { start: startOffset });
@@ -16976,6 +17875,7 @@ async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEn
     for await (const record of physicalJsonlRecords(stream, {
       invalidUtf8: "record",
       maxRecordBytes,
+      mustContain,
     })) {
       scannedEndOffset += record.physicalBytes;
       if (record.terminated) {
@@ -16983,14 +17883,14 @@ async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEn
         if (record.oversized || !record.utf8Valid || !record.line || !record.line.trim()) continue;
         let entry;
         try { entry = JSON.parse(record.line); } catch { continue; }
-        onEntry(entry);
+        onEntry(entry, committedEndOffset);
         continue;
       }
       // A final incomplete record may still be in the process of being written.
       if (record.oversized || !record.utf8Valid || !record.line || !record.line.trim()) break;
       let entry;
       try { entry = JSON.parse(record.line); } catch { break; }
-      onEntry(entry);
+      onEntry(entry, scannedEndOffset);
       committedEndOffset = scannedEndOffset;
       break;
     }
@@ -17031,6 +17931,12 @@ async function parseOmpLikeIncremental({
   const providerState =
     cursors[stateKey] && typeof cursors[stateKey] === "object" ? cursors[stateKey] : {};
   const seenIds = new Set(Array.isArray(providerState.seenIds) ? providerState.seenIds : []);
+  const omoResponseIds = stateKey === "omo" ? new Set(providerState.claudeResponseIds || []) : null;
+  // If Claude already ingested the response before OmO wrote its mirror,
+  // keep the original attribution and never add a second copy.
+  const claudeResponseIds = omoResponseIds
+    ? new Set((cursors.claudeHashes || []).map(claudeBareMessageId).filter(Boolean))
+    : null;
   const projectSeenIds = new Set(
     Array.isArray(providerState.projectSeenIds) ? providerState.projectSeenIds : [],
   );
@@ -17100,9 +18006,12 @@ async function parseOmpLikeIncremental({
     // Re-read from start if file shrunk (truncate/rewrite) or inode changed.
     const inodeChanged = typeof prevIno === "number" && prevIno !== stat.ino;
     const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
-    if (stat.size <= startOffset) continue;
+    const indexCommittedPrefix = omoResponseIds && startOffset > 0 && prevIno === stat.ino &&
+      prevEntry.claudeResponseIdsIndexed !== true;
+    if (stat.size <= startOffset && !indexCommittedPrefix) continue;
+    const readOffset = indexCommittedPrefix ? 0 : startOffset;
 
-    const committedEndOffset = await scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, (entry) => {
+    const committedEndOffset = await scanOmpLikeTranscript(filePath, readOffset, maxRecordBytes, (entry, end) => {
       // First line of each file is type:"session" (header) — skip all
       // non-message records.
       if (!entry || entry.type !== "message") return;
@@ -17117,9 +18026,10 @@ async function parseOmpLikeIncremental({
       // Dedup by top-level entry id (8-char string assigned by oh-my-pi).
       const entryId = typeof entry.id === "string" && entry.id ? entry.id : null;
       if (!entryId) return;
-      if (seenIds.has(entryId)) return;
-
-      recordsProcessed++;
+      const historical = end <= startOffset;
+      const alreadySeen = seenIds.has(entryId);
+      if (historical ? !alreadySeen : alreadySeen) return;
+      if (!historical) recordsProcessed++;
 
       const input = toNonNegativeInt(usage.input);
       const output = toNonNegativeInt(usage.output);
@@ -17141,7 +18051,7 @@ async function parseOmpLikeIncremental({
       // Entries with no resolvable timestamp are skipped — they cannot be
       // placed in a bucket.
       const tsMs = ompEntryTimestampMs(msg, entry);
-      if (tsMs == null) {
+      if (tsMs == null || !Number.isFinite(new Date(tsMs).getTime())) {
         seenIds.add(entryId);
         return;
       }
@@ -17149,6 +18059,18 @@ async function parseOmpLikeIncremental({
       const tsIso = new Date(tsMs).toISOString();
       const bucketStart = toUtcHalfHourStart(tsIso);
       if (!bucketStart) return;
+
+      const responseId = omoResponseIds ? normalizeModelInput(msg.responseId) : null;
+      if (historical) {
+        // Trust only an eligible record in the committed prefix whose entry
+        // identity is still in the original ingestion cursor.
+        if (responseId) omoResponseIds.add(responseId);
+        return;
+      }
+      if (responseId && claudeResponseIds.has(responseId)) {
+        seenIds.add(entryId);
+        return;
+      }
 
       // Use provided totalTokens when available; otherwise sum all components.
       // OmO folds reasoning into output, so the fallback must not add it again.
@@ -17174,6 +18096,7 @@ async function parseOmpLikeIncremental({
       addTotals(bucket.totals, delta);
       touchedBuckets.add(bucketKey(source, model, bucketStart));
       seenIds.add(entryId);
+      if (responseId) omoResponseIds.add(responseId);
       eventsAggregated++;
 
       if (cb) {
@@ -17185,12 +18108,13 @@ async function parseOmpLikeIncremental({
           bucketsQueued: touchedBuckets.size,
         });
       }
-    });
+    }, { mustContain: OMP_USAGE_KEY_BYTES });
 
     fileOffsets[filePath] = {
-      size: committedEndOffset,
+      size: Math.max(startOffset, committedEndOffset),
       mtimeMs: stat.mtimeMs,
       ino: stat.ino,
+      ...(omoResponseIds ? { claudeResponseIdsIndexed: true } : {}),
     };
   }
 
@@ -17233,6 +18157,11 @@ async function parseOmpLikeIncremental({
 
           const entryId = typeof entry.id === "string" && entry.id ? entry.id : null;
           if (!entryId || projectSeenIds.has(entryId)) return;
+          const responseId = omoResponseIds ? normalizeModelInput(msg.responseId) : null;
+          if (responseId && !omoResponseIds.has(responseId) && claudeResponseIds.has(responseId)) {
+            projectSeenIds.add(entryId);
+            return;
+          }
 
           const input = toNonNegativeInt(usage.input);
           const output = toNonNegativeInt(usage.output);
@@ -17283,7 +18212,7 @@ async function parseOmpLikeIncremental({
           addTotals(projectBucket.totals, delta);
           projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
           projectSeenIds.add(entryId);
-        });
+        }, { mustContain: OMP_USAGE_KEY_BYTES });
       }
 
       projectFileOffsets[filePath] = {
@@ -17328,6 +18257,7 @@ async function parseOmpLikeIncremental({
     ...providerState,
     seenIds: cappedSeen,
     fileOffsets,
+    ...(omoResponseIds ? { claudeResponseIds: [...omoResponseIds].slice(-100_000) } : {}),
     ...(projectEnabled
       ? {
           projectSeenIds: cappedProjectSeen,
@@ -17534,6 +18464,223 @@ function resolvePrimeAgentDefaultModel() {
   return "prime-agent-unknown";
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// DeepAI Code (DeepAI's Electron coding agent, ~/.deepai-code) — passive reader
+//
+// DeepAI Code embeds pi and launches it with its own agent directory, so the
+// sessions are plain pi JSONL and reuse the pi-family parser verbatim:
+//   ~/.deepai-code/userdata/deepai/pi/<scope>/sessions/--<cwd>--/<ts>_<id>.jsonl
+//
+// Records carry pi-shaped usage (input excludes cacheRead) and every message is
+// stamped provider:"deepai" with a DeepAI gateway model id (deepseek-v4.1-flash,
+// glm-5.3-flash, deepai-cyber, ...). DeepAI bills these through its own plan and
+// the app always reports usage.cost.total = 0, so the cost block is ignored and
+// normal pricing applies. The app ships signed-release only, so it lands in a
+// userdata dir (`~/.deepai-code/userdata`) rather than a roamed profile.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const DEEPAI_CODE_SOURCE = "deepai";
+
+function resolveDeepaiCodeUserdataDir(env = process.env) {
+  if (env.TOKENTRACKER_DEEPAI_CODE_USERDATA) {
+    return expandHomePath(env.TOKENTRACKER_DEEPAI_CODE_USERDATA.trim(), env);
+  }
+  const home = env.HOME || require("node:os").homedir();
+  if (process.platform === "win32") {
+    return pickWin32ProviderPath({
+      env,
+      nativeValue: path.join(home, ".deepai-code", "userdata"),
+      wslProviderDir: ".deepai-code/userdata",
+    });
+  }
+  return path.join(home, ".deepai-code", "userdata");
+}
+
+// Each embedded pi runtime keeps its own agent dir at
+// <userdata>/deepai/pi/<scope>/ — today only "deepai", but the scope segment
+// is app-owned, so discover them instead of hardcoding one.
+function resolveDeepaiCodeAgentDirs(env = process.env) {
+  if (env.TOKENTRACKER_DEEPAI_CODE_AGENT_DIR) {
+    return [expandHomePath(env.TOKENTRACKER_DEEPAI_CODE_AGENT_DIR.trim(), env)];
+  }
+  const userdataDir = resolveDeepaiCodeUserdataDir(env);
+  if (!userdataDir) return [];
+  const piRoot = path.join(userdataDir, "deepai", "pi");
+  const discovered = [];
+  let entries = [];
+  try { entries = fssync.readdirSync(piRoot, { withFileTypes: true }); } catch { entries = []; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const agentDir = path.join(piRoot, entry.name);
+    if (fssync.existsSync(path.join(agentDir, "sessions"))) discovered.push(agentDir);
+  }
+  if (discovered.length > 0) {
+    discovered.sort((a, b) => a.localeCompare(b));
+    return discovered;
+  }
+  // No sessions on disk yet — return the canonical path so status can report
+  // it consistently with the other passive providers.
+  return [path.join(piRoot, "deepai")];
+}
+
+function resolveDeepaiCodeSessionsDir(env = process.env) {
+  const agentDirs = resolveDeepaiCodeAgentDirs(env);
+  return agentDirs.length > 0 ? path.join(agentDirs[0], "sessions") : null;
+}
+
+// Same discovery walk as pi/OmO; the agent dirs are DeepAI-owned paths, so the
+// shared helper is reused instead of duplicated.
+function resolveDeepaiCodeSessionFiles(env = process.env) {
+  const files = [];
+  for (const agentDir of resolveDeepaiCodeAgentDirs(env)) {
+    files.push(...collectPiStyleSessionFiles(agentDir));
+  }
+  files.sort((a, b) => a.localeCompare(b));
+  return files;
+}
+
+async function parseDeepaiCodeIncremental(options = {}) {
+  return parsePiLikeIncremental({
+    ...options,
+    // Own state key: DeepAI Code must never share pi's seenIds/offsets, or
+    // alternating syncs between the two roots would drop or replay messages.
+    stateKey: "deepai",
+    resolveSessionFiles: resolveDeepaiCodeSessionFiles,
+    resolveDefaultModel: () => `${DEEPAI_CODE_SOURCE}-unknown`,
+    sourceForProvider: () => DEEPAI_CODE_SOURCE,
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// free-pi (npx free-pi-cli) — passive reader
+//
+// free-pi-cli runs the pi coding agent preconfigured against the free-pi proxy
+// (ads + a daily allowance pay for inference), and launches it with a private
+// agent dir so an existing ~/.pi install is never read or written:
+//   ~/.free-pi/agent/sessions/--<cwd-encoded>--/<timestamp>_<session-id>.jsonl
+// pi-launch.ts points the child process's PI_CODING_AGENT_DIR at that dir, so
+// this is an independent install root rather than pi's own agent dir.
+//
+// Records are plain pi JSONL, so the pi-family parser is reused verbatim: usage
+// carries `input` without cacheRead, `cacheRead`/`cacheWrite` separately, and
+// `reasoning` as a subset of output (never added twice). Every row is stamped
+// source "free-pi" instead of pi's routed `pi-<provider>` sources: free-pi is
+// one distro behind one proxy, and the catalog model id on each message already
+// carries the pricing, so there is no backend split to keep apart.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const FREE_PI_SOURCE = "free-pi";
+
+function resolveFreePiHome(env = process.env) {
+  if (env.TOKENTRACKER_FREE_PI_HOME) {
+    return expandHomePath(env.TOKENTRACKER_FREE_PI_HOME.trim(), env);
+  }
+  const home = env.HOME || require("node:os").homedir();
+  if (process.platform === "win32") {
+    // A settings-only WSL home must not hide a native sessions directory.
+    // Qualify during discovery so another WSL distro can also be selected.
+    const paths = resolveInstallPaths({
+      nativeValue: path.join(home, ".free-pi"),
+      wslDir: ".free-pi",
+      requireAnyChild: [path.join("agent", "sessions")],
+    }, env, { existsSync: p => fssync.statSync(p, { throwIfNoEntry: false })?.isDirectory() });
+    return paths.native || paths.wsl;
+  }
+  return path.join(home, ".free-pi");
+}
+
+// PI_CODING_AGENT_DIR is deliberately not honored here: free-pi sets it for its
+// own child process only, and reading it would point this reader at a real pi
+// install (whose sessions the pi parser already counts).
+function resolveFreePiAgentDir(env = process.env) {
+  if (env.TOKENTRACKER_FREE_PI_AGENT_DIR) {
+    return expandHomePath(env.TOKENTRACKER_FREE_PI_AGENT_DIR.trim(), env);
+  }
+  const freePiHome = resolveFreePiHome(env);
+  return freePiHome ? path.join(freePiHome, "agent") : null;
+}
+
+// Compare the directory that is walked, including installs that symlink just
+// "sessions". A missing or inaccessible sessions directory cannot be claimed.
+function sessionsDirectoryIdentity(agentDir) {
+  if (!agentDir) return null;
+  try {
+    const dir = fssync.realpathSync.native(path.join(agentDir, "sessions"));
+    const stat = fssync.statSync(dir, { bigint: true });
+    if (!stat.isDirectory()) return null;
+    // Mount aliases may retain different real paths to the same directory.
+    return stat.dev && stat.ino ? `id:${stat.dev}:${stat.ino}` : dir;
+  } catch {
+    return null;
+  }
+}
+
+function piInstallSelections(env) {
+  return process.platform === "win32" && wsl.getWslMode(env) === "both"
+    ? ["native-only", "wsl-only"].map(mode => ({ ...env, TOKENTRACKER_WSL_MODE: mode }))
+    : [env];
+}
+
+function resolveFreePiInstalls(env = process.env, sourceAllowed = () => true) {
+  const selections = piInstallSelections(env);
+  const installs = new Map();
+  for (const selection of selections) {
+    const agentDir = resolveFreePiAgentDir(selection);
+    const sessions = sessionsDirectoryIdentity(agentDir);
+    if (sessions && !installs.has(sessions)) installs.set(sessions, agentDir);
+  }
+
+  const agentDirs = [];
+  let collision = null;
+  if (!installs.size) return { agentDirs, collision };
+  // Match sync's reader gates before looking up ownership across installs.
+  // An explicit override in one environment can alias the other install.
+  // Pi is the only reader that shares per-file cursors with free-pi, so only an
+  // out-of-scope pi may hand its directory over for one scan and resume from
+  // free-pi's offset later. oh-my-pi and OmO keep ownership even when a scoped
+  // sync excludes them; otherwise the next full scan would replay every
+  // transcript free-pi counted.
+  const owners = new Map();
+  const readers = [
+    ["omp", "oh-my-pi", resolveOmpAgentDir, null, false],
+    ["pi", "pi", resolvePiAgentDir, piAgentDirCollidesWithOmp, true],
+    ["omo", "OmO", resolveOmoAgentDir, omoAgentDirCollidesWithOmp, false],
+  ];
+  for (const [source, label, resolveDir, skipped, scopedHandoff] of readers) {
+    if (skipped?.(env)) continue;
+    if (scopedHandoff && !sourceAllowed(source)) continue;
+    for (const selection of selections) {
+      const sessions = sessionsDirectoryIdentity(resolveDir(selection));
+      if (sessions && !owners.has(sessions)) owners.set(sessions, label);
+    }
+  }
+  for (const [sessions, agentDir] of installs) {
+    if (owners.has(sessions)) collision ??= owners.get(sessions);
+    else agentDirs.push(agentDir);
+  }
+  return { agentDirs, collision: agentDirs.length ? null : collision };
+}
+
+function freePiAgentDirCollision(env = process.env, sourceAllowed) {
+  return resolveFreePiInstalls(env, sourceAllowed).collision;
+}
+
+function resolveFreePiSessionFiles(env = process.env, installs = resolveFreePiInstalls(env)) {
+  return installs.agentDirs.flatMap(collectPiStyleSessionFiles);
+}
+
+async function parseFreePiIncremental(options = {}) {
+  return parsePiLikeIncremental({
+    ...options,
+    // Distinct attribution and provider-wide IDs; only a physical file or
+    // copied turn from the same sessions root can cross a Pi/Free Pi handoff.
+    stateKey: "freePi",
+    resolveSessionFiles: resolveFreePiSessionFiles,
+    resolveDefaultModel: () => `${FREE_PI_SOURCE}-unknown`,
+    sourceForProvider: () => FREE_PI_SOURCE,
+  });
+}
+
 // Pi is a router: the same session can send turns to Anthropic, GitHub
 // Copilot, or another backend. Keep provider names in the queue source so
 // those turns cannot collapse into one bucket (or inherit the wrong pricing).
@@ -17572,6 +18719,441 @@ function readPiMessageEntry(entry) {
   };
 }
 
+function piCreationTime(stat) {
+  // Some filesystems report ctime as birthtime. Appends change ctime.
+  return stat.birthtimeMs > 0 && Number.isFinite(stat.ctimeMs) && stat.birthtimeMs !== stat.ctimeMs
+    ? stat.birthtimeMs
+    : null;
+}
+
+// NTFS file indexes can exceed JS's safe integer range. Different files can
+// have the very same numeric stat.ino, mtime, birthtime and session header.
+// Keep the ordinary numeric fields for compatibility, plus an exact string
+// when needed. Never persist a BigInt in the JSON cursor.
+async function piSessionStat(target) {
+  const read = opts => typeof target === "string" ? fs.stat(target, opts) : target.stat(opts);
+  const stat = await read();
+  if (!Number.isSafeInteger(stat.ino)) {
+    const exact = await read({ bigint: true });
+    stat.inoExact = String(exact.ino);
+  }
+  return stat;
+}
+
+// Cursors written before device IDs can still identify a renamed file when
+// the old directory confirms the device and the inode predates the cursor.
+function legacyPiCursorDevice(file, entry, stat) {
+  try {
+    const prior = fssync.statSync(file);
+    if (prior.ino === stat.ino && prior.dev === stat.dev) return prior.dev;
+  } catch (err) {
+    if (err.code !== "ENOENT") return null;
+  }
+  const birthtime = piCreationTime(stat);
+  if (!stat.ino || (birthtime !== null && !(birthtime <= entry.mtimeMs))) return null;
+  try { return fssync.statSync(path.dirname(file)).dev; } catch { return null; }
+}
+
+// Pi and Free Pi may discover one physical file through different mount paths.
+// Usage and project progress are independent, as are the providers' global IDs.
+function piPhysicalOffsets(offsets, peerOffsets, seenIds, peerSeen) {
+  const byInode = new Map();
+  const peerSeenIds = new Set(Array.isArray(peerSeen) ? peerSeen : []);
+  let sequence = 0;
+  function remember(file, entry, legacySeenIds) {
+    if (typeof entry?.ino !== "number") return;
+    sequence = Math.max(sequence, entry.sequence || 0);
+    const matches = byInode.get(entry.ino) || [];
+    matches.push({ file, entry, legacySeenIds });
+    byInode.set(entry.ino, matches);
+  }
+  for (const [file, entry] of Object.entries(offsets)) remember(file, entry, seenIds);
+  for (const [file, entry] of Object.entries(peerOffsets || {})) remember(file, entry, peerSeenIds);
+
+  function get(file, stat, prefixHash) {
+    const birthtime = piCreationTime(stat);
+    let latest = null;
+    for (const candidate of byInode.get(stat.ino) || []) {
+      // Some filesystems expose zero for inode. Compare real paths there.
+      if (!stat.ino && candidate.file !== file) {
+        try {
+          if (fssync.realpathSync.native(candidate.file) !== fssync.realpathSync.native(file)) continue;
+        } catch { continue; }
+      }
+      const entry = candidate.entry;
+      if (entry.inoExact && entry.inoExact !== stat.inoExact) continue;
+      if (stat.inoExact && !entry.inoExact && candidate.file !== file) {
+        // A legacy rounded ID cannot prove a cross-path handoff. Require the
+        // old path to identify the same physical file before sharing offsets.
+        try {
+          const prior = fssync.statSync(candidate.file, { bigint: true });
+          if (String(prior.ino) !== stat.inoExact) continue;
+        } catch { continue; }
+      }
+      const device = entry.dev ?? legacyPiCursorDevice(candidate.file, entry, stat);
+      if (device !== stat.dev) continue;
+      const previousBirthtime = piCreationTime(entry);
+      if (birthtime !== null && previousBirthtime !== null && birthtime !== previousBirthtime) continue;
+      // A matching birthtime does not prove the prefix is intact: rewriting the
+      // file in place keeps it but can replace the session header. Appends keep
+      // the first record, so a genuine resume still matches the saved hash.
+      if (entry.prefixHash && prefixHash && entry.prefixHash !== prefixHash) continue;
+      const currentSequence = entry.sequence || 0;
+      const latestSequence = latest?.entry.sequence || 0;
+      // A newer scan wins even after truncation or a backwards mtime change.
+      // Legacy entries have no sequence; choose the newest observed mtime.
+      if (!latest || currentSequence > latestSequence ||
+          (currentSequence === latestSequence &&
+            (entry.mtimeMs > latest.entry.mtimeMs ||
+              (entry.mtimeMs === latest.entry.mtimeMs && entry.size > latest.entry.size)))) {
+        latest = candidate;
+      }
+    }
+    if (latest) return latest;
+    // Older path-only cursors can still be resumed on their original path.
+    const own = offsets[file];
+    return own && typeof own.ino !== "number"
+      ? { entry: own, legacySeenIds: seenIds }
+      : { entry: {} };
+  }
+
+  function save(file, stat, size, messageIds, prefixHash) {
+    const entry = {
+      size, mtimeMs: stat.mtimeMs, ino: stat.ino,
+      ...(stat.inoExact ? { inoExact: stat.inoExact } : {}),
+      dev: stat.dev, birthtimeMs: stat.birthtimeMs, ctimeMs: stat.ctimeMs, prefixHash,
+      sequence: ++sequence,
+      messageIds,
+    };
+    offsets[file] = entry;
+    remember(file, entry, seenIds);
+  }
+  return { get, save };
+}
+
+async function recoverPiFileMessageIds(handle, stat, previous, readEntry) {
+  const { entry, legacySeenIds } = previous;
+  const priorSize = Number(entry.size) || 0;
+  const prefixSize = Math.min(priorSize, stat.size);
+  if (prefixSize <= 0) return [];
+  const ids = new Set();
+
+  // Migrate just the consumed portion of this file. If it already shrank,
+  // only the previous reader's known IDs can establish a retained record.
+  const shrank = stat.size < priorSize;
+  for await (const { line } of piSessionRecords(handle, 0, prefixSize)) {
+    const record = readPiUsageRecord(line, readEntry);
+    if (record && (!shrank || legacySeenIds?.has(record.id))) ids.add(record.id);
+  }
+  // Older Pi builds could count a valid final JSON record before its newline
+  // arrived, but left the byte cursor at the previous newline. Recover that
+  // record only if it is still the unchanged tail and was already seen.
+  if (legacySeenIds?.size && priorSize < stat.size && entry.mtimeMs === stat.mtimeMs) {
+    for await (const { line, terminated } of piSessionRecords(handle, priorSize, stat.size)) {
+      if (!terminated) {
+        const record = readPiUsageRecord(line, readEntry);
+        if (record && legacySeenIds.has(record.id)) ids.add(record.id);
+      }
+      break;
+    }
+  }
+  return [...ids];
+}
+
+async function* readPiSessionBytes(handle, start, end) {
+  const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(0, end - start)));
+  let offset = start;
+  while (offset < end) {
+    const length = Math.min(buffer.length, end - offset);
+    const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    if (!bytesRead) break;
+    offset += bytesRead;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
+function piSessionRecords(handle, start, end) {
+  return physicalJsonlRecords(readPiSessionBytes(handle, start, end), { invalidUtf8: "record" });
+}
+
+async function readPiSessionPrefixHash(handle, stat) {
+  const limit = 4096;
+  const buffer = Buffer.allocUnsafe(Math.min(stat.size, limit));
+  let size = 0;
+  for await (const chunk of readPiSessionBytes(handle, 0, buffer.length)) {
+    chunk.copy(buffer, size);
+    size += chunk.length;
+    const newline = buffer.subarray(0, size).indexOf(0x0a);
+    if (newline !== -1) {
+      return crypto.createHash("sha256").update(buffer.subarray(0, newline + 1)).digest("hex");
+    }
+  }
+  // A short, unfinished first record cannot identify the session yet.
+  return size === limit ? crypto.createHash("sha256").update(buffer).digest("hex") : null;
+}
+
+function readPiUsageRecord(line, readEntry) {
+  if (!line) return null;
+  let entry;
+  try { entry = JSON.parse(line); } catch { return null; }
+  const record = readEntry(entry);
+  const message = record?.message;
+  return record?.id && message?.role === "assistant" && message.usage && typeof message.usage === "object"
+    ? record
+    : null;
+}
+
+function piUsageDelta(record, { fallbackModel, separateReasoning, sourceForProvider }) {
+  const msg = record.message;
+  const usage = msg.usage;
+  const input = toNonNegativeInt(usage.input);
+  const output = toNonNegativeInt(usage.output);
+  const cacheRead = toNonNegativeInt(usage.cacheRead);
+  const cacheWrite = toNonNegativeInt(usage.cacheWrite);
+  const reasoningTokens = toNonNegativeInt(usage.reasoningTokens);
+  if (!input && !output && !cacheRead && !cacheWrite && !reasoningTokens) return null;
+
+  const timestamp = Number(msg.timestamp);
+  const tsMs = Number.isFinite(timestamp) && timestamp > 0
+    ? timestamp
+    : (typeof record.timestamp === "string" && record.timestamp ? Date.parse(record.timestamp) : NaN);
+  const bucketStart = toUtcHalfHourStart(tsMs);
+  if (!bucketStart) return null;
+  const totalTokens =
+    Number.isFinite(Number(usage.totalTokens)) && Number(usage.totalTokens) > 0
+      ? toNonNegativeInt(usage.totalTokens)
+      : input + output + cacheRead + cacheWrite + (separateReasoning ? reasoningTokens : 0);
+  return {
+    bucketStart,
+    model: normalizeModelInput(msg.model) || fallbackModel,
+    source: sourceForProvider(msg.provider),
+    delta: {
+      input_tokens: input,
+      cached_input_tokens: cacheRead,
+      cache_creation_input_tokens: cacheWrite,
+      output_tokens: output,
+      reasoning_output_tokens: reasoningTokens,
+      total_tokens: totalTokens,
+      conversation_count: 1,
+    },
+  };
+}
+
+async function readPiFileProjectContext(handle, size, resolveProject) {
+  for await (const { line } of piSessionRecords(handle, 0, Math.min(size, PI_STYLE_HEADER_SCAN_MAX_BYTES + 1))) {
+    const cwd = piStyleCwdFromLine(line);
+    if (cwd !== undefined) return cwd ? resolveProject(cwd) : null;
+  }
+  return null;
+}
+
+async function scanPiSessionFile({
+  filePath, offsets, physicalOffsets, seenIds, readEntry, usageOptions, resolveProject,
+}) {
+  // Retry a replacement once. A busy, unreadable, or removed file can wait for
+  // the next sync; neither its cursor nor any of its staged rows has been
+  // published, and one bad session must not abort the rest of the provider.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let handle;
+    try {
+      handle = await fs.open(filePath, "r");
+    } catch {
+      // Leave the cursor untouched and move on to the next session file.
+      if (attempt === 0) continue;
+      return null;
+    }
+    try {
+      const stat = await piSessionStat(handle);
+      if (!stat.isFile()) return null;
+      const prefixHash = physicalOffsets ? await readPiSessionPrefixHash(handle, stat) : null;
+      const previous = physicalOffsets?.get(filePath, stat, prefixHash);
+      const prevEntry = previous ? previous.entry : offsets[filePath] || {};
+      const prevSize = Number(prevEntry.size) || 0;
+      const inodeChanged = typeof prevEntry.ino === "number" && prevEntry.ino !== stat.ino;
+      const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
+      const priorIds = previous && (Array.isArray(prevEntry.messageIds)
+        ? prevEntry.messageIds
+        : await recoverPiFileMessageIds(handle, stat, previous, readEntry));
+      if (!physicalOffsets && stat.size <= startOffset) return null;
+
+      // An unchanged physical cursor can share its immutable history with the
+      // next cursor. Only build a lookup when there are new bytes to scan.
+      let messageIds = priorIds;
+      const records = new Map();
+      let project = null;
+      let size = startOffset;
+      if (stat.size > startOffset) {
+        if (resolveProject) project = await readPiFileProjectContext(handle, stat.size, resolveProject);
+        if (!resolveProject || (project?.context?.projectKey && project?.context?.projectRef)) {
+          const replayIds = previous ? new Set(priorIds) : null;
+          let scanned = startOffset;
+          for await (const { line, physicalBytes, terminated } of piSessionRecords(handle, startOffset, stat.size)) {
+            scanned += physicalBytes;
+            // A valid final record can be counted before its newline arrives.
+            // Keep that fragment outside the byte cursor for the next read.
+            if (terminated) size = scanned;
+            const record = readPiUsageRecord(line, readEntry);
+            if (!record || replayIds?.has(record.id)) continue;
+            replayIds?.add(record.id);
+            if (seenIds.has(record.id) || records.has(record.id)) continue;
+            records.set(record.id, piUsageDelta(record, usageOptions));
+          }
+          if (replayIds) messageIds = [...replayIds];
+        }
+      }
+
+      const opened = await piSessionStat(handle);
+      const current = await piSessionStat(filePath);
+      if (!current.isFile() || current.dev !== opened.dev || current.ino !== opened.ino ||
+          current.inoExact !== opened.inoExact ||
+          (!current.ino && (current.ctimeMs !== opened.ctimeMs || current.size !== opened.size)) ||
+          opened.size < stat.size || (opened.size === stat.size && opened.mtimeMs !== stat.mtimeMs)) {
+        continue;
+      }
+      if (prefixHash && opened.ctimeMs !== stat.ctimeMs &&
+          prefixHash !== await readPiSessionPrefixHash(handle, opened)) {
+        continue;
+      }
+      return { stat: opened, size, messageIds, prefixHash, records, project };
+    } catch (err) {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    } finally {
+      await handle?.close();
+    }
+  }
+  return null;
+}
+
+// Track the physical sessions root that produced an ID, not just the inode
+// of its transcript: Pi forks copy old turns into a genuinely new file.
+// Classify paths using the same native/WSL selections as discovery. Pi's
+// extra Multica directory is not a Free Pi install and gets no shared scope.
+function piRootForFile(env, key) {
+  const resolve = key === "pi" ? resolvePiAgentDir : resolveFreePiAgentDir;
+  const roots = [];
+  for (const selection of piInstallSelections(env)) {
+    const dir = resolve(selection);
+    const identity = sessionsDirectoryIdentity(dir);
+    if (identity) roots.push({ dir: path.resolve(dir, "sessions"), identity });
+  }
+  if (!roots.length) return null;
+  roots.sort((a, b) => b.dir.length - a.dir.length);
+  const within = (dir, file) => {
+    const relative = path.relative(dir, file);
+    return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+  };
+  let physicalRoots;
+  return (file, allowAlias = false) => {
+    const match = roots.find(root => within(root.dir, file));
+    if (match || !allowAlias) return match?.identity;
+    // A pre-upgrade cursor might have used a different path to this install,
+    // e.g. a symlinked home directory. Resolve the parent, not the transcript:
+    // the legacy file itself still has to pass the identity checks below.
+    physicalRoots ??= roots.flatMap(root => {
+      try { return [{ ...root, dir: fssync.realpathSync.native(root.dir) }]; } catch { return []; }
+    }).sort((a, b) => b.dir.length - a.dir.length);
+    try {
+      const physicalFile = path.join(fssync.realpathSync.native(path.dirname(file)), path.basename(file));
+      return physicalRoots.find(root => within(root.dir, physicalFile))?.identity;
+    } catch {
+      return null;
+    }
+  };
+}
+
+async function loadPiIdOrigins(state, key, roots, readEntry) {
+  const origins = new Map();
+  if (!state) return origins;
+  const stored = state[key + "ByRoot"];
+  if (stored) {
+    for (const [root, ids] of Object.entries(stored)) {
+      if (Array.isArray(ids)) for (const id of ids) origins.set(id, root);
+    }
+  }
+  if (!roots) return origins;
+
+  // Pre-upgrade cursors have provider-wide IDs but no root labels. Recover
+  // only IDs evidenced by a consumed file in that root. Never import the
+  // whole global set: the peer may have also scanned unrelated installs.
+  const seen = new Set(Array.isArray(state[key]) ? state[key] : []);
+  // A previous migration may have left the map incomplete. Revisit only
+  // unlabeled IDs; already-proven labels survive deleted or moved sessions.
+  const unlabeled = new Set([...seen].filter(id => !origins.has(id)));
+  if (!unlabeled.size) return origins;
+  const offsets = key === "seenIds" ? state.fileOffsets : state.projectFileOffsets;
+  for (const [file, entry] of Object.entries(offsets || {})) {
+    let root = roots(file, path.isAbsolute(file)) || null;
+    let ids = Array.isArray(entry?.messageIds) ? entry.messageIds : null;
+    if (ids && !ids.some(id => unlabeled.has(id))) continue;
+    // A previous install can still disprove ownership: its IDs were counted
+    // before a shared root skipped them as duplicates. Recover only a known
+    // consumed transcript prefix, using the same file identity checks. Its
+    // null root can mark an ID ambiguous, never make it eligible for sharing.
+    const historical = !root && !ids && path.isAbsolute(file) &&
+      path.extname(file) === ".jsonl" && path.normalize(file).split(path.sep).includes("sessions") &&
+      Number.isSafeInteger(entry?.size) && entry.size > 0;
+    if ((root || historical) && Number.isFinite(entry?.ino)) {
+      let handle;
+      try {
+        const flags = fssync.constants.O_RDONLY | fssync.constants.O_NONBLOCK | fssync.constants.O_NOFOLLOW;
+        handle = await fs.open(file, flags);
+        const stat = await piSessionStat(handle);
+        const birth = piCreationTime(stat);
+        const savedBirth = piCreationTime(entry);
+        if (!stat.isFile() || stat.ino !== entry.ino ||
+            (entry.inoExact && stat.inoExact !== entry.inoExact) || (entry.dev != null && entry.dev !== stat.dev) ||
+            (birth !== null && savedBirth !== null && birth !== savedBirth) ||
+            (entry.prefixHash && await readPiSessionPrefixHash(handle, stat) !== entry.prefixHash)) {
+          root = null;
+        } else if (!ids) {
+          ids = await recoverPiFileMessageIds(handle, stat, { entry, legacySeenIds: seen }, readEntry);
+        }
+      } catch {
+        root = null; // Removed, unreadable or replaced: do not guess its origin.
+      } finally {
+        await handle?.close();
+      }
+    } else {
+      root = null;
+    }
+    // A missing transcript with no saved IDs offers no evidence either way.
+    // Do not erase the provenance independently verified in other files.
+    if (!ids) continue;
+    for (const id of ids) {
+      if (!unlabeled.has(id)) continue;
+      // Per-file history also contains skipped duplicates. If two different
+      // roots saw the same ID, it does not establish *which* root counted it.
+      if (!origins.has(id)) origins.set(id, root);
+      else if (origins.get(id) !== root) origins.set(id, null);
+    }
+  }
+  return origins;
+}
+
+async function piScopedDedupe(state, peer, key, roots, peerRoots, readEntry) {
+  const own = await loadPiIdOrigins(state, key, roots, readEntry);
+  const other = await loadPiIdOrigins(peer, key, peerRoots, readEntry);
+  return {
+    accept(id, root) {
+      if (!root) return true;
+      if (other.get(id) === root) return false;
+      own.set(id, root);
+      return true;
+    },
+    // Keep root provenance on exactly the same bounded horizon as seenIds.
+    // Group by root so its path or device/inode isn't repeated for every ID.
+    byRoot(cappedIds) {
+      const grouped = Object.create(null);
+      for (const id of cappedIds) {
+        const root = own.get(id);
+        if (root) (grouped[root] ??= []).push(id);
+      }
+      return { ...grouped };
+    },
+  };
+}
+
 async function parsePiLikeIncremental({
   sessionFiles,
   cursors,
@@ -17601,6 +19183,14 @@ async function parsePiLikeIncremental({
   const projectSeenIds = new Set(Array.isArray(providerState.projectSeenIds) ? providerState.projectSeenIds : []);
   const projectFileOffsets = { ...(providerState.projectFileOffsets || {}) };
 
+  const peerKey = stateKey === "pi" ? "freePi" : stateKey === "freePi" ? "pi" : null;
+  const peer = peerKey && cursors[peerKey];
+  const usageOffset = peerKey && piPhysicalOffsets(fileOffsets, peer?.fileOffsets, seenIds, peer?.seenIds);
+  const projectOffset = peerKey && piPhysicalOffsets(
+    projectFileOffsets, peer?.projectFileOffsets, projectSeenIds, peer?.projectSeenIds,
+  );
+  const separateReasoning = stateKey !== "freePi";
+
   const files = Array.isArray(sessionFiles)
     ? sessionFiles
     : resolveSessionFiles(env || process.env);
@@ -17615,6 +19205,13 @@ async function parsePiLikeIncremental({
     };
     return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0, projectBucketsQueued: 0 };
   }
+
+  const currentEnv = env || process.env;
+  const roots = peerKey && piRootForFile(currentEnv, stateKey);
+  const peerRoots = peerKey && piRootForFile(currentEnv, peerKey);
+  const usageScope = peerKey && await piScopedDedupe(providerState, peer, "seenIds", roots, peerRoots, readEntry);
+  const projectScope = peerKey && projectEnabled &&
+    await piScopedDedupe(providerState, peer, "projectSeenIds", roots, peerRoots, readEntry);
 
   const hourlyState = normalizeHourlyState(cursors?.hourly);
   const touchedBuckets = new Set();
@@ -17644,283 +19241,120 @@ async function parsePiLikeIncremental({
   let recordsProcessed = 0;
   let eventsAggregated = 0;
 
+  const usageOptions = { fallbackModel, separateReasoning, sourceForProvider };
   for (let fileIdx = 0; fileIdx < files.length; fileIdx++) {
     const filePath = files[fileIdx];
-    let stat;
-    try { stat = fssync.statSync(filePath); } catch { continue; }
-
-    const prevEntry = fileOffsets[filePath] || {};
-    const prevSize = Number(prevEntry.size) || 0;
-    const prevIno = prevEntry.ino;
-    const inodeChanged = typeof prevIno === "number" && prevIno !== stat.ino;
-    const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
-    if (stat.size <= startOffset) continue;
-
-    let stream;
-    let streamedBytes = 0;
-    let lastCompleteOffset = startOffset;
-    try {
-      stream = fssync.createReadStream(filePath, {
-        encoding: "utf8",
-        start: startOffset,
-      });
-    } catch { continue; }
-    // readline emits an unterminated final fragment as if it were a line. If
-    // the producer is still writing that JSON object, parsing fails; advancing
-    // to stat.size here would then lose the completed record forever. Track the
-    // last physical newline and commit only through that byte boundary.
-    stream.on("data", (chunk) => {
-      let searchFrom = 0;
-      let newlineIndex;
-      while ((newlineIndex = chunk.indexOf("\n", searchFrom)) !== -1) {
-        lastCompleteOffset = startOffset
-          + streamedBytes
-          + Buffer.byteLength(chunk.slice(0, newlineIndex + 1), "utf8");
-        searchFrom = newlineIndex + 1;
-      }
-      streamedBytes += Buffer.byteLength(chunk, "utf8");
+    const scan = await scanPiSessionFile({
+      filePath, offsets: fileOffsets, physicalOffsets: usageOffset, seenIds, readEntry, usageOptions,
     });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    for await (const line of rl) {
-      if (!line || !line.trim()) continue;
-      let entry;
-      try { entry = JSON.parse(line); } catch { continue; }
-
-      const record = readEntry(entry);
-      if (!record) continue;
-
-      const msg = record.message;
-      if (!msg || msg.role !== "assistant") continue;
-
-      const usage = msg.usage;
-      if (!usage || typeof usage !== "object") continue;
-
-      const entryId = record.id;
-      if (!entryId) continue;
-      if (seenIds.has(entryId)) continue;
-
+    if (!scan) continue;
+    const root = roots?.(filePath);
+    for (const [id, usage] of scan.records) {
+      if (usageScope && !usageScope.accept(id, root)) continue;
       recordsProcessed++;
-
-      const input = toNonNegativeInt(usage.input);
-      const output = toNonNegativeInt(usage.output);
-      const cacheRead = toNonNegativeInt(usage.cacheRead);
-      const cacheWrite = toNonNegativeInt(usage.cacheWrite);
-      const reasoningTokens = toNonNegativeInt(usage.reasoningTokens);
-
-      if (
-        input === 0 &&
-        output === 0 &&
-        cacheRead === 0 &&
-        cacheWrite === 0 &&
-        reasoningTokens === 0
-      ) {
-        seenIds.add(entryId);
-        continue;
-      }
-
-      let tsMs = null;
-      if (Number.isFinite(Number(msg.timestamp)) && Number(msg.timestamp) > 0) {
-        tsMs = Number(msg.timestamp);
-      } else if (typeof record.timestamp === "string" && record.timestamp) {
-        const parsed = Date.parse(record.timestamp);
-        if (Number.isFinite(parsed) && parsed > 0) tsMs = parsed;
-      }
-      if (tsMs == null) {
-        seenIds.add(entryId);
-        continue;
-      }
-
-      const tsIso = new Date(tsMs).toISOString();
-      const bucketStart = toUtcHalfHourStart(tsIso);
-      if (!bucketStart) continue;
-
-      const totalTokens =
-        Number.isFinite(Number(usage.totalTokens)) && Number(usage.totalTokens) > 0
-          ? toNonNegativeInt(usage.totalTokens)
-          : input + output + cacheRead + cacheWrite + reasoningTokens;
-
-      const model = normalizeModelInput(msg.model) || fallbackModel;
-      const source = sourceForProvider(msg.provider);
-
-      const delta = {
-        input_tokens: input,
-        cached_input_tokens: cacheRead,
-        cache_creation_input_tokens: cacheWrite,
-        output_tokens: output,
-        reasoning_output_tokens: reasoningTokens,
-        total_tokens: totalTokens,
-        conversation_count: 1,
-      };
-
+      seenIds.add(id);
+      if (!usage) continue;
+      const { source, model, bucketStart, delta } = usage;
       const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
       addTotals(bucket.totals, delta);
       touchedBuckets.add(bucketKey(source, model, bucketStart));
-      seenIds.add(entryId);
       eventsAggregated++;
-
-      if (cb) {
-        cb({
-          index: fileIdx + 1,
-          total: files.length,
-          recordsProcessed,
-          eventsAggregated,
-          bucketsQueued: touchedBuckets.size,
-        });
-      }
+      cb?.({
+        index: fileIdx + 1,
+        total: files.length,
+        recordsProcessed,
+        eventsAggregated,
+        bucketsQueued: touchedBuckets.size,
+      });
     }
-
-    let postStat = stat;
-    try { postStat = fssync.statSync(filePath); } catch {}
-    fileOffsets[filePath] = {
-      size: Math.min(lastCompleteOffset, postStat.size),
-      mtimeMs: postStat.mtimeMs,
-      ino: postStat.ino,
-    };
+    const { stat, size, messageIds, prefixHash } = scan;
+    if (usageOffset) usageOffset.save(filePath, stat, size, messageIds, prefixHash);
+    else fileOffsets[filePath] = { size, mtimeMs: stat.mtimeMs, ino: stat.ino };
   }
 
-  // Project attribution has an independent cursor so upgrading an existing
-  // installation can backfill already-consumed Pi sessions without adding
-  // those messages to the total-usage buckets a second time. Current Pi
-  // session headers persist the real cwd; unlike the encoded session folder,
-  // it is lossless even when path components contain dashes.
+  // Project attribution has a separate cursor so a newly enabled project
+  // queue can backfill usage from the same file independently.
   if (projectEnabled) {
     for (const filePath of files) {
-      let stat;
-      try { stat = fssync.statSync(filePath); } catch { continue; }
-
-      const prevEntry = projectFileOffsets[filePath] || {};
-      const prevSize = Number(prevEntry.size) || 0;
-      const prevIno = prevEntry.ino;
-      const inodeChanged = typeof prevIno === "number" && prevIno !== stat.ino;
-      const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
-      if (stat.size <= startOffset) continue;
-
-      const cwd = await resolveOmpFileCwd(filePath);
-      const projectContext = cwd
-        ? await resolveProjectContextForPath({
+      const scan = await scanPiSessionFile({
+        filePath, offsets: projectFileOffsets, physicalOffsets: projectOffset,
+        seenIds: projectSeenIds, readEntry, usageOptions,
+        resolveProject: async (cwd) => {
+          let meta;
+          const context = await resolveProjectContextForPath({
             startDir: wsl.mapWslCwdToUnc(cwd, filePath),
             projectMetaCache,
             publicRepoCache,
             publicRepoResolver,
-            projectState,
-          })
-        : null;
-      const projectRef = projectContext?.projectRef || null;
-      const projectKey = projectContext?.projectKey || null;
-
-      let lastCompleteOffset = startOffset;
-      if (projectKey && projectRef) {
-        let stream;
-        try {
-          stream = fssync.createReadStream(filePath, {
-            encoding: "utf8",
-            start: startOffset,
+            onProjectMeta: (resolved) => { meta = resolved; },
           });
-        } catch {
-          continue;
-        }
-        let streamedBytes = 0;
-        stream.on("data", (chunk) => {
-          const newlineIndex = chunk.lastIndexOf("\n");
-          if (newlineIndex !== -1) {
-            lastCompleteOffset = startOffset + streamedBytes
-              + Buffer.byteLength(chunk.slice(0, newlineIndex + 1), "utf8");
-          }
-          streamedBytes += Buffer.byteLength(chunk, "utf8");
-        });
-        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-        for await (const line of rl) {
-          if (!line || !line.trim()) continue;
-          let entry;
-          try { entry = JSON.parse(line); } catch { continue; }
-          const record = readEntry(entry);
-          const msg = record ? record.message : null;
-          const usage = msg?.role === "assistant" ? msg.usage : null;
-          if (!usage || typeof usage !== "object") continue;
-
-          const entryId = record.id;
-          if (!entryId || projectSeenIds.has(entryId)) continue;
-
-          const input = toNonNegativeInt(usage.input);
-          const output = toNonNegativeInt(usage.output);
-          const cacheRead = toNonNegativeInt(usage.cacheRead);
-          const cacheWrite = toNonNegativeInt(usage.cacheWrite);
-          const reasoningTokens = toNonNegativeInt(usage.reasoningTokens);
-          if (
-            input === 0 &&
-            output === 0 &&
-            cacheRead === 0 &&
-            cacheWrite === 0 &&
-            reasoningTokens === 0
-          ) {
-            projectSeenIds.add(entryId);
-            continue;
-          }
-
-          let tsMs = null;
-          if (Number.isFinite(Number(msg.timestamp)) && Number(msg.timestamp) > 0) {
-            tsMs = Number(msg.timestamp);
-          } else if (typeof record.timestamp === "string" && record.timestamp) {
-            const parsed = Date.parse(record.timestamp);
-            if (Number.isFinite(parsed) && parsed > 0) tsMs = parsed;
-          }
-          const bucketStart = tsMs == null
-            ? null
-            : toUtcHalfHourStart(new Date(tsMs).toISOString());
-          if (!bucketStart) {
-            projectSeenIds.add(entryId);
-            continue;
-          }
-
-          const totalTokens =
-            Number.isFinite(Number(usage.totalTokens)) && Number(usage.totalTokens) > 0
-              ? toNonNegativeInt(usage.totalTokens)
-              : input + output + cacheRead + cacheWrite + reasoningTokens;
-          const delta = {
-            input_tokens: input,
-            cached_input_tokens: cacheRead,
-            cache_creation_input_tokens: cacheWrite,
-            output_tokens: output,
-            reasoning_output_tokens: reasoningTokens,
-            total_tokens: totalTokens,
-            conversation_count: 1,
-          };
-          const projectBucket = getProjectBucket(
-            projectState,
-            projectKey,
-            sourceForProvider(msg.provider),
-            bucketStart,
-            projectRef,
-          );
-          addTotals(projectBucket.totals, delta);
-          projectTouchedBuckets.add(projectBucketKey(projectKey, sourceForProvider(msg.provider), bucketStart));
-          projectSeenIds.add(entryId);
-        }
+          return { context, meta };
+        },
+      });
+      if (!scan) continue;
+      const { stat, size, messageIds, prefixHash, project } = scan;
+      if (project?.meta) recordProjectMeta(projectState, project.meta);
+      const root = roots?.(filePath);
+      for (const [id, usage] of scan.records) {
+        if (projectScope && !projectScope.accept(id, root)) continue;
+        projectSeenIds.add(id);
+        if (!usage) continue;
+        const { projectKey, projectRef } = project.context;
+        const { source, bucketStart, delta } = usage;
+        addTotals(getProjectBucket(projectState, projectKey, source, bucketStart, projectRef).totals, delta);
+        projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
       }
-
-      let postStat = stat;
-      try { postStat = fssync.statSync(filePath); } catch {}
-      projectFileOffsets[filePath] = {
-        size: Math.min(lastCompleteOffset, postStat.size),
-        mtimeMs: postStat.mtimeMs,
-        ino: postStat.ino,
-      };
+      if (projectOffset) projectOffset.save(filePath, stat, size, messageIds, prefixHash);
+      else projectFileOffsets[filePath] = { size, mtimeMs: stat.mtimeMs, ino: stat.ino };
     }
   }
 
+  const cappedProjectSeen = projectEnabled ? Array.from(projectSeenIds).slice(-10_000) : [];
   const seenArr = Array.from(seenIds);
   const cappedSeen =
     seenArr.length > 10_000 ? seenArr.slice(seenArr.length - 10_000) : seenArr;
 
-  const bucketsQueued = await enqueueTouchedBuckets({
-    queuePath,
-    hourlyState,
-    touchedBuckets,
-  });
-  const projectBucketsQueued = projectEnabled
-    ? await enqueueTouchedProjectBuckets({ projectQueuePath, projectState, projectTouchedBuckets })
-    : 0;
+  // The sync lock serializes queue writers. Record each target's actual size
+  // before the first write, including the queue whose append itself rejects:
+  // appendFile can write part of a JSONL row before reporting an error.
+  const undo = [];
+  async function publishQueue(kind, file, touched, enqueue) {
+    if (!touched?.size) return 0;
+    const before = await fs.stat(file).catch((err) => {
+      if (err.code === "ENOENT") return null;
+      throw err; // An unknown size isn't a safe rollback checkpoint.
+    });
+    if (before && !before.isFile()) throw new Error("Not a regular " + kind + " queue file");
+    undo.push(async () => {
+      if (before) {
+        const current = await fs.stat(file);
+        if (current.dev !== before.dev || current.ino !== before.ino || current.size < before.size) {
+          throw new Error("Cannot roll back changed " + kind + " queue");
+        }
+        if (current.size !== before.size) await fs.truncate(file, before.size);
+      } else {
+        await fs.unlink(file).catch((err) => { if (err.code !== "ENOENT") throw err; });
+      }
+    });
+    return enqueue();
+  }
+
+  let projectBucketsQueued, bucketsQueued;
+  try {
+    projectBucketsQueued = await publishQueue("project", projectQueuePath, projectTouchedBuckets, () =>
+      enqueueTouchedProjectBuckets({ projectQueuePath, projectState, projectTouchedBuckets }));
+    bucketsQueued = await publishQueue("usage", queuePath, touchedBuckets, () =>
+      enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets }));
+  } catch (err) {
+    const failures = [];
+    for (const restore of undo.reverse()) {
+      try { await restore(); } catch (failure) { failures.push(failure); }
+    }
+    if (failures.length) {
+      throw new AggregateError([err, ...failures], "Pi queue rollback failed", { cause: err });
+    }
+    throw err;
+  }
   const updatedAt = new Date().toISOString();
   hourlyState.updatedAt = updatedAt;
   cursors.hourly = hourlyState;
@@ -17931,9 +19365,11 @@ async function parsePiLikeIncremental({
   cursors[stateKey] = {
     ...providerState,
     seenIds: cappedSeen,
+    ...(usageScope ? { seenIdsByRoot: usageScope.byRoot(cappedSeen) } : {}),
     fileOffsets,
     ...(projectEnabled ? {
-      projectSeenIds: Array.from(projectSeenIds).slice(-10_000),
+      projectSeenIds: cappedProjectSeen,
+      ...(projectScope ? { projectSeenIdsByRoot: projectScope.byRoot(cappedProjectSeen) } : {}),
       projectFileOffsets,
     } : {}),
     updatedAt,
@@ -18953,6 +20389,1729 @@ async function parseCraftIncremental({
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Doubao desktop — 工作任务 (work-task) agent mode, estimated usage  [ESTIMATE]
+//
+// The Doubao desktop app never persists a token ledger. Model responses are
+// streamed to the renderer and dropped: the app's SQLite/LevelDB stores,
+// IndexedDB, Tea telemetry and sdk_storage logs contain no prompt/completion
+// counters at all. The one append-only artifact left on disk is the agent
+// runtime transcript:
+//   <workspace>/.sessions/<conversation>/agents/<agent>/system/trajectory.jsonl
+// One JSON message per line (user / assistant / tool), no timestamps, no usage.
+//
+// We rebuild each model round trip from that transcript: the runtime resends
+// the whole conversation on every turn, so for each `assistant` record the
+// prompt is everything accumulated so far plus the fixed system prompt and
+// skill catalog, and the output is that assistant message plus its tool-call
+// arguments. Tokens are estimated from character composition
+// (CJK ≈ 1 token/char, other text ≈ 1 token per 3.6 chars).
+//
+// Because these numbers are estimates and never billed usage, the provider is
+// opt-in: TOKENTRACKER_DOUBAO_ESTIMATE=1. Knobs:
+//   TOKENTRACKER_DOUBAO_HOME          workspace root (default: the app's)
+//   TOKENTRACKER_DOUBAO_MODEL         model label (default: "doubao-agent")
+//   TOKENTRACKER_DOUBAO_SYSTEM_TOKENS total per-request overhead (wins over all)
+//   TOKENTRACKER_DOUBAO_SKILL_CATALOG "0" disables the measured skill catalog
+//   TOKENTRACKER_DOUBAO_IMAGE_TOKENS  tokens per attached image (default: 1000)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const DOUBAO_ESTIMATE_ENV = "TOKENTRACKER_DOUBAO_ESTIMATE";
+const DOUBAO_WORKSPACE_SEGMENTS = [
+  "Doubao",
+  "User Data",
+  "Default",
+  ".doubao",
+  "agent_mode",
+  "workspace",
+];
+const DOUBAO_DEFAULT_MODEL = "doubao-agent";
+// The runtime assembles each request from four parts, and the client reports
+// the exact bill in `context_window_usage`: system prompt, conversation
+// messages, skill catalog and tool/sub-agent output. Measured on 2026-12-09:
+//   system_prompt 4,084 + messages 74,377 + skills 9,216 + tools 144,964
+// `tools` is accumulated tool/sub-agent output, not a schema; the transcript
+// already carries it, so the only fixed part we add is system + skills.
+const DOUBAO_DEFAULT_SYSTEM_TOKENS = 4000;
+// The bundled manifest carries every installed skill; the live request injects
+// it as `name + ~80-char description + location` and resends it every turn.
+// 105 bundled entries at 80 chars reproduce the reported 9,216-skill block.
+// User skill roots are loaded on demand, not injected in this catalog.
+const DOUBAO_SKILL_DESC_CHARS = 80;
+const DOUBAO_SKILL_ENTRY_OVERHEAD = 6;
+const DOUBAO_SKILL_CATALOG_ENV = "TOKENTRACKER_DOUBAO_SKILL_CATALOG";
+// An attached image becomes vision input; ~1k tokens for a typical screenshot.
+const DOUBAO_DEFAULT_IMAGE_TOKENS = 1000;
+// `context_window_usage.total_window_size` is 300,000 for the current model,
+// but the request is compacted around the `300k_230` memory profile's 230k
+// input limit. The observed maximum was 232,641; 232k keeps the estimate
+// within 0.3% without pretending the full 300k window is sent.
+const DOUBAO_DEFAULT_CONTEXT_LIMIT = 232000;
+// Role markers, separators and tool-call scaffolding billed per message.
+const DOUBAO_MESSAGE_OVERHEAD_TOKENS = 6;
+const DOUBAO_CHARS_PER_TOKEN = 3.6;
+
+function isDoubaoEstimateEnabled(env = process.env) {
+  const value = env ? env[DOUBAO_ESTIMATE_ENV] : undefined;
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return normalized === "1" || normalized === "true";
+}
+
+function resolveDoubaoWorkspaceRoot(env = process.env) {
+  const home = doubaoHomeDir(env);
+  const override = expandHome(env?.TOKENTRACKER_DOUBAO_HOME, home);
+  if (override) return override;
+  const localAppData = resolveDoubaoLocalAppData(env);
+  if (localAppData) return path.join(localAppData, ...DOUBAO_WORKSPACE_SEGMENTS);
+  return path.join(home, ".doubao", "agent_mode", "workspace");
+}
+
+function doubaoHomeDir(env = process.env) {
+  return (env && (env.HOME || env.USERPROFILE)) || os.homedir();
+}
+
+function resolveDoubaoLocalAppData(env = process.env) {
+  if (typeof env?.LOCALAPPDATA === "string" && env.LOCALAPPDATA.trim()) {
+    return env.LOCALAPPDATA.trim();
+  }
+  return process.platform === "win32" ? path.join(os.homedir(), "AppData", "Local") : null;
+}
+
+function resolveDoubaoSessionDiscovery(env = process.env) {
+  const sessionsDir = path.join(resolveDoubaoWorkspaceRoot(env), ".sessions");
+  const files = [];
+  const errors = [];
+  const recordError = (targetPath, err) => {
+    const code = err && typeof err.code === "string" ? err.code : "";
+    // A missing sessions/agents directory is simply "not installed".
+    if (code === "ENOENT") return;
+    errors.push({
+      path: targetPath,
+      code: code || null,
+      message: err && err.message ? String(err.message) : String(err),
+    });
+  };
+  let sessions;
+  try {
+    sessions = fssync.readdirSync(sessionsDir, { withFileTypes: true });
+  } catch (err) {
+    recordError(sessionsDir, err);
+    return { files, errors };
+  }
+  for (const session of sessions) {
+    if (!session.isDirectory()) continue;
+    const agentsDir = path.join(sessionsDir, session.name, "agents");
+    let agents;
+    try {
+      agents = fssync.readdirSync(agentsDir, { withFileTypes: true });
+    } catch (err) {
+      recordError(agentsDir, err);
+      continue;
+    }
+    for (const agent of agents) {
+      if (!agent.isDirectory()) continue;
+      const filePath = path.join(agentsDir, agent.name, "system", "trajectory.jsonl");
+      try {
+        if (fssync.statSync(filePath).isFile()) files.push(filePath);
+      } catch (err) {
+        recordError(filePath, err);
+      }
+    }
+  }
+  return { files: files.sort(), errors };
+}
+
+function resolveDoubaoSessionFiles(env = process.env) {
+  return resolveDoubaoSessionDiscovery(env).files;
+}
+
+function resolveDoubaoSystemTokens(env = process.env) {
+  const raw = Number(env?.TOKENTRACKER_DOUBAO_SYSTEM_TOKENS);
+  if (Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+  const catalog = isDoubaoSkillCatalogEnabled(env) ? estimateDoubaoSkillCatalogTokens(env) : 0;
+  return DOUBAO_DEFAULT_SYSTEM_TOKENS + catalog;
+}
+
+// The live request has four parts: system prompt, messages, skill catalog and
+// tool/sub-agent output. Only system + skills are fixed; the role is written to
+// assignment.md next to the transcript. Sub-agents do not get the skill catalog.
+function doubaoAgentRole(filePath) {
+  const assignment = path.join(path.dirname(path.dirname(filePath)), "assignment.md");
+  let raw;
+  try {
+    raw = fssync.readFileSync(assignment, "utf8");
+  } catch {
+    return "main";
+  }
+  const match = raw.match(/^\s*-\s*Role:\s*([A-Za-z_-]+)/m);
+  const role = match ? match[1].trim().toLowerCase() : "";
+  if (role === "subagent" || role === "sub-agent" || role === "sub_agent") return "subagent";
+  return "main";
+}
+
+function resolveDoubaoFixedTokens(env = process.env, role = "main") {
+  const raw = Number(env?.TOKENTRACKER_DOUBAO_SYSTEM_TOKENS);
+  if (Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+  const catalog =
+    role === "subagent" || !isDoubaoSkillCatalogEnabled(env)
+      ? 0
+      : estimateDoubaoSkillCatalogTokens(env);
+  return DOUBAO_DEFAULT_SYSTEM_TOKENS + catalog;
+}
+
+function isDoubaoSkillCatalogEnabled(env = process.env) {
+  const value = env ? env[DOUBAO_SKILL_CATALOG_ENV] : undefined;
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return normalized !== "0" && normalized !== "false";
+}
+
+function resolveDoubaoImageTokens(env = process.env) {
+  const raw = Number(env?.TOKENTRACKER_DOUBAO_IMAGE_TOKENS);
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : DOUBAO_DEFAULT_IMAGE_TOKENS;
+}
+
+function resolveDoubaoContextLimit(env = process.env) {
+  const raw = Number(env?.TOKENTRACKER_DOUBAO_CONTEXT_LIMIT);
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : DOUBAO_DEFAULT_CONTEXT_LIMIT;
+}
+
+// Skill roots the runtime scans: the workspace's two skill folders plus the
+// per-user ones.
+function resolveDoubaoSkillRoots(env = process.env) {
+  const home = doubaoHomeDir(env);
+  const workspace = resolveDoubaoWorkspaceRoot(env);
+  return [
+    path.join(workspace, ".skills"),
+    path.join(workspace, ".user_skills"),
+    path.join(home, "Doubao", "skills"),
+    path.join(home, ".agents", "skills"),
+  ];
+}
+
+// Bundled (non-user) skills ship as metadata in the task-mode runtime bundle.
+function resolveDoubaoSkillManifestPath(env = process.env) {
+  const localAppData = resolveDoubaoLocalAppData(env);
+  if (!localAppData) return null;
+  return path.join(
+    localAppData,
+    "Doubao",
+    "Application",
+    "app",
+    "task-mode-resource",
+    "runtime-bundle",
+    "manifest.json",
+  );
+}
+
+// Inline + block-scalar (`key: >` / `key: |`) frontmatter field reader.
+function doubaoFrontmatterField(yaml, key) {
+  const lines = String(yaml).split(/\r?\n/);
+  const header = new RegExp(`^(\\s*)${key}:[ \\t]*(.*)$`);
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = lines[i].match(header);
+    if (!match) continue;
+    const indent = match[1].length;
+    const inline = match[2].trim();
+    if (/^[>|][+-]?$/.test(inline)) {
+      const collected = [];
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (lines[j].trim() === "") {
+          collected.push("");
+          continue;
+        }
+        const lineIndent = lines[j].match(/^(\s*)/)[1].length;
+        if (lineIndent <= indent) break;
+        collected.push(lines[j].trim());
+      }
+      return collected.join(" ");
+    }
+    return inline.replace(/^["']/, "").replace(/["']$/, "");
+  }
+  return "";
+}
+
+function doubaoSkillFrontmatter(filePath) {
+  // Only the short catalog header contributes to the local input estimate.
+  let raw, fd;
+  try {
+    fd = fssync.openSync(filePath, "r");
+    const prefix = Buffer.alloc(16 * 1024);
+    const n = fssync.readSync(fd, prefix, 0, prefix.length, 0);
+    raw = prefix.toString("utf8", 0, n);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fssync.closeSync(fd);
+  }
+  const frontmatter = raw.match(/^---\s*\n([\s\S]*?)\n---/);
+  if (!frontmatter) return null;
+  const name = doubaoFrontmatterField(frontmatter[1], "name").trim();
+  return {
+    name: name || path.basename(path.dirname(filePath)),
+    description: doubaoFrontmatterField(frontmatter[1], "description").replace(/\s+/g, " ").trim(),
+  };
+}
+
+// What one catalog line costs: name, truncated description, location label and
+// the separators between them.
+function estimateDoubaoSkillEntryTokens(name, description) {
+  const label = String(name || "");
+  const desc = String(description || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, DOUBAO_SKILL_DESC_CHARS);
+  return (
+    estimateDoubaoTextTokens(label) +
+    estimateDoubaoTextTokens(desc) +
+    estimateDoubaoTextTokens(`location: ${label}`) +
+    DOUBAO_SKILL_ENTRY_OVERHEAD
+  );
+}
+
+let doubaoSkillCatalogCache = null;
+
+function estimateDoubaoSkillCatalogTokens(env = process.env) {
+  const roots = resolveDoubaoSkillRoots(env);
+  const manifestPath = resolveDoubaoSkillManifestPath(env);
+  const cacheKey = [manifestPath || "", ...roots]
+    .map((target) => {
+      try {
+        return `${target}@${fssync.statSync(target).mtimeMs}`;
+      } catch {
+        return `${target}@0`;
+      }
+    })
+    .join("|");
+  if (doubaoSkillCatalogCache && doubaoSkillCatalogCache.key === cacheKey) {
+    return doubaoSkillCatalogCache.tokens;
+  }
+
+  let tokens = 0;
+  let sawManifest = false;
+  if (manifestPath) {
+    try {
+      const manifest = JSON.parse(fssync.readFileSync(manifestPath, "utf8"));
+      const bundled = Array.isArray(manifest?.skill_meta_list) ? manifest.skill_meta_list : [];
+      for (const skill of bundled) {
+        tokens += estimateDoubaoSkillEntryTokens(skill?.name, skill?.description);
+      }
+      sawManifest = true;
+    } catch {}
+  }
+
+  // The live catalog is the bundled manifest, not every SKILL.md on disk.
+  // User skill roots are loaded on demand; adding them here overcounted the
+  // 2026-12-09 snapshot by ~3x (29k estimated vs 9.2k reported). Only fall
+  // back to the roots when the manifest is unavailable.
+  if (!sawManifest) {
+    const seen = new Set();
+    for (const root of roots) {
+      let entries;
+      try {
+        entries = fssync.readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const meta = doubaoSkillFrontmatter(path.join(root, entry.name, "SKILL.md"));
+        if (!meta || !meta.name || seen.has(meta.name)) continue;
+        seen.add(meta.name);
+        tokens += estimateDoubaoSkillEntryTokens(meta.name, meta.description);
+      }
+    }
+  }
+
+  doubaoSkillCatalogCache = { key: cacheKey, tokens };
+  return tokens;
+}
+
+// Character-composition estimate. Doubao's tokenizer is a BPE over a mixed
+// Chinese/Latin vocabulary: roughly one token per CJK character and ~3.6
+// characters per token for ASCII-heavy text (code, JSON, logs).
+function estimateDoubaoTextTokens(text) {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const char of String(text)) {
+    const code = char.codePointAt(0) || 0;
+    if (code >= 0x2e80) cjk += 1;
+    else other += 1;
+  }
+  return Math.round(cjk + other / DOUBAO_CHARS_PER_TOKEN);
+}
+
+// Mirrors the runtime's message shape: `content` is a string, a block array
+// (`{type:"text",text}`, tool results, images) or an object; assistant turns
+// carry tool calls whose name + JSON arguments are output tokens too.
+function doubaoMessageText(entry) {
+  const parts = [];
+  const content = entry?.content;
+  if (typeof content === "string") {
+    parts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (typeof block === "string") parts.push(block);
+      else if (block && typeof block === "object") {
+        if (typeof block.text === "string") parts.push(block.text);
+        else if (typeof block.content === "string") parts.push(block.content);
+      }
+    }
+  } else if (content && typeof content === "object") {
+    parts.push(JSON.stringify(content));
+  }
+  if (Array.isArray(entry?.tool_calls)) {
+    for (const call of entry.tool_calls) {
+      const fn = call?.function || call;
+      if (typeof fn?.name === "string") parts.push(fn.name);
+      if (typeof fn?.arguments === "string") parts.push(fn.arguments);
+      else if (fn?.arguments && typeof fn.arguments === "object") {
+        parts.push(JSON.stringify(fn.arguments));
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+// Reads complete lines from `offset`. The trailing partial line (a turn still
+// being written) stays unread so the next sync can parse it in one piece.
+function readDoubaoTrajectoryChunk(filePath, offset, stat) {
+  if (!stat || stat.size <= offset) return { lines: [], nextOffset: offset };
+  const fd = fssync.openSync(filePath, "r");
+  try {
+    const length = stat.size - offset;
+    const buffer = Buffer.allocUnsafe(length);
+    const read = fssync.readSync(fd, buffer, 0, length, offset);
+    if (read <= 0) return { lines: [], nextOffset: offset };
+    const lastBreak = buffer.lastIndexOf(0x0a, read - 1);
+    if (lastBreak < 0) return { lines: [], nextOffset: offset };
+    const complete = buffer.subarray(0, lastBreak + 1).toString("utf8");
+    const body = complete.endsWith("\n") ? complete.slice(0, -1) : complete;
+    return {
+      lines: body.length > 0 ? body.split("\n") : [],
+      nextOffset: offset + lastBreak + 1,
+    };
+  } finally {
+    try {
+      fssync.closeSync(fd);
+    } catch {}
+  }
+}
+
+async function parseDoubaoIncremental({
+  sessionFiles,
+  discoveryErrors,
+  discoveryComplete,
+  cursors,
+  queuePath,
+  onSessionUsage,
+  onProgress,
+  onError,
+  env,
+} = {}) {
+  if (!onSessionUsage) await ensureDir(path.dirname(queuePath));
+  const effectiveEnv = env || process.env;
+  const doubaoState =
+    cursors.doubao && typeof cursors.doubao === "object" ? cursors.doubao : {};
+  const fileStates =
+    doubaoState.files && typeof doubaoState.files === "object" ? { ...doubaoState.files } : {};
+  const errorCb = typeof onError === "function" ? onError : null;
+  const reportError = (scope, targetPath, err) => {
+    if (!errorCb) return;
+    errorCb({
+      scope,
+      path: targetPath,
+      code: err && typeof err.code === "string" ? err.code : null,
+      message: err && err.message ? String(err.message) : String(err),
+    });
+  };
+  let files;
+  let discoveryFailed = { conversations: new Set(), global: false };
+  if (Array.isArray(sessionFiles)) {
+    files = sessionFiles;
+    if (Array.isArray(discoveryErrors)) {
+      discoveryFailed = doubaoDiscoveryFailureInfo(discoveryErrors);
+      if (
+        discoveryComplete === false &&
+        !discoveryFailed.global &&
+        discoveryFailed.conversations.size === 0
+      ) {
+        discoveryFailed = { conversations: new Set(), global: true };
+      }
+    } else if (discoveryComplete === false) {
+      discoveryFailed = { conversations: new Set(), global: true };
+    }
+  } else {
+    const discovery = resolveDoubaoSessionDiscovery(effectiveEnv);
+    files = discovery.files;
+    discoveryFailed = doubaoDiscoveryFailureInfo(discovery.errors);
+    if (discoveryComplete === false && discovery.errors.length === 0) {
+      discoveryFailed = { conversations: new Set(), global: true };
+    }
+    for (const entry of discovery.errors) reportError("discovery", entry.path, entry);
+  }
+  const model = normalizeModelInput(effectiveEnv.TOKENTRACKER_DOUBAO_MODEL) || DOUBAO_DEFAULT_MODEL;
+  const systemTokens = resolveDoubaoSystemTokens(effectiveEnv);
+  const imageTokensPerItem = resolveDoubaoImageTokens(effectiveEnv);
+  const contextLimit = resolveDoubaoContextLimit(effectiveEnv);
+  const exactEnabled = isDoubaoExactEnabled(effectiveEnv);
+  // Fixed per-request overhead is role-specific: a main agent gets the skill
+  // catalog, a sub-agent does not. The first run under the new model re-bases
+  // every stored context from the old single `systemTokens` floor to that
+  // file's role-specific fixed block.
+  const fixedModelVersion = 2;
+  const prevModelVersion = Number(doubaoState.fixedModelVersion) || 1;
+  const nowMs = Date.now();
+
+  if (files.length === 0) {
+    cursors.doubao = {
+      ...doubaoState,
+      files: fileStates,
+      systemTokens,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  }
+
+  const hourlyState = stageDoubaoHourlyState(cursors?.hourly);
+  const touchedBuckets = new Set();
+  const usageState = normalizeDoubaoUsageState(cursors?.doubaoUsage);
+  const deferredExactOverflow =
+    exactEnabled && Array.isArray(usageState.deferredExactOverflow)
+      ? new Set(usageState.deferredExactOverflow)
+      : new Set();
+  const deferredExactConversations =
+    exactEnabled && Array.isArray(usageState.deferredExactConversations)
+      ? new Set(
+          usageState.deferredExactConversations.filter(
+            (convKey) => !deferredExactOverflow.has(convKey)
+          )
+        )
+      : new Set();
+  seedDoubaoLegacyEstimateFence(usageState, doubaoState);
+  const cb = typeof onProgress === "function" ? onProgress : null;
+  let recordsProcessed = 0;
+  let eventsAggregated = 0;
+  const stagedChunks = [];
+  const turnsByConversation = new Map();
+  const failedConversations = new Set(discoveryFailed.conversations);
+
+  for (let fileIdx = 0; fileIdx < files.length; fileIdx++) {
+    const filePath = files[fileIdx];
+    let stat;
+    try {
+      stat = fssync.statSync(filePath);
+    } catch (err) {
+      const failedConv = doubaoTrajectoryConversationId(filePath);
+      if (failedConv) failedConversations.add(failedConv);
+      reportError("transcript", filePath, err);
+      continue;
+    }
+    if (!stat.isFile()) {
+      const failedConv = doubaoTrajectoryConversationId(filePath);
+      if (failedConv) failedConversations.add(failedConv);
+      reportError("transcript", filePath, new Error("not a regular file"));
+      continue;
+    }
+
+    const prev =
+      fileStates[filePath] && typeof fileStates[filePath] === "object" ? fileStates[filePath] : null;
+    const role = doubaoAgentRole(filePath);
+    const convKey = doubaoTrajectoryConversationId(filePath);
+    const deferredConv =
+      exactEnabled && convKey && deferredExactConversations.has(convKey);
+    const fileFixedTokens = resolveDoubaoFixedTokens(effectiveEnv, role);
+    let offset =
+      prev && Number.isFinite(Number(prev.offset))
+        ? Math.max(0, Math.floor(Number(prev.offset)))
+        : 0;
+    let contextTokens = fileFixedTokens;
+    if (prev && Number.isFinite(Number(prev.contextTokens)) && Number(prev.contextTokens) >= 0) {
+      const prevFixed =
+        Number.isFinite(Number(prev.fixedTokens))
+          ? Math.floor(Number(prev.fixedTokens))
+          : prevModelVersion >= fixedModelVersion
+            ? fileFixedTokens
+            : Number.isFinite(Number(doubaoState.systemTokens))
+              ? Math.floor(Number(doubaoState.systemTokens))
+              : DOUBAO_DEFAULT_SYSTEM_TOKENS;
+      contextTokens = Math.max(
+        fileFixedTokens,
+        Math.floor(Number(prev.contextTokens)) - prevFixed + fileFixedTokens,
+      );
+    }
+    // A shrunk file means the runtime rewrote it. Restart the byte cursor but
+    // never re-bill the prefix already accounted for: skip every line that ends
+    // before the old offset.
+    let skipBefore = 0;
+    if (prev && stat.size < offset) {
+      skipBefore = offset;
+      offset = 0;
+      contextTokens = fileFixedTokens;
+    }
+
+    let chunk;
+    try {
+      chunk = readDoubaoTrajectoryChunk(filePath, offset, stat);
+    } catch (err) {
+      // Leave the failed file's cursor unchanged so the next sync retries it;
+      // readable transcripts still commit their progress.
+      const failedConv = doubaoTrajectoryConversationId(filePath);
+      if (failedConv) failedConversations.add(failedConv);
+      reportError("transcript", filePath, err);
+      continue;
+    }
+    const { lines, nextOffset } = chunk;
+    if (lines.length === 0) {
+      if (!deferredConv) {
+        fileStates[filePath] = {
+          ...(prev || {}),
+          offset,
+          contextTokens,
+          fixedTokens: fileFixedTokens,
+          role,
+          lastSeenAt: nowMs,
+        };
+      }
+      continue;
+    }
+    let deltaInput = 0;
+    let deltaOutput = 0;
+    let turns = 0;
+    let toolCalls = 0;
+    let lineOffset = offset;
+
+    for (const line of lines) {
+      const lineEnd = lineOffset + Buffer.byteLength(line, "utf8") + 1;
+      lineOffset = lineEnd;
+      if (!line.trim()) continue;
+
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const entryRole = typeof entry?.role === "string" ? entry.role : "";
+      const tokens = estimateDoubaoTextTokens(doubaoMessageText(entry));
+      const imageCount = Array.isArray(entry?.image_link_list) ? entry.image_link_list.length : 0;
+      const imageTokens = imageCount * imageTokensPerItem;
+      if (lineEnd <= skipBefore) {
+        // Rewritten retained prefix: rebuild the context the next request will
+        // carry, without billing any of these already-billed lines again.
+        contextTokens += tokens + DOUBAO_MESSAGE_OVERHEAD_TOKENS + imageTokens;
+        continue;
+      }
+      if (entryRole === "assistant") {
+        if (Array.isArray(entry.tool_calls)) toolCalls += entry.tool_calls.length;
+        // One assistant record == one model round trip: the whole transcript
+        // accumulated so far is resent as the prompt, truncated to the model's
+        // window (long sessions are compacted server-side).
+        deltaInput += contextLimit > 0 ? Math.min(contextTokens, contextLimit) : contextTokens;
+        deltaOutput += tokens;
+        contextTokens += tokens + DOUBAO_MESSAGE_OVERHEAD_TOKENS + imageTokens;
+        turns += 1;
+      } else {
+        contextTokens += tokens + DOUBAO_MESSAGE_OVERHEAD_TOKENS + imageTokens;
+      }
+    }
+
+    recordsProcessed += 1;
+    if (convKey && turns > 0 && !deferredConv) {
+      turnsByConversation.set(convKey, (turnsByConversation.get(convKey) || 0) + turns);
+    }
+    stagedChunks.push({
+      fileIdx,
+      filePath,
+      prev,
+      role,
+      fileFixedTokens,
+      nextOffset,
+      contextTokens,
+      mtimeMs: stat.mtimeMs,
+      deltaInput,
+      deltaOutput,
+      turns, toolCalls,
+      convKey,
+    });
+  }
+
+  // Exact-usage coordination (see parseDoubaoUsageIncremental): decide
+  // which source owns this conversation's input from the aggregate turns of
+  // every staged transcript of the conversation, never from the first file.
+  // If any transcript of the conversation failed to read, the aggregate is
+  // incomplete, so keep estimation authoritative and retry the failed file.
+  // A failed read that produced no estimated turn leaves the verdict
+  // undecided so a held exact call can still bill once the transcript is gone.
+  if (exactEnabled) {
+    for (const convKey of failedConversations) {
+      if (deferredExactConversations.has(convKey)) continue;
+      if (usageState.authority[convKey]) continue;
+      // If a failed transcript supplied no readable turn, this reader has no
+      // estimate to protect: leave the verdict undecided so a held exact call
+      // can still bill once discovery confirms the transcript is gone.
+      if ((turnsByConversation.get(convKey) || 0) <= 0) continue;
+      usageState.authority[convKey] = "estimate";
+    }
+    if (discoveryFailed.global) {
+      for (const convKey of turnsByConversation.keys()) {
+        if (deferredExactConversations.has(convKey)) continue;
+        if (usageState.authority[convKey]) continue;
+        usageState.authority[convKey] = "estimate";
+      }
+    }
+  }
+  for (const [convKey, totalTurns] of turnsByConversation) {
+    if (deferredExactConversations.has(convKey)) continue;
+    if (totalTurns <= 0 || usageState.authority[convKey]) continue;
+    if (!exactEnabled) continue;
+    if (deferredExactOverflow.has(convKey)) {
+      // Some exact payloads could not be persisted. Keep the transcript's
+      // estimated input authoritative instead of letting exact authority skip
+      // calls that cannot be replayed later.
+      usageState.authority[convKey] = "estimate";
+      continue;
+    }
+    const exactEvents = countDoubaoEligibleExactEvents(usageState, convKey);
+    if (exactEvents > 0) {
+      // The transcript bills every round ever recorded, while exact figures
+      // only survive back to the latest retained messages. If the transcript
+      // covers far more calls than the exact source holds, the estimate
+      // stays authoritative; otherwise the exact figures win and this
+      // transcript bills output only. Calls already covered by the estimate
+      // fence cannot supply uncovered input for a new turn.
+      usageState.authority[convKey] = totalTurns > 2 * exactEvents ? "estimate" : "exact";
+    } else {
+      // Estimation has already seen calls the exact store does not hold.
+      // The scan-time fence cannot match individual calls reliably, so keep
+      // estimation authoritative rather than risk dropping a partial turn's
+      // exact event later.
+      usageState.authority[convKey] = "estimate";
+    }
+  }
+  if (exactEnabled) markDoubaoPendingExactOwned(usageState);
+
+  for (const chunk of stagedChunks) {
+    const { fileIdx, filePath, prev, role, fileFixedTokens, nextOffset, mtimeMs, turns, convKey } =
+      chunk;
+    if (exactEnabled && convKey && deferredExactConversations.has(convKey)) {
+      // The exact reader deferred this conversation's live call for capacity.
+      // Leave the verdict undecided and the transcript cursor/fence untouched
+      // so the retry can still use the exact coverage once a slot is free.
+      continue;
+    }
+    const authority = convKey ? usageState.authority[convKey] : null;
+    // When exact tracking is disabled the transcript must supply input again,
+    // even for conversations that were exact-authoritative before, and record
+    // its coverage so re-enabling exact does not bill those rounds twice.
+    const outputOnly = authority === "exact" && exactEnabled;
+    if (convKey && turns > 0 && !outputOnly) {
+      usageState.estimateInputThrough[convKey] = nowMs;
+      pruneDoubaoConvEventTimes(usageState, convKey, nowMs);
+    }
+
+    if (turns > 0 && chunk.deltaInput + chunk.deltaOutput > 0) {
+      // The transcript has no timestamps, so a batch of new turns is bucketed
+      // at the file's last write (≈ "now" for a live session; session end for
+      // a backfill). Sync regularly to keep buckets close to real time.
+      const tsMs = Number.isFinite(mtimeMs) ? mtimeMs : nowMs;
+      const bucketStart = toUtcHalfHourStart(new Date(tsMs).toISOString());
+      if (bucketStart) {
+        let conversationCount = 0;
+        if (!outputOnly) {
+          if (convKey) {
+            if (!usageState.conversations[convKey] && Number(prev?.accountedTurns) > 0) {
+              // Legacy transcript cursor already counted this conversation
+              // before the shared marker existed.
+              usageState.conversations[convKey] = { counted: true };
+              usageState.conversationOrder.push(convKey);
+            } else {
+              conversationCount = recordDoubaoConversationCount(usageState, convKey);
+            }
+          } else {
+            conversationCount = Number(prev?.accountedTurns) > 0 ? 0 : 1;
+          }
+        }
+        const delta = {
+          input_tokens: outputOnly ? 0 : chunk.deltaInput,
+          cached_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+          output_tokens: chunk.deltaOutput,
+          reasoning_output_tokens: 0,
+          total_tokens: (outputOnly ? 0 : chunk.deltaInput) + chunk.deltaOutput,
+          // One conversation per transcript, counted once through the shared
+          // marker (an empty file read earlier must not swallow the count).
+          // Output-only transcripts are counted by the exact reader instead.
+          conversation_count: conversationCount,
+        };
+        onSessionUsage?.({ convKey, model, delta, turns, outputOnly, role, toolCalls: chunk.toolCalls,
+          timestamp: new Date(tsMs).toISOString(), precision: "estimated" });
+        const bucket = getHourlyBucket(hourlyState, "doubao", model, bucketStart);
+        addTotals(bucket.totals, delta);
+        // Downstream readers can tell these counts apart from reported usage
+        // (same marker Grok/Trae use for reconstructed numbers); a bucket
+        // that also carries exact input merges to "mixed".
+        bucket.usage_precision = mergeGrokUsagePrecision(bucket.usage_precision || null, "estimated");
+        touchedBuckets.add(bucketKey("doubao", model, bucketStart));
+        eventsAggregated += 1;
+      }
+    }
+
+    fileStates[filePath] = {
+      offset: nextOffset,
+      contextTokens: chunk.contextTokens,
+      fixedTokens: fileFixedTokens,
+      role,
+      accountedTurns: (Number(prev?.accountedTurns) || 0) + turns,
+      lastSeenAt: nowMs,
+    };
+
+    if (cb) {
+      cb({
+        index: fileIdx + 1,
+        total: files.length,
+        recordsProcessed,
+        eventsAggregated,
+        bucketsQueued: touchedBuckets.size,
+      });
+    }
+  }
+
+  // Bound cursor size without dropping progress for transcripts discovery
+  // still returns: an evicted transcript restarts from byte zero and re-bills
+  // its full history on every sync. Keep every discovered file and prune only
+  // vanished-file entries once the map outgrows the cap.
+  const discoveredFiles = new Set(files);
+  const entries = Object.entries(fileStates);
+  let capped = fileStates;
+  if (entries.length > 5000) {
+    const stale = entries
+      .filter(([filePath]) => !discoveredFiles.has(filePath))
+      .sort((a, b) => (a[1]?.lastSeenAt || 0) - (b[1]?.lastSeenAt || 0));
+    const staleAllowance = Math.max(0, 5000 - (entries.length - stale.length));
+    const evict = new Set(
+      stale.slice(0, Math.max(0, stale.length - staleAllowance)).map(([filePath]) => filePath),
+    );
+    if (evict.size > 0) {
+      capped = Object.fromEntries(entries.filter(([filePath]) => !evict.has(filePath)));
+    }
+  }
+
+  const bucketsQueued = onSessionUsage ? 0 : await enqueueTouchedBuckets({
+    queuePath,
+    hourlyState,
+    touchedBuckets,
+  });
+  usageState.deferredExactConversations = [];
+  usageState.deferredExactOverflow = [];
+  const updatedAt = new Date(nowMs).toISOString();
+  hourlyState.updatedAt = updatedAt;
+  cursors.hourly = hourlyState;
+  cursors.doubaoUsage = usageState;
+  cursors.doubao = {
+    ...doubaoState,
+    files: capped,
+    systemTokens,
+    fixedModelVersion,
+    updatedAt,
+  };
+
+  return { recordsProcessed, eventsAggregated, bucketsQueued };
+}
+// ─────────────────────────────────────────────────────────────────────────────
+// Doubao desktop work-task agent — IndexedDB EXACT usage  [REPORTED input]
+// ─────────────────────────────────────────────────────────────────────────────
+// Beyond the transcript estimate above, the app's own IndexedDB keeps the
+// client-reported context bill: every agent reply message carries
+// `extra.ext.context_window_usage`, the exact per-model-call input breakdown
+// (system prompt / messages / skills / tools). One user round maps to many
+// model calls and the figure is overwritten call by call, but every
+// intermediate state survives in the leveldb (the IndexedDB record plus the
+// im-sdk journal), so a harvest yields one exact input figure per call. No
+// output ledger exists anywhere on disk — output stays estimated from the
+// transcript. See src/lib/doubao-idb.js for the decode chain.
+//
+// Merging the two sources without double-billing input is decided per
+// conversation (`authority`):
+//   • no transcript on disk → exact usage bills input directly;
+//   • transcript exists → exact events are held back until the estimate
+//     reader first bills that conversation. If the transcript covers far
+//     more calls than we hold exact figures for (backfill: the IndexedDB
+//     only retains recent messages), the estimate stays authoritative;
+//     otherwise exact wins and the transcript contributes output only.
+//     Rounds the estimate already billed input for (tracked per
+//     conversation via `estimateInputThrough`) are never re-billed.
+// Knob: TOKENTRACKER_DOUBAO_EXACT=0 disables this reader while keeping the
+// transcript estimate. The master switch stays TOKENTRACKER_DOUBAO_ESTIMATE.
+
+const DOUBAO_EXACT_ENV = "TOKENTRACKER_DOUBAO_EXACT";
+// One dedup key per (session, message, usage figure): the same snapshot is
+// rewritten dozens of times per round. Compaction moves old WAL content
+// into new .ldb files, so the cap must comfortably outlive the retained
+// history or re-harvested events would be billed twice.
+const DOUBAO_IDB_EVENT_CAP = 20000;
+const DOUBAO_IDB_CONVERSATION_CAP = 5000;
+// Held-back events waiting for the estimate reader's authority decision.
+const DOUBAO_IDB_PENDING_CAP = 5000;
+// Deferred exact calls keep their replayable payloads until capacity frees.
+const DOUBAO_IDB_DEFERRED_EVENT_CAP = 20000;
+
+function isDoubaoExactEnabled(env = process.env) {
+  const value = env ? env[DOUBAO_EXACT_ENV] : undefined;
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return normalized !== "0" && normalized !== "false";
+}
+
+function normalizeDoubaoUsageState(raw) {
+  const state = raw && typeof raw === "object" ? raw : {};
+  const asObject = (value) =>
+    value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const cloneEntries = (value) => {
+    const out = {};
+    for (const [key, entry] of Object.entries(asObject(value))) {
+      out[key] = entry && typeof entry === "object" && !Array.isArray(entry) ? { ...entry } : entry;
+    }
+    return out;
+  };
+  const pending = {};
+  for (const [convKey, list] of Object.entries(asObject(state.pending))) {
+    pending[convKey] = Array.isArray(list)
+      ? list.map((event) => (event && typeof event === "object" ? { ...event } : event))
+      : list;
+  }
+  const convEventTimes = {};
+  for (const [convKey, times] of Object.entries(asObject(state.convEventTimes))) {
+    if (Array.isArray(times)) convEventTimes[convKey] = [...times];
+  }
+  const deferredExactEvents = {};
+  for (const [key, entry] of Object.entries(asObject(state.deferredExactEvents))) {
+    if (!entry || typeof entry !== "object") continue;
+    const event = entry.event && typeof entry.event === "object" ? entry.event : null;
+    const billed = entry.billed === true;
+    if (!event && !billed) continue;
+    const convKey =
+      typeof entry.convKey === "string" && entry.convKey
+        ? entry.convKey
+        : event
+          ? doubaoConversationKeyOf(event)
+          : null;
+    if (!convKey) continue;
+    const normalized = { convKey };
+    if (typeof entry.sourcePath === "string" && entry.sourcePath) {
+      normalized.sourcePath = entry.sourcePath;
+    }
+    if (billed) normalized.billed = true;
+    if (event) {
+      normalized.event = {
+        ...event,
+        ...(event.usage && typeof event.usage === "object"
+          ? { usage: { ...event.usage } }
+          : {}),
+      };
+    }
+    deferredExactEvents[key] = normalized;
+  }
+  const deferredExactEventOrder = [];
+  const seenDeferredKeys = new Set();
+  for (const key of Array.isArray(state.deferredExactEventOrder)
+    ? state.deferredExactEventOrder
+    : []) {
+    if (typeof key !== "string" || !deferredExactEvents[key] || seenDeferredKeys.has(key)) {
+      continue;
+    }
+    seenDeferredKeys.add(key);
+    deferredExactEventOrder.push(key);
+  }
+  for (const key of Object.keys(deferredExactEvents)) {
+    if (seenDeferredKeys.has(key)) continue;
+    seenDeferredKeys.add(key);
+    deferredExactEventOrder.push(key);
+  }
+  return {
+    // Clone every container: callers mutate this staged state before the queue
+    // append succeeds, and the normalized maps must not alias the saved cursor.
+    files: cloneEntries(state.files),
+    events: { ...asObject(state.events) },
+    eventOrder: Array.isArray(state.eventOrder) ? [...state.eventOrder] : [],
+    conversations: cloneEntries(state.conversations),
+    conversationOrder: Array.isArray(state.conversationOrder) ? [...state.conversationOrder] : [],
+    convEvents: { ...asObject(state.convEvents) },
+    convEventTimes,
+    deferredExactEvents,
+    deferredExactEventOrder,
+    authority: { ...asObject(state.authority) },
+    pending,
+    pendingOrder: Array.isArray(state.pendingOrder) ? [...state.pendingOrder] : [],
+    estimateInputThrough: { ...asObject(state.estimateInputThrough) },
+    deferredExactConversations: Array.isArray(state.deferredExactConversations)
+      ? state.deferredExactConversations.filter((convKey) => typeof convKey === "string")
+      : [],
+    deferredExactOverflow: Array.isArray(state.deferredExactOverflow)
+      ? state.deferredExactOverflow.filter((convKey) => typeof convKey === "string")
+      : [],
+    legacyFenceSeeded: state.legacyFenceSeeded === true,
+  };
+}
+
+// normalizeHourlyState() aliases existing bucket objects. Stage the buckets
+// this provider may mutate so a failed queue append leaves the caller's cursor
+// untouched and the next sync re-reads the same turns instead of double-billing.
+function stageDoubaoHourlyState(raw) {
+  const hourlyState = normalizeHourlyState(raw);
+  hourlyState.groupQueued = { ...(hourlyState.groupQueued || {}) };
+  for (const [key, bucket] of Object.entries(hourlyState.buckets)) {
+    const source = parseBucketKey(key).source || "";
+    if (source !== "doubao" && !source.startsWith("doubao-")) continue;
+    if (!bucket || typeof bucket !== "object") continue;
+    hourlyState.buckets[key] = structuredClone(bucket);
+  }
+  return hourlyState;
+}
+
+function doubaoConversationKeyOf(event) {
+  return event.conversationId || `sid:${event.sessionId}`;
+}
+
+// Both input sources share one conversation-count marker so a conversation
+// first counted by the transcript estimate is not counted again when exact
+// input takes over (or vice versa).
+function recordDoubaoConversationCount(usageState, convKey) {
+  const existing = usageState.conversations[convKey];
+  if (existing && existing.counted) return 0;
+  if (existing) {
+    existing.counted = true;
+  } else {
+    usageState.conversations[convKey] = { counted: true };
+    usageState.conversationOrder.push(convKey);
+  }
+  return 1;
+}
+
+// The estimate-to-exact fence is a timestamp boundary. It only suppresses an
+// exact event with a valid positive timestamp at or before the boundary; an
+// untimed event has no timestamp to compare and is billed once at nowMs.
+function doubaoExactEventFenced(event, through) {
+  if (!through || through <= 0) return false;
+  const tsMs = Number(event && event.createTimeMs);
+  return Number.isFinite(tsMs) && tsMs > 0 && tsMs <= through;
+}
+
+// Per-conversation exact event timestamps let the authority verdict ignore
+// calls already covered by the estimate fence.
+function recordDoubaoConvEventTime(usageState, convKey, event) {
+  if (!usageState.convEventTimes || typeof usageState.convEventTimes !== "object") {
+    usageState.convEventTimes = {};
+  }
+  if (!Array.isArray(usageState.convEventTimes[convKey])) {
+    usageState.convEventTimes[convKey] = [];
+  }
+  const raw = Number(event && event.createTimeMs);
+  usageState.convEventTimes[convKey].push(Number.isFinite(raw) && raw > 0 ? raw : null);
+}
+
+function countDoubaoEligibleExactEvents(usageState, convKey) {
+  const through = usageState.estimateInputThrough[convKey] || 0;
+  const times =
+    usageState.convEventTimes && typeof usageState.convEventTimes === "object"
+      ? usageState.convEventTimes[convKey]
+      : undefined;
+  let count = 0;
+  if (!Array.isArray(times)) {
+    // Legacy cursor without per-event timestamps: if an estimate fence was
+    // already recorded, assume retained events are covered so a new turn keeps
+    // estimated input instead of being skipped as output-only.
+    if (through <= 0) count += Number(usageState.convEvents[convKey]) || 0;
+  } else {
+    for (const ts of times) {
+      if (!doubaoExactEventFenced({ createTimeMs: ts }, through)) count += 1;
+    }
+  }
+  // Deferred exact calls are persisted with their replayable usage payload
+  // before they are counted here, so a later sync can still bill them even if
+  // IndexedDB compacts the WAL file before the pending buffer frees capacity.
+  const deferredEvents =
+    usageState.deferredExactEvents && typeof usageState.deferredExactEvents === "object"
+      ? usageState.deferredExactEvents
+      : {};
+  const deferredOrder = Array.isArray(usageState.deferredExactEventOrder)
+    ? usageState.deferredExactEventOrder
+    : Object.keys(deferredEvents);
+  for (const key of deferredOrder) {
+    const entry = deferredEvents[key];
+    if (!entry || entry.billed || !entry.event || entry.convKey !== convKey) continue;
+    if (usageState.events && usageState.events[key]) continue;
+    if (doubaoExactEventFenced(entry.event, through)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+function pruneDoubaoConvEventTimes(usageState, convKey, through) {
+  if (!through || through <= 0) return;
+  const times =
+    usageState.convEventTimes && typeof usageState.convEventTimes === "object"
+      ? usageState.convEventTimes[convKey]
+      : undefined;
+  if (!Array.isArray(times)) return;
+  usageState.convEventTimes[convKey] = times.filter(
+    (ts) => !doubaoExactEventFenced({ createTimeMs: ts }, through),
+  );
+}
+
+// Events explicitly held by the exact reader before any estimate fence was
+// recorded stay exact-owned: a later estimate pass (e.g. while exact tracking
+// is temporarily disabled) must not fence them off and drop their input.
+function markDoubaoPendingExactOwned(usageState) {
+  for (const [convKey, list] of Object.entries(usageState.pending)) {
+    if (usageState.authority[convKey] !== "exact") continue;
+    if (!Array.isArray(list)) continue;
+    const through = usageState.estimateInputThrough[convKey] || 0;
+    for (const event of list) {
+      if (!event || typeof event !== "object") continue;
+      if (!doubaoExactEventFenced(event, through)) event.exactOwned = true;
+    }
+  }
+}
+
+// The transcript layout is `.sessions/<conversation-id>/agents/<agent>/…`.
+function doubaoTrajectoryConversationId(filePath) {
+  const marker = `${path.sep}.sessions${path.sep}`;
+  const idx = filePath.lastIndexOf(marker);
+  if (idx === -1) return null;
+  const convId = filePath.slice(idx + marker.length).split(path.sep)[0];
+  return convId || null;
+}
+
+function doubaoTrajectoryConversationIds(files) {
+  const ids = new Set();
+  for (const filePath of Array.isArray(files) ? files : []) {
+    const convId = doubaoTrajectoryConversationId(filePath);
+    if (convId) ids.add(convId);
+  }
+  return ids;
+}
+
+// Map discovery failures back to the conversation whose transcript directory
+// could not be listed. An unmapped failure (e.g. the sessions root itself) is
+// global and holds every undecided conversation.
+function doubaoDiscoveryFailureInfo(errors) {
+  const conversations = new Set();
+  let global = false;
+  for (const entry of Array.isArray(errors) ? errors : []) {
+    const targetPath =
+      entry && typeof entry === "object" ? entry.path : typeof entry === "string" ? entry : null;
+    const convKey =
+      typeof targetPath === "string" ? doubaoTrajectoryConversationId(targetPath) : null;
+    if (convKey) conversations.add(convKey);
+    else global = true;
+  }
+  return { conversations, global };
+}
+
+// One-time upgrade bridge: an install that synced with the transcript estimate
+// before this reader existed already billed input (and output) for every round
+// present in each transcript up to the old cursor's `lastSeenAt`. Seed the
+// per-conversation fence with that timestamp once, so the exact reader never
+// re-bills those rounds on top of the historical estimate rows. Fresh installs
+// mark the flag without seeding anything.
+function seedDoubaoLegacyEstimateFence(usageState, doubaoState) {
+  if (usageState.legacyFenceSeeded) return;
+  usageState.legacyFenceSeeded = true;
+  const files =
+    doubaoState && doubaoState.files && typeof doubaoState.files === "object"
+      ? doubaoState.files
+      : null;
+  if (!files) return;
+  for (const [filePath, fileState] of Object.entries(files)) {
+    const convKey = doubaoTrajectoryConversationId(filePath);
+    if (!convKey) continue;
+    if (!(Number(fileState && fileState.accountedTurns) > 0)) continue;
+    const seen = Number(fileState && fileState.lastSeenAt) || 0;
+    if (seen > (usageState.estimateInputThrough[convKey] || 0)) {
+      usageState.estimateInputThrough[convKey] = seen;
+      pruneDoubaoConvEventTimes(usageState, convKey, seen);
+    }
+    // The legacy cursor already counted this conversation on its first
+    // billed turn; seed the shared marker so neither reader counts it again.
+    recordDoubaoConversationCount(usageState, convKey);
+  }
+}
+
+function doubaoConversationHasPending(state, convKey) {
+  const list = state.pending[convKey];
+  return Array.isArray(list) && list.length > 0;
+}
+
+function dropDoubaoConversationState(state, convKey) {
+  delete state.conversations[convKey];
+  delete state.convEvents[convKey];
+  if (state.convEventTimes) delete state.convEventTimes[convKey];
+  delete state.authority[convKey];
+  delete state.pending[convKey];
+  delete state.estimateInputThrough[convKey];
+  const pendingIdx = state.pendingOrder.indexOf(convKey);
+  if (pendingIdx !== -1) state.pendingOrder.splice(pendingIdx, 1);
+}
+
+function doubaoConversationIsEvictable(state, convKey, protectedConversations) {
+  return (
+    !doubaoConversationHasPending(state, convKey) &&
+    !(protectedConversations && protectedConversations.has(convKey))
+  );
+}
+
+function evictOldestEvictableDoubaoConversation(state, protectedConversations) {
+  for (let i = 0; i < state.conversationOrder.length; i += 1) {
+    const convKey = state.conversationOrder[i];
+    if (!doubaoConversationIsEvictable(state, convKey, protectedConversations)) continue;
+    state.conversationOrder.splice(i, 1);
+    dropDoubaoConversationState(state, convKey);
+    return true;
+  }
+  return false;
+}
+
+function createDoubaoConversationReservation(state, protectedConversations) {
+  let freeSlots = Math.max(
+    0,
+    DOUBAO_IDB_CONVERSATION_CAP - state.conversationOrder.length,
+  );
+  let neededEvictions = Math.max(
+    0,
+    state.conversationOrder.length - DOUBAO_IDB_CONVERSATION_CAP,
+  );
+  const evictable = new Set();
+  for (const convKey of state.conversationOrder) {
+    if (doubaoConversationIsEvictable(state, convKey, protectedConversations)) {
+      evictable.add(convKey);
+    }
+  }
+  return { freeSlots, neededEvictions, evictable };
+}
+
+// A conversation that still owns unresolved held calls, or that was billed by
+// a pending release earlier in this sync, must not be evicted as ordinary
+// metadata. Admission must also stay non-destructive while the scan still has
+// events to route: deleting an estimate authority/fence here could make a
+// later exact copy bill input that was already estimated. Each new
+// conversation reserves one slot from free capacity or from an unreserved
+// pre-pass evictable entry, so newly created conversations never count as
+// their own eviction witnesses; if no reserved slot remains, return false so
+// the caller can leave the new event retryable.
+function ensureDoubaoConversationSlot(state, convKey, reservation) {
+  if (state.conversations[convKey]) return true;
+  if (reservation.freeSlots > 0) {
+    reservation.freeSlots -= 1;
+    return true;
+  }
+  if (reservation.evictable.size > reservation.neededEvictions) {
+    reservation.neededEvictions += 1;
+    return true;
+  }
+  return false;
+}
+
+// A pre-pass evictable conversation that takes its first hold stops being an
+// eviction witness. Allow it only if its slot is still surplus (not already
+// needed for existing overflow or an earlier admission); otherwise defer the
+// hold so the file keeps a retryable checkpoint before the event.
+function releaseDoubaoEvictableWitness(reservation, convKey) {
+  if (!reservation.evictable.has(convKey)) return true;
+  if (reservation.evictable.size <= reservation.neededEvictions) return false;
+  reservation.evictable.delete(convKey);
+  return true;
+}
+
+function evictDoubaoUsageStateBounds(state, protectedConversations) {
+  while (state.eventOrder.length > DOUBAO_IDB_EVENT_CAP) {
+    delete state.events[state.eventOrder.shift()];
+  }
+  while (state.conversationOrder.length > DOUBAO_IDB_CONVERSATION_CAP) {
+    if (!evictOldestEvictableDoubaoConversation(state, protectedConversations)) break;
+  }
+  let pendingTotal = Object.values(state.pending).reduce(
+    (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
+    0,
+  );
+  while (pendingTotal > DOUBAO_IDB_PENDING_CAP && state.pendingOrder.length > 0) {
+    const conv = state.pendingOrder.shift();
+    const list = state.pending[conv];
+    if (Array.isArray(list)) pendingTotal -= list.length;
+    delete state.pending[conv];
+    // Held events are dropped, so exact cannot bill them anymore. Keep the
+    // transcript estimate authoritative for this conversation so its input
+    // is still recorded instead of silently disappearing.
+    if (state.authority[conv] !== "exact") state.authority[conv] = "estimate";
+  }
+}
+
+async function parseDoubaoUsageIncremental({
+  sessionFiles,
+  discoveryErrors,
+  discoveryComplete,
+  cursors,
+  queuePath,
+  onSessionUsage,
+  onProgress,
+  onError,
+  env,
+} = {}) {
+  if (!onSessionUsage) await ensureDir(path.dirname(queuePath));
+  const effectiveEnv = env || process.env;
+  const usageState = normalizeDoubaoUsageState(cursors?.doubaoUsage);
+  usageState.deferredExactConversations = [];
+  usageState.deferredExactOverflow = [];
+  // Installations that synced with the transcript estimate before this reader
+  // existed: fence off every round the old cursor already billed.
+  seedDoubaoLegacyEstimateFence(usageState, cursors && cursors.doubao);
+  const model = normalizeModelInput(effectiveEnv.TOKENTRACKER_DOUBAO_MODEL) || DOUBAO_DEFAULT_MODEL;
+  const nowMs = Date.now();
+  const errorCb = typeof onError === "function" ? onError : null;
+  const reportError = (scope, targetPath, err) => {
+    if (!errorCb) return;
+    errorCb({
+      scope,
+      path: targetPath,
+      code: err && typeof err.code === "string" ? err.code : null,
+      message: err && err.message ? String(err.message) : String(err),
+    });
+  };
+  const storeDiscovery = resolveDoubaoIdbStoreDiscovery(effectiveEnv);
+  const storeDirs = storeDiscovery.dirs;
+  for (const entry of storeDiscovery.errors) {
+    reportError(entry.scope, entry.path, entry);
+  }
+  let files;
+  let discoveryFailed = { conversations: new Set(), global: false };
+  if (Array.isArray(sessionFiles)) {
+    files = sessionFiles;
+    if (Array.isArray(discoveryErrors)) {
+      discoveryFailed = doubaoDiscoveryFailureInfo(discoveryErrors);
+      if (
+        discoveryComplete === false &&
+        !discoveryFailed.global &&
+        discoveryFailed.conversations.size === 0
+      ) {
+        discoveryFailed = { conversations: new Set(), global: true };
+      }
+    } else if (discoveryComplete === false) {
+      discoveryFailed = { conversations: new Set(), global: true };
+    }
+  } else {
+    const discovery = resolveDoubaoSessionDiscovery(effectiveEnv);
+    files = discovery.files;
+    discoveryFailed = doubaoDiscoveryFailureInfo(discovery.errors);
+    if (discoveryComplete === false && discovery.errors.length === 0) {
+      discoveryFailed = { conversations: new Set(), global: true };
+    }
+    for (const entry of discovery.errors) reportError("discovery", entry.path, entry);
+  }
+  const trajectoryConvs = doubaoTrajectoryConversationIds(files);
+  const discoveryIncompleteFor = (convKey) =>
+    discoveryFailed.global || discoveryFailed.conversations.has(convKey);
+
+  const hourlyState = stageDoubaoHourlyState(cursors?.hourly);
+  const touchedBuckets = new Set();
+  const cb = typeof onProgress === "function" ? onProgress : null;
+  let recordsProcessed = 0;
+  let eventsAggregated = 0;
+
+  const billEvent = (convKey, event) => {
+    const tsMs = event.createTimeMs || nowMs;
+    const bucketStart = toUtcHalfHourStart(new Date(tsMs).toISOString());
+    if (!bucketStart) return false;
+    const inputTokens =
+      event.usage.systemPrompt + event.usage.messages + event.usage.skills + event.usage.tools;
+    const delta = {
+      input_tokens: inputTokens,
+      cached_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_output_tokens: 0,
+      total_tokens: inputTokens,
+      conversation_count: recordDoubaoConversationCount(usageState, convKey),
+    };
+    onSessionUsage?.({ convKey, model, delta, turns: 1, precision: "reported",
+      timestamp: event.createTimeMs ? new Date(tsMs).toISOString() : null });
+    const bucket = getHourlyBucket(hourlyState, "doubao", model, bucketStart);
+    addTotals(bucket.totals, delta);
+    bucket.usage_precision = mergeGrokUsagePrecision(bucket.usage_precision || null, "reported");
+    touchedBuckets.add(bucketKey("doubao", model, bucketStart));
+    return true;
+  };
+
+  const clearDoubaoPending = (convKey) => {
+    delete usageState.pending[convKey];
+    const idx = usageState.pendingOrder.indexOf(convKey);
+    if (idx !== -1) usageState.pendingOrder.splice(idx, 1);
+  };
+
+  const billPendingEvents = (convKey, list, lockExactAuthority) => {
+    const through = usageState.estimateInputThrough[convKey] || 0;
+    let billedAny = false;
+    for (const event of list) {
+      if (!(event && event.exactOwned) && doubaoExactEventFenced(event, through)) continue;
+      if (billEvent(convKey, event)) {
+        eventsAggregated += 1;
+        billedAny = true;
+      }
+    }
+    if (lockExactAuthority && billedAny) usageState.authority[convKey] = "exact";
+    return billedAny;
+  };
+
+  // Conversations billed while releasing resolved holds must retain their
+  // exact authority for the rest of this sync; evicting one after admission
+  // would let its returning transcript estimate the same input again.
+  // Freshly admitted conversations and conversations whose live hold was
+  // deferred for capacity are also protected from same-pass trimming so their
+  // fences/authorities survive until the deferred call can retry.
+  const protectedConversations = new Set();
+  const deferredExactConversations = new Set();
+  const deferredExactOverflow = new Set();
+  let deferredExactEventCount = usageState.deferredExactEventOrder.length;
+  const removePersistedDeferredExactEvent = (key) => {
+    if (!usageState.deferredExactEvents[key]) return;
+    delete usageState.deferredExactEvents[key];
+    deferredExactEventCount = Math.max(0, deferredExactEventCount - 1);
+  };
+  const acknowledgePersistedDeferredExactEvent = (key) => {
+    const entry = usageState.deferredExactEvents[key];
+    if (!entry || entry.billed) return;
+    if (
+      typeof entry.sourcePath === "string" &&
+      entry.sourcePath &&
+      !fssync.existsSync(entry.sourcePath)
+    ) {
+      // A compacted-away source has no checkpoint left to consume the ack.
+      removePersistedDeferredExactEvent(key);
+      return;
+    }
+    const acknowledged = { convKey: entry.convKey, billed: true };
+    if (typeof entry.sourcePath === "string" && entry.sourcePath) {
+      acknowledged.sourcePath = entry.sourcePath;
+    }
+    usageState.deferredExactEvents[key] = acknowledged;
+  };
+
+  // Release holds whose verdict is already known before testing pending buffer
+  // and conversation-slot capacity: an estimate/exact verdict was decided by a
+  // previous pass, and complete discovery can confirm a transcript is gone and
+  // settle its hold now. Otherwise a previous hold could make a fresh hold or
+  // conversation look full while this same pass is about to free those slots.
+  const releaseResolvedPending = () => {
+    for (const convKey of Object.keys(usageState.pending)) {
+      const list = usageState.pending[convKey];
+      if (!Array.isArray(list) || list.length === 0) {
+        clearDoubaoPending(convKey);
+        continue;
+      }
+      const authority = usageState.authority[convKey];
+      if (authority === "estimate") {
+        clearDoubaoPending(convKey);
+        continue;
+      }
+      if (authority === "exact") {
+        if (billPendingEvents(convKey, list, false)) protectedConversations.add(convKey);
+        clearDoubaoPending(convKey);
+        continue;
+      }
+      if (trajectoryConvs.has(convKey) || discoveryIncompleteFor(convKey)) continue;
+      // Complete discovery confirmed the transcript is gone and no estimate
+      // owns the input: bill held events through the same fence as exact-only
+      // conversations, then lock exact authority only if something billed.
+      if (billPendingEvents(convKey, list, true)) protectedConversations.add(convKey);
+      clearDoubaoPending(convKey);
+    }
+  };
+
+  const acceptFreshEvent = ({ event, key, convKey }) => {
+    acknowledgePersistedDeferredExactEvent(key);
+    usageState.events[key] = true;
+    usageState.eventOrder.push(key);
+    usageState.convEvents[convKey] = (usageState.convEvents[convKey] || 0) + 1;
+    recordDoubaoConvEventTime(usageState, convKey, event);
+    if (!usageState.conversations[convKey]) {
+      usageState.conversations[convKey] = { counted: false };
+      usageState.conversationOrder.push(convKey);
+      protectedConversations.add(convKey);
+    }
+  };
+
+  releaseResolvedPending();
+  let pendingTotal = 0;
+  for (const list of Object.values(usageState.pending)) {
+    if (Array.isArray(list)) pendingTotal += list.length;
+  }
+  const conversationReservation = createDoubaoConversationReservation(
+    usageState,
+    protectedConversations,
+  );
+
+  // Bill or hold back per conversation (see the section comment). A deferral
+  // stops only the file containing that event; its cursor points just before
+  // the deferred event so accepted calls in other files keep their progress.
+  const route = (item) => {
+    const { event, convKey } = item;
+    const authority = usageState.authority[convKey];
+    const through = usageState.estimateInputThrough[convKey] || 0;
+    const fenced = doubaoExactEventFenced(event, through);
+    const coveredCopy = fenced && authority !== "estimate" && authority !== "exact";
+    const needsHold =
+      authority !== "estimate" &&
+      authority !== "exact" &&
+      (trajectoryConvs.has(convKey) || discoveryIncompleteFor(convKey));
+    if (needsHold && !coveredCopy && pendingTotal >= DOUBAO_IDB_PENDING_CAP) {
+      return "defer";
+    }
+    if (
+      !usageState.conversations[convKey] &&
+      !ensureDoubaoConversationSlot(usageState, convKey, conversationReservation)
+    ) {
+      return "defer";
+    }
+    if (authority === "estimate") {
+      acceptFreshEvent(item);
+      return "handled";
+    }
+    if (coveredCopy) {
+      // The estimate fence already billed this call. Consume the exact copy
+      // without taking a hold, billing it again, or granting exact authority.
+      acceptFreshEvent(item);
+      return "handled";
+    }
+    if (needsHold) {
+      if (!releaseDoubaoEvictableWitness(conversationReservation, convKey)) {
+        return "defer";
+      }
+      acceptFreshEvent(item);
+      let list = usageState.pending[convKey];
+      if (!list) {
+        list = usageState.pending[convKey] = [];
+        usageState.pendingOrder.push(convKey);
+      }
+      list.push(event);
+      pendingTotal += 1;
+      return "handled";
+    }
+    acceptFreshEvent(item);
+    // Bill anything the transcript estimate has not already billed. Untimed
+    // events cannot be matched against the timestamp fence; they bill once at
+    // billEvent's nowMs fallback.
+    if (fenced) return "handled";
+    usageState.authority[convKey] = "exact";
+    return billEvent(convKey, event) ? "billed" : "handled";
+  };
+
+  // A conversation with no authority and no accepted holding coverage can
+  // still have its exact events deferred. Hold its transcript reconciliation
+  // back so the estimate pass does not lock in an estimate before the exact
+  // retry can supply coverage. Conversations that already hold accepted
+  // events must stay reconcilable so their holds can resolve and free the
+  // buffer; otherwise a full pending buffer would deadlock on every sync.
+  const markConversationDeferred = (convKey) => {
+    if (usageState.authority[convKey]) return;
+    if (doubaoConversationHasPending(usageState, convKey)) return;
+    deferredExactConversations.add(convKey);
+    if (usageState.conversations[convKey]) protectedConversations.add(convKey);
+  };
+
+  // Deferred exact calls keep their full replayable usage payload in the
+  // persisted cursor until capacity admits them. Timestamp-only markers cannot
+  // reconstruct input after IndexedDB compacts the WAL, and counting those
+  // markers toward exact authority would let the transcript skip estimated
+  // input while the deferred calls are lost.
+  const recordDeferredExactEvent = (convKey, event, key, sourcePath) => {
+    if (typeof key !== "string") return;
+    if (usageState.events[key] || usageState.deferredExactEvents[key]) return;
+    const through = usageState.estimateInputThrough[convKey] || 0;
+    if (doubaoExactEventFenced(event, through)) return;
+    if (deferredExactEventCount >= DOUBAO_IDB_DEFERRED_EVENT_CAP) {
+      // A payload that cannot be preserved must not count toward exact
+      // authority. Mark the conversation so the estimator falls back to
+      // estimated input instead of letting exact authority skip it.
+      deferredExactOverflow.add(convKey);
+      return;
+    }
+    const deferred = {
+      convKey,
+      event: {
+        ...event,
+        ...(event && event.usage && typeof event.usage === "object"
+          ? { usage: { ...event.usage } }
+          : {}),
+      },
+    };
+    if (typeof sourcePath === "string" && sourcePath) {
+      deferred.sourcePath = sourcePath;
+    }
+    usageState.deferredExactEvents[key] = deferred;
+    usageState.deferredExactEventOrder.push(key);
+    deferredExactEventCount += 1;
+  };
+
+  // Replay payloads deferred in an earlier sync before scanning new WAL events.
+  // This settles calls even after IndexedDB compacted the WAL that originally
+  // held them, while conversations with accepted holds remain reconcilable so
+  // the pending buffer cannot deadlock on its own holds.
+  const retryDeferredExactEvents = () => {
+    const remaining = [];
+    for (const key of usageState.deferredExactEventOrder) {
+      const entry = usageState.deferredExactEvents[key];
+      if (!entry) continue;
+      if (entry.billed) {
+        if (
+          typeof entry.sourcePath === "string" &&
+          entry.sourcePath &&
+          !fssync.existsSync(entry.sourcePath)
+        ) {
+          // Release acks whose source WAL is gone before scanning can hit the
+          // deferred-event cap and force an unnecessary estimate fallback.
+          removePersistedDeferredExactEvent(key);
+          continue;
+        }
+        remaining.push(key);
+        continue;
+      }
+      if (usageState.events[key]) {
+        acknowledgePersistedDeferredExactEvent(key);
+        remaining.push(key);
+        continue;
+      }
+      const convKey = entry.convKey || doubaoConversationKeyOf(entry.event);
+      const outcome = route({ event: { ...entry.event, convKey }, key, convKey });
+      if (outcome === "defer") {
+        markConversationDeferred(convKey);
+        remaining.push(key);
+        continue;
+      }
+      if (outcome === "billed") eventsAggregated += 1;
+      // Every accepted route marks the key seen through acceptFreshEvent,
+      // which converts the payload into a durable billing acknowledgement.
+      if (usageState.deferredExactEvents[key]) {
+        acknowledgePersistedDeferredExactEvent(key);
+        remaining.push(key);
+      }
+    }
+    usageState.deferredExactEventOrder = remaining;
+  };
+  retryDeferredExactEvents();
+
+  const fullyScannedFilePaths = new Set();
+  const processDescriptor = (descriptor) => {
+    const { filePath, events, finalState } = descriptor;
+    let deferred = false;
+    for (let itemIdx = 0; itemIdx < events.length; itemIdx += 1) {
+      const item = events[itemIdx];
+      const { event, cursorBefore, cursorAfter } = item;
+      const convKey = doubaoConversationKeyOf(event);
+      const key = `${event.sessionId}|${event.messageId}|${doubaoUsageSignature(event.usage)}`;
+      const acknowledged = usageState.deferredExactEvents[key];
+      if (usageState.events[key] || (acknowledged && acknowledged.billed)) {
+        if (
+          acknowledged &&
+          acknowledged.billed &&
+          (!acknowledged.sourcePath || acknowledged.sourcePath === filePath)
+        ) {
+          removePersistedDeferredExactEvent(key);
+        }
+        usageState.files[filePath] = cursorAfter;
+        continue;
+      }
+      const outcome = route({ event: { ...event, convKey }, key, convKey });
+      if (outcome === "defer") {
+        markConversationDeferred(convKey);
+        recordDeferredExactEvent(convKey, event, key, filePath);
+        // The checkpoint stops before this event, so the later events in this
+        // file will only be retried after capacity frees. Mark their
+        // conversations too, or the estimate pass would commit estimates for
+        // them and the retried exact events would be ignored.
+        for (let laterIdx = itemIdx + 1; laterIdx < events.length; laterIdx += 1) {
+          const laterEvent = events[laterIdx] && events[laterIdx].event;
+          if (!laterEvent) continue;
+          const laterKey = `${laterEvent.sessionId}|${laterEvent.messageId}|${doubaoUsageSignature(laterEvent.usage)}`;
+          if (usageState.events[laterKey]) continue;
+          const laterConvKey = doubaoConversationKeyOf(laterEvent);
+          markConversationDeferred(laterConvKey);
+          recordDeferredExactEvent(laterConvKey, laterEvent, laterKey, filePath);
+        }
+        if (cursorBefore) usageState.files[filePath] = cursorBefore;
+        else delete usageState.files[filePath];
+        deferred = true;
+        break;
+      }
+      if (outcome === "billed") eventsAggregated += 1;
+      usageState.files[filePath] = cursorAfter;
+    }
+    if (!deferred && finalState) {
+      usageState.files[filePath] = finalState;
+      fullyScannedFilePaths.add(filePath);
+    }
+  };
+
+  // 1. Scan every agent store, routing events file by file so a deferral only
+  //    holds back the file whose event it reached.
+  for (let dirIdx = 0; dirIdx < storeDirs.length; dirIdx++) {
+    const scanned = scanDoubaoIdbStore(storeDirs[dirIdx], usageState.files, nowMs, {
+      onError: (diagnostic) => {
+        if (errorCb) errorCb(diagnostic);
+      },
+    });
+    for (const descriptor of scanned) processDescriptor(descriptor);
+    recordsProcessed += 1;
+    if (cb) {
+      cb({
+        index: dirIdx + 1,
+        total: storeDirs.length,
+        recordsProcessed,
+        eventsAggregated,
+        bucketsQueued: touchedBuckets.size,
+      });
+    }
+  }
+
+  // Release any holds that became resolved during this pass (for example an
+  // exact-only conversation whose transcript disappeared). Remaining held
+  // events still have a present transcript or incomplete discovery, so their
+  // verdict stays with the estimate reader and they remain held.
+  releaseResolvedPending();
+  usageState.deferredExactConversations = Array.from(deferredExactConversations);
+  usageState.deferredExactOverflow = Array.from(deferredExactOverflow);
+  const retainedDeferredKeys = [];
+  for (const key of usageState.deferredExactEventOrder) {
+    let entry = usageState.deferredExactEvents[key];
+    if (!entry) continue;
+    if (!entry.billed && usageState.events[key]) {
+      acknowledgePersistedDeferredExactEvent(key);
+      entry = usageState.deferredExactEvents[key];
+    }
+    if (entry.billed) {
+      const sourcePath = entry.sourcePath;
+      if (
+        sourcePath &&
+        (!fssync.existsSync(sourcePath) || fullyScannedFilePaths.has(sourcePath))
+      ) {
+        delete usageState.deferredExactEvents[key];
+        continue;
+      }
+    }
+    retainedDeferredKeys.push(key);
+  }
+  usageState.deferredExactEventOrder = retainedDeferredKeys;
+
+  evictDoubaoUsageStateBounds(usageState, protectedConversations);
+  const bucketsQueued = onSessionUsage ? 0 : await enqueueTouchedBuckets({
+    queuePath,
+    hourlyState,
+    touchedBuckets,
+  });
+  const updatedAt = new Date(nowMs).toISOString();
+  hourlyState.updatedAt = updatedAt;
+  cursors.hourly = hourlyState;
+  cursors.doubaoUsage = usageState;
+
+  return { recordsProcessed, eventsAggregated, bucketsQueued };
+}
+// ─────────────────────────────────────────────────────────────────────────────
 // GitHub Copilot CLI — OpenTelemetry JSONL exporter
 // User must opt in by setting:
 //   COPILOT_OTEL_ENABLED=true
@@ -19646,16 +22805,14 @@ async function parseCopilotIncremental({
     const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
     if (stat.size <= startOffset) continue;
 
-    let stream;
-    try {
-      stream = fssync.createReadStream(filePath, { encoding: "utf8", start: startOffset });
-    } catch (_e) {
-      continue;
-    }
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    for await (const line of rl) {
-      if (!line || !line.trim()) continue;
+    // Resume after what was actually consumed: claudeLines leaves a half-written
+    // last record for the next sync.
+    let offset = startOffset;
+    for await (const { line: raw, end } of claudeLines(filePath, startOffset, stat.size)) {
+      offset = end;
+      // The v1 migration hashes lines without the CR of a CRLF ending.
+      const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+      if (!line.trim()) continue;
       const skipLineHashes = migrationSkipLineHashes.get(filePath);
       if (skipLineHashes && skipLineHashes.size > 0) {
         const lineHash = copilotLineHash(line);
@@ -19730,15 +22887,7 @@ async function parseCopilotIncremental({
       }
     }
 
-    // Re-stat after readline drains: file may have been appended during the
-    // parse loop. Without this, those new lines would be replayed next run
-    // (dedup catches records with traceId+spanId, but spans missing either
-    // would be double-counted).
-    let postStat = stat;
-    try {
-      postStat = fssync.statSync(filePath);
-    } catch (_e) {}
-    fileOffsets[filePath] = { size: postStat.size, mtimeMs: postStat.mtimeMs, ino: postStat.ino };
+    fileOffsets[filePath] = { size: offset, mtimeMs: stat.mtimeMs, ino: stat.ino };
   }
 
   // Cap dedup set to last 10k IDs to bound state size
@@ -21203,7 +24352,7 @@ async function parseCopilotAppDbIncremental({
 
 const GROK_ESTIMATED_INPUT_RATIO = 0.8;
 // v5: split cache creation + reasoning correctly and retain reported cost.
-const GROK_CURSOR_VERSION = 5;
+const GROK_CURSOR_VERSION = 6;
 
 function resolveGrokBuildHome(env = process.env) {
   if (env.TOKENTRACKER_GROK_HOME) return env.TOKENTRACKER_GROK_HOME;
@@ -21325,6 +24474,18 @@ function grokSessionIdFor(sess) {
     normalizeModelInput(sess?.sessionId) ||
     (normalizeModelInput(sess?.sessionDir) ? path.basename(sess.sessionDir) : null)
   );
+}
+
+function dedupeGrokBuildSessions(sessions) {
+  const seen = new Set();
+  const deduped = [];
+  for (const sess of Array.isArray(sessions) ? sessions : []) {
+    const sessionId = grokSessionIdFor(sess);
+    if (!sessionId || seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    deduped.push(sess);
+  }
+  return deduped;
 }
 
 function grokModelFromSignals(signals) {
@@ -21489,6 +24650,27 @@ function extractGrokTurnUsageEvents(record, fallbackTimestamp, fallbackModel, li
       if (event) events.push(event);
     }
   }
+  if (events.length > 0) {
+    const parentCost = readGrokReportedCost(usage);
+    const known = events.filter((event) => event.model !== "grok-build-free" && event.cost_coverage?.reported_events > 0);
+    const missing = events.filter((event) => event.model !== "grok-build-free" && !event.cost_coverage?.reported_events);
+    const knownCost = known.reduce((sum, event) => sum + event.total_cost_usd, 0);
+    const tokens = missing.reduce((sum, event) => sum + event.total_tokens, 0);
+    if (parentCost != null && parentCost >= knownCost && tokens > 0) {
+      for (const event of missing) {
+        event.total_cost_usd = (parentCost - knownCost) * event.total_tokens / tokens;
+        event.cost_coverage = eventCostCoverage(event, event.total_cost_usd, "grok_allocated", true);
+      }
+    }
+    if (usage.costIsPartial || usage.usageIsIncomplete || usage.cost_is_partial || usage.usage_is_incomplete) {
+      for (const event of events) {
+        event.total_cost_usd = 0;
+        event.usage_is_incomplete ||= Boolean(usage.usageIsIncomplete || usage.usage_is_incomplete);
+        event.cost_is_partial ||= Boolean(usage.costIsPartial || usage.cost_is_partial);
+        event.cost_coverage = eventCostCoverage(event, null, null);
+      }
+    }
+  }
   if (events.length === 0) {
     const event = normalizeGrokTurnUsage(usage, fallbackModel, timestamp, baseEventId);
     if (event) events.push(event);
@@ -21512,14 +24694,14 @@ function extractGrokContextTokenEvent(record, fallbackTimestamp, lineIndex) {
 async function readGrokUpdateTokenEvents(updatesPath, fallbackTimestamp, prevOffsetEntry, options = {}) {
   const fallbackModel = options.fallbackModel || "grok-build";
   if (!updatesPath) {
-    return { turnEvents: [], contextEvents: [], offsetEntry: null };
+    return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
   }
   let stat;
   try {
     stat = fssync.statSync(updatesPath);
-    if (!stat.isFile()) return { turnEvents: [], contextEvents: [], offsetEntry: null };
+    if (!stat.isFile()) return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
   } catch {
-    return { turnEvents: [], contextEvents: [], offsetEntry: null };
+    return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
   }
 
   // updates.jsonl is append-only. Turn usage is additive per turn_completed, so
@@ -21528,6 +24710,9 @@ async function readGrokUpdateTokenEvents(updatesPath, fallbackTimestamp, prevOff
   const prevSize = Number(prevOffsetEntry?.size) || 0;
   const prevIno = prevOffsetEntry?.ino;
   const inodeChanged = typeof prevIno === "number" && prevIno !== stat.ino;
+  if (options.requireOffset && (!prevOffsetEntry || stat.size < prevSize || inodeChanged)) {
+    return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
+  }
   const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
   const baseOffset = { mtimeMs: stat.mtimeMs, ino: stat.ino };
   if (stat.size <= startOffset) {
@@ -21582,7 +24767,7 @@ async function readGrokUpdateTokenEvents(updatesPath, fallbackTimestamp, prevOff
     // Stream error mid-read: discard partial events and do not advance the
     // offset, so the next sync re-extracts from the same range exactly once
     // instead of double-counting already-parsed turn events.
-    return { turnEvents: [], contextEvents: [], offsetEntry: prevOffsetEntry || null };
+    return { turnEvents: [], contextEvents: [], offsetEntry: prevOffsetEntry || null, readFailed: true };
   }
 
   // When the file does not end on a newline, the final emitted line is a
@@ -21620,6 +24805,18 @@ function mergeGrokUsagePrecision(current, next) {
   if (!current) return next;
   if (!next || current === next) return current;
   return "mixed";
+}
+
+function addGrokBucketTotals(target, delta, historicalRebuildDeferred) {
+  // A v5 bucket's positive cost is a reported amount. Without its source
+  // logs we cannot split that amount by event, so retain the legacy total
+  // until a full rebuild can reconstruct both old and new cost evidence.
+  if (historicalRebuildDeferred && !target.cost_coverage && target.total_cost_usd > 0) {
+    const { cost_coverage: _coverage, ...legacyDelta } = delta;
+    addTotals(target, legacyDelta);
+    return;
+  }
+  addTotals(target, delta);
 }
 
 function clearSourceHourlyBuckets(hourlyState, source) {
@@ -21746,10 +24943,66 @@ async function parseGrokBuildIncremental({
   env = process.env
 } = {}) {
   if (queuePath) await ensureDir(path.dirname(queuePath));
-  const hourlyState = normalizeHourlyState(cursors?.hourly);
   const grokState = cursors.grok && typeof cursors.grok === "object" ? { ...cursors.grok } : {};
+  const originalSessionSnapshots = normalizeGrokSessionSnapshots(grokState);
   const prevVersion = Number(grokState.version) || 0;
-  const needsTurnUsageMigration = prevVersion < GROK_CURSOR_VERSION;
+  const pendingTurnUsageMigration = prevVersion < GROK_CURSOR_VERSION;
+  const projectEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
+  const originalProjectSessionSnapshots = projectEnabled
+    ? normalizeGrokSessionSnapshots({ sessionSnapshots: grokState.projectSessionSnapshots })
+    : {};
+  const previousOffsets = grokState.updateOffsets && typeof grokState.updateOffsets === "object" ? grokState.updateOffsets : {};
+  const sessionList = dedupeGrokBuildSessions(
+    Array.isArray(sessions) && sessions.length > 0 ? sessions : resolveGrokBuildSessions(env),
+  );
+  if (pendingTurnUsageMigration && prevVersion > 0 && sessionList.length === 0) {
+    return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0, projectBucketsQueued: 0 };
+  }
+  const unavailableSessions = new Set();
+  if (pendingTurnUsageMigration && prevVersion >= 5) {
+    const available = new Set(sessionList.map(grokSessionIdFor));
+    for (const snapshots of [originalSessionSnapshots, originalProjectSessionSnapshots]) {
+      for (const [id, snapshot] of Object.entries(snapshots)) {
+        if (snapshot.totalTokens > 0 && !available.has(id)) unavailableSessions.add(id);
+      }
+    }
+    if (queuePath) {
+      let raw = "";
+      try { raw = await fs.readFile(queuePath, "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      const latest = new Map();
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { throw new Error("Grok usage rebuild deferred: queue inventory is invalid"); }
+        if (row?.source === "grok") latest.set(bucketKey("grok", row.model || DEFAULT_MODEL, row.hour_start), row);
+      }
+      const queued = [...latest.values()].reduce((sum, row) => sum + normalizeNonNegativeNumber(row.total_tokens), 0);
+      const inventoried = Object.values(originalSessionSnapshots).reduce((sum, snapshot) => sum + normalizeNonNegativeNumber(snapshot.totalTokens), 0);
+      if (queued > inventoried) throw new Error("Grok usage rebuild deferred: prior session inventory is incomplete");
+    }
+    for (const sess of sessionList) {
+      const updatesPath = grokUpdatesPathForSession(sess);
+      const recorded = updatesPath ? previousOffsets[updatesPath] : null;
+      if (!updatesPath || recorded == null || !Number.isFinite(Number(recorded.size))) continue;
+      let size = 0;
+      try { size = (await fs.stat(updatesPath)).size; }
+      catch (error) {
+        if (error.code !== "ENOENT") throw new Error("Grok usage rebuild deferred: a session could not be read");
+        unavailableSessions.add(grokSessionIdFor(sess));
+        continue;
+      }
+      if (size < Number(recorded.size)) {
+        throw new Error("Grok usage rebuild deferred: a previously counted session log is incomplete");
+      }
+    }
+  }
+
+  // Keep v5 bucket baselines and extend them incrementally while old logs are
+  // absent. Leaving the migration pending lets a future complete scan rebuild
+  // the source even if previously counted logs appear under different paths.
+  const historicalRebuildDeferred = unavailableSessions.size > 0;
+  const needsTurnUsageMigration = pendingTurnUsageMigration && !historicalRebuildDeferred;
+  const hourlyState = normalizeHourlyState(pendingTurnUsageMigration ? structuredClone(cursors?.hourly) : cursors?.hourly);
 
   // v3 and earlier treated context-window totalTokens as cumulative spend;
   // v4 still overlapped output/reasoning, discarded cache creation, and ignored
@@ -21760,7 +25013,7 @@ async function parseGrokBuildIncremental({
   // (sessions already counted under the old scanner) still applies.
   let sessionSnapshots;
   if (needsTurnUsageMigration) {
-    const normalized = normalizeGrokSessionSnapshots(grokState);
+    const normalized = originalSessionSnapshots;
     sessionSnapshots = {};
     for (const [sessionId, snapshot] of Object.entries(normalized)) {
       if (!snapshot?.legacySeen) continue;
@@ -21777,17 +25030,12 @@ async function parseGrokBuildIncremental({
     }
     clearSourceHourlyBuckets(hourlyState, "grok");
   } else {
-    sessionSnapshots = normalizeGrokSessionSnapshots(grokState);
+    sessionSnapshots = { ...originalSessionSnapshots };
   }
-  const prevUpdateOffsets =
-    !needsTurnUsageMigration &&
-    grokState.updateOffsets &&
-    typeof grokState.updateOffsets === "object"
-      ? grokState.updateOffsets
-      : {};
+  const prevUpdateOffsets = needsTurnUsageMigration ? {} : previousOffsets;
 
-  const projectEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
-  const projectState = projectEnabled ? normalizeProjectState(cursors?.projectHourly) : null;
+  const migrateProjectCosts = needsTurnUsageMigration && prevVersion === 5;
+  const projectState = projectEnabled ? normalizeProjectState(pendingTurnUsageMigration ? structuredClone(cursors?.projectHourly) : cursors?.projectHourly) : null;
   const projectTouchedBuckets = projectEnabled ? new Set() : null;
   const projectMetaCache = projectEnabled ? new Map() : null;
   const publicRepoCache = projectEnabled ? new Map() : null;
@@ -21795,31 +25043,36 @@ async function parseGrokBuildIncremental({
   // turn_completed events into project.queue.jsonl without re-appending totals.
   const projectUpdateOffsets =
     projectEnabled &&
+    !migrateProjectCosts &&
     grokState.projectUpdateOffsets &&
     typeof grokState.projectUpdateOffsets === "object"
       ? { ...grokState.projectUpdateOffsets }
       : {};
-  const projectSessionSnapshots = projectEnabled
-    ? normalizeGrokSessionSnapshots({
-        sessionSnapshots: grokState.projectSessionSnapshots,
-      })
-    : {};
+  const originalProjectBucketTokens = projectEnabled
+    ? Object.values(cursors?.projectHourly?.buckets || {}).reduce((sum, bucket) => (
+      bucket?.source === "grok" ? sum + normalizeNonNegativeNumber(bucket.totals?.total_tokens) : sum
+    ), 0)
+    : 0;
+  const projectSessionSnapshots = migrateProjectCosts ? {} : { ...originalProjectSessionSnapshots };
 
-  // Rebuilt from the sessions seen this scan, so entries for deleted session
-  // dirs are pruned and the cursor stays bounded by the on-disk session count.
-  const updateOffsets = {};
+  if (projectEnabled && migrateProjectCosts) {
+    for (const [key, bucket] of Object.entries(projectState.buckets || {})) {
+      if (bucket.source !== "grok") continue;
+      bucket.totals = initTotals();
+      projectTouchedBuckets.add(key);
+    }
+  }
+
+  // Keep offsets for missing v5 logs until their historical rebuild completes.
+  const updateOffsets = historicalRebuildDeferred ? { ...prevUpdateOffsets } : {};
   const touchedBuckets = new Set();
-
-  const sessionList = Array.isArray(sessions) && sessions.length > 0
-    ? sessions
-    : resolveGrokBuildSessions(env);
 
   let eventsAggregated = 0;
 
   for (let index = 0; index < sessionList.length; index++) {
     const sess = sessionList[index];
     const sessionId = grokSessionIdFor(sess);
-    if (!sessionId) {
+    if (!sessionId || unavailableSessions.has(sessionId)) {
       if (onProgress) onProgress({ index: index + 1, total: sessionList.length, bucketsQueued: touchedBuckets.size });
       continue;
     }
@@ -21852,12 +25105,17 @@ async function parseGrokBuildIncremental({
     const pendingBucketDeltas = [];
 
     const updatesPath = grokUpdatesPathForSession(sess);
+    const requireOffset = historicalRebuildDeferred && previousTotal > 0;
     const updates = await readGrokUpdateTokenEvents(
       updatesPath,
       lastActive,
       updatesPath ? prevUpdateOffsets[updatesPath] : null,
-      { fallbackModel: model },
+      { fallbackModel: model, requireOffset },
     );
+    if (needsTurnUsageMigration && prevVersion >= 5 && updates.readFailed && originalSessionSnapshots[sessionId]?.source === "turn_usage") {
+      throw new Error("Grok usage rebuild deferred: a session could not be read");
+    }
+    if (requireOffset && updates.readFailed) continue;
     if (updatesPath && updates.offsetEntry) {
       updateOffsets[updatesPath] = updates.offsetEntry;
     }
@@ -21878,6 +25136,7 @@ async function parseGrokBuildIncremental({
         total_tokens: event.total_tokens,
         billable_total_tokens: event.billable_total_tokens,
         total_cost_usd: event.total_cost_usd,
+        ...(event.cost_coverage ? { cost_coverage: event.cost_coverage } : {}),
         conversation_count: event.conversation_count || 1,
       };
       pendingBucketDeltas.push({ model: eventModel, hourStartStr, delta, usagePrecision: "reported" });
@@ -21937,7 +25196,7 @@ async function parseGrokBuildIncremental({
     if (!legacyBaselineOnly) {
       for (const pending of pendingBucketDeltas) {
         const bucket = getHourlyBucket(hourlyState, "grok", pending.model, pending.hourStartStr);
-        addTotals(bucket.totals, pending.delta);
+        addGrokBucketTotals(bucket.totals, pending.delta, historicalRebuildDeferred);
         bucket.usage_precision = mergeGrokUsagePrecision(
           bucket.usage_precision,
           pending.usagePrecision,
@@ -22010,12 +25269,18 @@ async function parseGrokBuildIncremental({
           let projectLastModel = projectPrevious.model || model;
           const projectPendingDeltas = [];
 
+          const requireProjectOffset = historicalRebuildDeferred && projectPreviousTotal > 0;
           const projectUpdates = await readGrokUpdateTokenEvents(
             updatesPath,
             lastActive,
             updatesPath ? projectUpdateOffsets[updatesPath] : null,
-            { fallbackModel: model },
+            { fallbackModel: model, requireOffset: requireProjectOffset },
           );
+
+          if (migrateProjectCosts && projectUpdates.readFailed && originalSessionSnapshots[sessionId]?.source === "turn_usage") {
+            throw new Error("Grok usage rebuild deferred: a project session could not be read");
+          }
+          if (requireProjectOffset && projectUpdates.readFailed) continue;
 
           for (const event of projectUpdates.turnEvents) {
             projectSawTurnUsage = true;
@@ -22033,6 +25298,8 @@ async function parseGrokBuildIncremental({
               reasoning_output_tokens: event.reasoning_output_tokens,
               total_tokens: event.total_tokens,
               billable_total_tokens: event.billable_total_tokens,
+              total_cost_usd: eventModel === "grok-build-free" ? 0 : event.total_cost_usd || 0,
+              cost_coverage: eventModel === "grok-build-free" ? eventCostCoverage(event, null, null) : event.cost_coverage,
               conversation_count: event.conversation_count || 1,
             };
             projectPendingDeltas.push({ model: eventModel, hourStartStr, delta });
@@ -22095,7 +25362,7 @@ async function parseGrokBuildIncremental({
               pending.hourStartStr,
               projectRef,
             );
-            addTotals(projectBucket.totals, pending.delta);
+            addGrokBucketTotals(projectBucket.totals, pending.delta, historicalRebuildDeferred);
             projectTouchedBuckets.add(
               projectBucketKey(projectKey, "grok", pending.hourStartStr),
             );
@@ -22141,7 +25408,32 @@ async function parseGrokBuildIncremental({
     }
   }
 
-  if (projectEnabled) pruneMissingGrokProjectUpdateOffsets(projectUpdateOffsets);
+  if (projectEnabled && !historicalRebuildDeferred) pruneMissingGrokProjectUpdateOffsets(projectUpdateOffsets);
+
+  if (needsTurnUsageMigration && prevVersion >= 5) {
+    for (const [sessionId, snapshot] of Object.entries(originalSessionSnapshots)) {
+      const previousTokens = normalizeNonNegativeNumber(snapshot.totalTokens);
+      if (previousTokens === 0) continue;
+      if (normalizeNonNegativeNumber(sessionSnapshots[sessionId]?.totalTokens) < previousTokens) {
+        throw new Error("Grok usage rebuild deferred: rebuilt session history is smaller than the prior snapshot");
+      }
+    }
+    if (projectEnabled) {
+      for (const [sessionId, snapshot] of Object.entries(originalProjectSessionSnapshots)) {
+        const previousTokens = normalizeNonNegativeNumber(snapshot.totalTokens);
+        if (previousTokens === 0) continue;
+        if (normalizeNonNegativeNumber(projectSessionSnapshots[sessionId]?.totalTokens) < previousTokens) {
+          throw new Error("Grok usage rebuild deferred: rebuilt project history is smaller than the prior snapshot");
+        }
+      }
+      const rebuiltProjectBucketTokens = Object.values(projectState?.buckets || {}).reduce((sum, bucket) => (
+        bucket?.source === "grok" ? sum + normalizeNonNegativeNumber(bucket.totals?.total_tokens) : sum
+      ), 0);
+      if (rebuiltProjectBucketTokens < originalProjectBucketTokens) {
+        throw new Error("Grok usage rebuild deferred: rebuilt project history is smaller than the prior snapshot");
+      }
+    }
+  }
 
   let bucketsQueued = queuePath
     ? await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
@@ -22189,7 +25481,7 @@ async function parseGrokBuildIncremental({
 
   cursors.grok = {
     ...grokState,
-    version: GROK_CURSOR_VERSION,
+    version: historicalRebuildDeferred ? prevVersion : GROK_CURSOR_VERSION,
     sessionSnapshots,
     seenSessions: Object.keys(sessionSnapshots),
     updateOffsets,
@@ -22208,6 +25500,7 @@ async function parseGrokBuildIncremental({
     eventsAggregated,
     bucketsQueued,
     projectBucketsQueued,
+    ...(historicalRebuildDeferred ? { historicalRebuildDeferred } : {}),
   };
 }
 
@@ -22218,6 +25511,7 @@ function resolveAntigravityBrainDirs(geminiHome) {
     path.join(geminiHome, "antigravity-ide", "brain"),
     path.join(geminiHome, "antigravity-insiders", "brain"),
     path.join(geminiHome, "antigravity-cli", "brain"),
+    path.join(geminiHome, "antigravity-acp", "brain"),
   ];
 }
 
@@ -22239,36 +25533,36 @@ async function listAntigravitySessionFilesWithStatus(brainDir, knownFiles = null
     return { files: out, complete: false };
   }
 
-  let entries;
-  try {
-    entries = await fs.readdir(brainDir, { withFileTypes: true });
-  } catch (err) {
-    // A missing optional install directory is an authoritative empty inventory
-    // only when it has never contained a tracked session. If it has, the
-    // directory may be temporarily unavailable and must not trigger retraction.
-    return {
-      files: out,
-      complete:
-        err?.code === "ENOENT" &&
-        !Array.from(known).some((filePath) => antigravityPathWithin(filePath, brainDir)),
-    };
-  }
-
   let complete = true;
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const logsDir = path.join(brainDir, entry.name, ".system_generated", "logs");
-    const transcriptPath = path.join(logsDir, "transcript.jsonl");
-    let st;
+  const list = async (dir, within) => {
     try {
-      st = await fs.stat(transcriptPath);
+      return await fs.readdir(dir, { withFileTypes: true });
     } catch (err) {
-      // ENOENT means this session directory currently has no transcript (or
-      // the transcript was deleted). Other errors make the scan incomplete.
-      if (err?.code !== "ENOENT") complete = false;
-      continue;
+      if (err?.code !== "ENOENT" || Array.from(known).some(within)) complete = false;
+      return [];
     }
-    if (st.isFile()) out.push(transcriptPath);
+  };
+  const dbDir = path.join(path.dirname(brainDir), "conversations");
+  const [transcripts, databases] = await Promise.all([
+    list(brainDir, (filePath) => antigravityPathWithin(filePath, brainDir)),
+    list(dbDir, (filePath) => antigravityPathWithin(filePath, dbDir)),
+  ]);
+  const sessionIds = new Set(
+    databases.filter((entry) => entry.isFile() && entry.name.endsWith(".db"))
+      .map((entry) => entry.name.slice(0, -3)),
+  );
+  for (const entry of transcripts) {
+    if (!entry.isDirectory()) continue;
+    const transcriptPath = path.join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
+    try {
+      if (await findAntigravityTranscript(transcriptPath)) sessionIds.add(entry.name);
+    } catch (_err) {
+      complete = false;
+    }
+  }
+  for (const id of sessionIds) {
+    // Keep the same cursor when a DB-only session later exports a transcript.
+    out.push(path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl"));
   }
 
   out.sort((a, b) => a.localeCompare(b));
@@ -22319,8 +25613,45 @@ const ANTIGRAVITY_CURSOR_VERSION = 2;
 // Bump when extractAntigravityGenInfo starts reading records it used to
 // discard. Kept apart from the cursor version: a cursor-version mismatch routes
 // to the legacy migration, which treats the cursor as having no per-file ledger.
-const ANTIGRAVITY_EXTRACTOR_REVISION = 1;
+// Revision 4: generations a fork or /btw side question inherited from its
+// parent are no longer billed to the child (they belong to the origin cascade).
+const ANTIGRAVITY_EXTRACTOR_REVISION = 4;
 const ANTIGRAVITY_MAX_CONTRIBUTIONS = 4096;
+
+function antigravityPlannerSteps(buffer) {
+  const steps = new Set();
+  if (!Buffer.isBuffer(buffer)) return steps;
+  for (const line of buffer.toString("utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const event = JSON.parse(trimmed);
+      if (event?.type === "PLANNER_RESPONSE" && Number.isFinite(event.step_index) &&
+          event.created_at && toUtcHalfHourStart(event.created_at)) steps.add(event.step_index);
+    } catch {
+      // A truncated final line is the cursor boundary, not the end of the file.
+      // Only a complete line that fails to parse ends the readable prefix.
+      if (line.endsWith("\n") || line.endsWith("\r")) break;
+    }
+  }
+  return steps;
+}
+
+// True when an append now covers a generation the previous pass billed from the
+// sibling database. A new planner step that was never supplemented stays incremental.
+function antigravityCoverageChanged(buffer, previous, dbPath) {
+  const supplemented = new Set(Array.isArray(previous?.supplementedSteps) ? previous.supplementedSteps : []);
+  if (!Buffer.isBuffer(buffer) || !previous || !(Number(previous.size) >= 0) || !dbPath || supplemented.size === 0) {
+    return false;
+  }
+  const before = antigravityPlannerSteps(buffer.subarray(0, Number(previous.size)));
+  // The appended planner step sits past the stored cursor, so the whole readable
+  // prefix is compared, not only the lines the previous pass billed.
+  for (const step of antigravityPlannerSteps(buffer)) {
+    if (!before.has(step) && supplemented.has(step)) return true;
+  }
+  return false;
+}
 
 function hashAntigravityTranscript(buffer) {
   if (!Buffer.isBuffer(buffer)) return null;
@@ -22338,12 +25669,38 @@ function antigravityTranscriptPrefixMatches(buffer, previous) {
   return hashAntigravityTranscript(buffer.subarray(0, previousSize)) === previous.transcriptHash;
 }
 
-async function readAntigravityTranscriptBytes(filePath) {
-  try {
-    return await fs.readFile(filePath);
-  } catch (_error) {
-    return null;
+async function findAntigravityTranscript(filePath) {
+  if (filePath.endsWith(".db")) return null;
+  const candidates = [filePath];
+  if (resolveAntigravityDbPath(filePath) && path.basename(filePath) === "transcript.jsonl") {
+    candidates.push(path.join(path.dirname(filePath), "transcript_full.jsonl"));
   }
+  for (const candidate of candidates) {
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isFile()) return { path: candidate, stat };
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+  }
+  return null;
+}
+
+async function readAntigravityTranscriptBytes(transcript) {
+  if (!transcript) return Buffer.alloc(0);
+  return fs.readFile(transcript.path).catch(() => null);
+}
+
+async function readStableAntigravityTranscript(filePath, transcript) {
+  const bytes = await readAntigravityTranscriptBytes(transcript);
+  const after = await findAntigravityTranscript(filePath);
+  const before = transcript?.stat;
+  if (!bytes || transcript?.path !== after?.path ||
+      bytes.length !== (before?.size || 0) ||
+      ["ino", "size", "mtimeMs", "ctimeMs"].some((key) => before?.[key] !== after?.stat[key])) {
+    throw new Error(`Antigravity transcript changed while being read: ${filePath}`);
+  }
+  return bytes;
 }
 
 async function statAntigravityDatabase(dbPath) {
@@ -22474,19 +25831,24 @@ function resetAntigravityBucketsForRebuild({
   }
 }
 
-async function parseAntigravityIncremental({
-  sessionFiles,
-  cursors,
-  queuePath,
-  projectQueuePath,
-  onProgress,
-  source,
-  publicRepoResolver,
-  // Source-wide rebuilds may retract sessions absent from sessionFiles. Only
-  // permit that when discovery explicitly completed; direct parser callers
-  // retain the historical complete-inventory default for compatibility.
-  inventoryComplete = true,
-}) {
+async function parseAntigravityIncremental(options) {
+  return parseAntigravityIncrementalPass(options);
+}
+
+async function parseAntigravityIncrementalPass(options, rebuildSource = false) {
+  const {
+    sessionFiles,
+    cursors,
+    queuePath,
+    projectQueuePath,
+    onProgress,
+    source,
+    publicRepoResolver,
+    // Source-wide rebuilds may retract sessions absent from sessionFiles. Only
+    // permit that when discovery explicitly completed; direct parser callers
+    // retain the historical complete-inventory default for compatibility.
+    inventoryComplete = true,
+  } = options;
   await ensureDir(path.dirname(queuePath));
   let filesProcessed = 0;
   let eventsAggregated = 0;
@@ -22540,11 +25902,32 @@ async function parseAntigravityIncremental({
       .map((entry) => (typeof entry === "string" ? entry : entry?.path))
       .filter(Boolean),
   );
+  // A CLI cascade can gain (or lose) a brain transcript after its native db
+  // was already synced. Move the ledger to the discovered representation so
+  // reconciliation retracts its old contribution instead of billing it twice.
+  const aliasesByDb = new Map();
+  for (const previousPath of Object.keys(fileCursors)) {
+    if (liveFilePaths.has(previousPath)) continue;
+    const db = resolveAntigravityDbPath(previousPath);
+    if (!db) continue;
+    if (!aliasesByDb.has(db)) aliasesByDb.set(db, []);
+    aliasesByDb.get(db).push(previousPath);
+  }
+  for (const filePath of liveFilePaths) {
+    if (fileCursors[filePath]) continue;
+    const dbPath = resolveAntigravityDbPath(filePath);
+    if (!dbPath) continue;
+    const aliases = aliasesByDb.get(dbPath) || [];
+    if (aliases.length === 1) {
+      fileCursors[filePath] = fileCursors[aliases[0]];
+      delete fileCursors[aliases[0]];
+    }
+  }
   const incompleteContributionPaths = new Set();
   const deferredIncompletePaths = new Set();
-  let needsFullRebuild = false;
+  let needsFullRebuild = rebuildSource;
   for (const [filePath, prev] of Object.entries(fileCursors)) {
-    if (!resolveAntigravityDbPath(filePath) || !prev || Number(prev.lastLine || 0) <= 0) {
+    if (!resolveAntigravityDbPath(filePath) || !prev) {
       continue;
     }
     const isLegacy =
@@ -22583,18 +25966,17 @@ async function parseAntigravityIncremental({
         if (needsFullRebuild) break;
         continue;
       }
-      const prev = cursors.files[filePath];
-      const st = await fs.stat(filePath).catch(() => null);
+      const prev = fileCursors[filePath];
+      const transcript = await findAntigravityTranscript(filePath);
+      const st = transcript?.stat;
       const dbPath = resolveAntigravityDbPath(filePath);
       const dbIdentity = await statAntigravityDatabase(dbPath);
-      const sameInode = st && prev.inode === (st.ino || 0);
+      const sameInode = prev.inode === (st?.ino || 0);
+      const transcriptBytes = await readAntigravityTranscriptBytes(transcript);
       const transcriptCanAppend =
         sameInode &&
-        (Number.isFinite(st.size) ? st.size : 0) >= Number(prev.size || 0) &&
-        antigravityTranscriptPrefixMatches(
-          await readAntigravityTranscriptBytes(filePath),
-          prev,
-        );
+        antigravityTranscriptPrefixMatches(transcriptBytes, prev) &&
+        (!prev.hasNativeSteps || transcriptBytes.length === prev.size);
       const sameSource =
         !fileSourceByPath.has(filePath) ||
         (prev.source == null ? defaultSource : prev.source) === fileSourceByPath.get(filePath);
@@ -22611,7 +25993,17 @@ async function parseAntigravityIncremental({
         });
         projectChanged = antigravityProjectAssignmentChanged(prev, projectContext);
       }
-      if (!transcriptCanAppend || !sameDb || staleExtractor || !sameSource || projectChanged) {
+      const coverageChanged =
+        transcriptCanAppend &&
+        antigravityCoverageChanged(transcriptBytes, prev, dbPath);
+      if (
+        !transcriptCanAppend ||
+        !sameDb ||
+        staleExtractor ||
+        !sameSource ||
+        projectChanged ||
+        coverageChanged
+      ) {
         if (!inventoryComplete) {
           deferredIncompletePaths.add(filePath);
         } else {
@@ -22645,8 +26037,11 @@ async function parseAntigravityIncremental({
       typeof entry === "string"
         ? defaultSource
         : normalizeSourceInput(entry?.source) || defaultSource;
-    const st = await fs.stat(filePath).catch(() => null);
-    if (!st || !st.isFile()) {
+    const transcript = await findAntigravityTranscript(filePath);
+    const st = transcript?.stat;
+    const dbPath = resolveAntigravityDbPath(filePath);
+    const dbIdentity = await statAntigravityDatabase(dbPath);
+    if (!st && !dbIdentity.dbExists) {
       if (needsFullRebuild) {
         throw new Error(`Antigravity transcript disappeared during rebuild: ${filePath}`);
       }
@@ -22657,10 +26052,10 @@ async function parseAntigravityIncremental({
     if (deferredIncompletePaths.has(key)) continue;
     const prev = fileCursors[key] || null;
 
-    const inode = st.ino || 0;
-    const size = Number.isFinite(st.size) ? st.size : 0;
-    const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0;
-    const ctimeMs = Number.isFinite(st.ctimeMs) ? st.ctimeMs : 0;
+    const inode = st?.ino || 0;
+    const size = st?.size || 0;
+    const mtimeMs = st?.mtimeMs || 0;
+    const ctimeMs = st?.ctimeMs || 0;
 
     const isLegacy = Boolean(
       prev &&
@@ -22668,9 +26063,6 @@ async function parseAntigravityIncremental({
           !prev.contributions ||
           typeof prev.contributions !== "object"),
     );
-
-    const dbPath = resolveAntigravityDbPath(filePath);
-    const dbIdentity = await statAntigravityDatabase(dbPath);
 
     const sameInode = prev && prev.inode === inode;
     const sameTranscriptStats =
@@ -22693,22 +26085,13 @@ async function parseAntigravityIncremental({
     // cannot be mistaken for an append. A cursor without this hash is treated
     // conservatively and gets one reconciliation pass.
     const transcriptReadRequired =
-      !sameTranscriptStats || !currentVersion || !prev?.transcriptHash || needsFullRebuild;
+      !sameTranscriptStats || !currentVersion || !prev?.transcriptHash || needsFullRebuild ||
+      // Coverage can only be compared against the bytes. A cursor that billed
+      // uncovered generations must be read again so a later planner step retracts
+      // that supplement instead of being merged on top of it.
+      Boolean(prev?.supplementedSteps);
     if (transcriptReadRequired) {
-      transcriptBytes = await readAntigravityTranscriptBytes(filePath);
-      const afterReadStat = await fs.stat(filePath).catch(() => null);
-      if (
-        !Buffer.isBuffer(transcriptBytes) ||
-        !afterReadStat ||
-        !afterReadStat.isFile() ||
-        (afterReadStat.ino || 0) !== inode ||
-        transcriptBytes.length !== size ||
-        afterReadStat.size !== size ||
-        afterReadStat.mtimeMs !== mtimeMs ||
-        (Number.isFinite(afterReadStat.ctimeMs) ? afterReadStat.ctimeMs : 0) !== ctimeMs
-      ) {
-        throw new Error(`Antigravity transcript changed while being read: ${filePath}`);
-      }
+      transcriptBytes = await readStableAntigravityTranscript(filePath, transcript);
       transcriptHash = hashAntigravityTranscript(transcriptBytes);
       sameTranscriptContent =
         Boolean(
@@ -22835,27 +26218,27 @@ async function parseAntigravityIncremental({
         staleExtractor ||
         !sameSource ||
         projectChanged ||
-        (!sameTranscriptContent && !transcriptCanAppend));
+        (!sameTranscriptContent && (prev.hasNativeSteps || !transcriptCanAppend)) ||
+        // A pure append can turn a previously supplemented generation into a
+        // transcript PLANNER_RESPONSE. The cursor stores no per-step identity,
+        // so the whole ledger is reconciled instead of merging the step twice.
+        (transcriptCanAppend && antigravityCoverageChanged(transcriptBytes, prev, dbPath)));
+
+    // The database can change after preflight. A capped ledger cannot safely
+    // subtract its own history, even if reconciliation was only selected here.
+    if (needsReconcile && prev.contributionsComplete === false) {
+      if (!inventoryComplete) continue;
+      // No queues or cursors have been published. Discard this pass's private
+      // work and rebuild the whole source once; that pass cannot reconcile.
+      return parseAntigravityIncrementalPass(options, true);
+    }
 
     // Reconciliation reparses the complete transcript. Even when stat metadata
     // looked unchanged, project/SQLite changes can select this path; obtain a
     // stable snapshot here rather than letting parseAntigravityFile silently
     // turn a transient read failure into an empty transcript.
     if (!transcriptBytes && (needsFullRebuild || needsReconcile)) {
-      transcriptBytes = await readAntigravityTranscriptBytes(filePath);
-      const afterReadStat = await fs.stat(filePath).catch(() => null);
-      if (
-        !Buffer.isBuffer(transcriptBytes) ||
-        !afterReadStat ||
-        !afterReadStat.isFile() ||
-        (afterReadStat.ino || 0) !== inode ||
-        transcriptBytes.length !== size ||
-        afterReadStat.size !== size ||
-        afterReadStat.mtimeMs !== mtimeMs ||
-        (Number.isFinite(afterReadStat.ctimeMs) ? afterReadStat.ctimeMs : 0) !== ctimeMs
-      ) {
-        throw new Error(`Antigravity transcript changed while being read: ${filePath}`);
-      }
+      transcriptBytes = await readStableAntigravityTranscript(filePath, transcript);
       transcriptHash = hashAntigravityTranscript(transcriptBytes);
       sameTranscriptContent =
         Boolean(transcriptHash && prev?.transcriptHash === transcriptHash && prev.size === size);
@@ -22909,6 +26292,7 @@ async function parseAntigravityIncremental({
         filePath,
         ...(transcriptBytes ? { rawBuffer: transcriptBytes } : {}),
         lastLine: 0,
+        supplementUncovered: true,
         baselineLine: needsFullRebuild ? 0 : baselineLine,
         watermarkLine: Number(prev?.lastLine || 0),
         initialUsageSource: prev?.usageSource,
@@ -22938,6 +26322,8 @@ async function parseAntigravityIncremental({
         filePath,
         ...(transcriptBytes ? { rawBuffer: transcriptBytes } : {}),
         lastLine,
+        // Even a zero-line cursor may already hold billed native supplements.
+        supplementUncovered: !prev || !sameDb || !canResume,
         baselineLine,
         initialContextTokens,
         initialPrevContext,
@@ -22953,6 +26339,12 @@ async function parseAntigravityIncremental({
         projectKey,
       });
 
+      // An unchanged-db resume skips the supplemental pass but keeps its billed
+      // contributions. Keep their step identities too, until a full walk
+      // recomputes which generations are still absent from the transcript.
+      if (canResume && sameDb && Array.isArray(prev?.supplementedSteps)) {
+        result.supplementedSteps = prev.supplementedSteps;
+      }
       const mergedContributions = { ...(prev?.contributions || {}) };
       for (const [cKey, cVal] of Object.entries(result.contributions || {})) {
         if (!mergedContributions[cKey]) {
@@ -22964,6 +26356,11 @@ async function parseAntigravityIncremental({
       result.contributions = mergedContributions;
     }
 
+    // A rebuild must be atomic. A database-only cascade cannot fall back to
+    // an estimate if another session changed during the preflight pass.
+    if (needsFullRebuild && dbIdentity.dbExists && !result.dbReadOk) {
+      throw new Error("Cannot rebuild Antigravity usage while SQLite is unavailable");
+    }
     if (result.deferred && prev) {
       if (needsFullRebuild && !hourlyStateBeforeReconcile) {
         throw new Error(`Cannot rebuild Antigravity transcript while SQLite is unavailable: ${filePath}`);
@@ -23035,9 +26432,15 @@ async function parseAntigravityIncremental({
       currentModel: result.currentModel,
       lastPlannerModel: result.lastPlannerModel,
       usageSource: result.usageSource,
+      hasNativeSteps: result.hasNativeSteps,
       dbReadOk: result.dbReadOk !== false,
+      // Only a cursor that supplemented uncovered generations needs its transcript
+      // reread on an unchanged stat. Drop the marker once the transcript catches up.
+      ...(result.supplementedSteps ? { supplementedSteps: result.supplementedSteps } : {}),
       contributions: contributionState.contributions,
-      contributionsComplete: contributionState.complete,
+      // Merging new deltas does not recover entries discarded by an earlier cap.
+      contributionsComplete: contributionState.complete &&
+        (needsFullRebuild || needsReconcile || isLegacy || prev?.contributionsComplete !== false),
       updatedAt: new Date().toISOString(),
     };
 
@@ -23071,172 +26474,67 @@ async function parseAntigravityIncremental({
   return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
 }
 
-function decodeAntigravityVarint(buf, offset) {
-  if (!Buffer.isBuffer(buf) || !Number.isSafeInteger(offset) || offset < 0) {
-    throw new RangeError("invalid Antigravity protobuf offset");
-  }
-  const start = offset;
-  let res = 0;
-  for (let count = 0; count < 10; count++) {
-    if (offset >= buf.length) throw new RangeError("truncated Antigravity protobuf varint");
-    const b = buf[offset++];
-    // 64 bits is nine 7-bit groups plus one bit of a tenth byte.
-    if (count === 9 && b > 1) throw new RangeError("Antigravity protobuf varint exceeds 64 bits");
-    res += (b & 0x7f) * 2 ** (count * 7);
-    if (!(b & 0x80)) {
-      if (Number.isSafeInteger(res)) return [res, offset];
-      // Antigravity writes 2^64 - 1 in fields the extractor never reads. The
-      // float sum has already lost precision, so re-read the bytes exactly.
-      let exact = 0n;
-      for (let i = start; i < offset; i++) {
-        exact |= BigInt(buf[i] & 0x7f) << BigInt((i - start) * 7);
-      }
-      return [exact, offset];
-    }
-  }
-  throw new RangeError("overlong Antigravity protobuf varint");
-}
-
-function findAntigravityProtoFields(buf) {
-  if (!Buffer.isBuffer(buf)) throw new RangeError("invalid Antigravity protobuf payload");
-  const fields = [];
-  let offset = 0;
-  while (offset < buf.length) {
-    const [tag, next] = decodeAntigravityVarint(buf, offset);
-    if (typeof tag !== "number") throw new RangeError("unsafe Antigravity protobuf field tag");
-    offset = next;
-    const fieldNum = Math.floor(tag / 8);
-    const wireType = tag & 7;
-    if (fieldNum <= 0) throw new RangeError("invalid Antigravity protobuf field number");
-    if (wireType === 0) {
-      // May be a BigInt; token reads use Number.isSafeInteger, so it is never billed.
-      const [val, vNext] = decodeAntigravityVarint(buf, offset);
-      offset = vNext;
-      fields.push({ num: fieldNum, val });
-    } else if (wireType === 2) {
-      const [len, lNext] = decodeAntigravityVarint(buf, offset);
-      offset = lNext;
-      if (len > buf.length - offset) {
-        throw new RangeError("truncated Antigravity protobuf field");
-      }
-      fields.push({ num: fieldNum, val: buf.subarray(offset, offset + len) });
-      offset += len;
-    } else if (wireType === 1) {
-      if (buf.length - offset < 8) throw new RangeError("truncated Antigravity protobuf field");
-      offset += 8;
-    } else if (wireType === 5) {
-      if (buf.length - offset < 4) throw new RangeError("truncated Antigravity protobuf field");
-      offset += 4;
-    } else {
-      throw new RangeError("unsupported Antigravity protobuf wire type");
-    }
-  }
-  return fields;
-}
-
-function extractAntigravityGenInfo(buf) {
-  try {
-    const root = findAntigravityProtoFields(buf);
-    const f1 = root.find((f) => f.num === 1)?.val;
-    if (!f1) return null;
-
-    const inner = findAntigravityProtoFields(f1);
-    let model = null;
-    const f19 = inner.find((f) => f.num === 19)?.val;
-    if (f19) model = Buffer.from(f19).toString("utf8").trim();
-
-    let contextTokens = 0;
-    const f9 = inner.find((f) => f.num === 9)?.val;
-    if (f9) {
-      const f10 = findAntigravityProtoFields(f9).find((f) => f.num === 10)?.val;
-      if (f10) {
-        const tok = findAntigravityProtoFields(f10).find((f) => f.num === 1)?.val;
-        if (Number.isSafeInteger(tok)) contextTokens = tok;
-      }
-    }
-
-    let lastStepIndex = null;
-    for (const f of inner) {
-      if (f.num !== 20 || !f.val) continue;
-      const kv = findAntigravityProtoFields(f.val);
-      const k = kv.find((x) => x.num === 1)?.val;
-      const v = kv.find((x) => x.num === 2)?.val;
-      if (k && Buffer.from(k).toString("utf8") === "last_step_index" && v) {
-        const rawStepIndex = Buffer.from(v).toString("utf8").trim();
-        if (/^\d+$/.test(rawStepIndex)) {
-          const parsed = Number(rawStepIndex);
-          if (Number.isSafeInteger(parsed)) lastStepIndex = parsed;
-        }
-      }
-    }
-
-    let uncachedInput;
-    let cachedInput;
-    let outputTokens;
-    let textOutput;
-    let reasoningOutput;
-    let hasUsageMetadata = false;
-
-    const f4 = inner.find((f) => f.num === 4)?.val;
-    if (f4) {
-      // Antigravity internal usage message layout (Field 4):
-      // - f4.1: system / tool instruction prefix tokens (per-model fixed prefix)
-      // - f4.2: user / prompt tokens for this turn
-      // - f4.3: total output tokens checksum (f4.9 text + f4.10 reasoning)
-      // - f4.5: cached prompt tokens (cache read)
-      // - f4.9: text output tokens
-      // - f4.10: reasoning / thought tokens
-      const f4fields = findAntigravityProtoFields(f4);
-      const sTok = f4fields.find((f) => f.num === 1)?.val;
-      const pTok = f4fields.find((f) => f.num === 2)?.val;
-      const cTok = f4fields.find((f) => f.num === 5)?.val;
-      const oTok = f4fields.find((f) => f.num === 3)?.val;
-      const tTok = f4fields.find((f) => f.num === 9)?.val;
-      const rTok = f4fields.find((f) => f.num === 10)?.val;
-      if (
-        Number.isSafeInteger(sTok) ||
-        Number.isSafeInteger(pTok) ||
-        Number.isSafeInteger(cTok) ||
-        Number.isSafeInteger(oTok) ||
-        Number.isSafeInteger(tTok) ||
-        Number.isSafeInteger(rTok)
-      ) {
-        hasUsageMetadata = true;
-        const sysTokens = Number.isSafeInteger(sTok) ? sTok : 0;
-        const promptTokens = Number.isSafeInteger(pTok) ? pTok : 0;
-        uncachedInput = sysTokens + promptTokens;
-        cachedInput = Number.isSafeInteger(cTok) ? cTok : 0;
-        outputTokens = Number.isSafeInteger(oTok) ? oTok : 0;
-        textOutput = Number.isSafeInteger(tTok) ? tTok : 0;
-        reasoningOutput = Number.isSafeInteger(rTok) ? rTok : 0;
-      }
-    }
-
-    return {
-      model,
-      contextTokens,
-      lastStepIndex,
-      ...(hasUsageMetadata
-        ? {
-            uncachedInput,
-            cachedInput,
-            outputTokens,
-            textOutput,
-            reasoningOutput,
-            hasUsageMetadata: true,
-          }
-        : {}),
-    };
-  } catch (_error) {
-    return null;
-  }
-}
-
 function resolveAntigravityDbPath(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== "string") return null;
+  if (/[/\\]conversations[/\\][^/\\]+\.db$/.test(transcriptPath)) return transcriptPath;
   const m = transcriptPath.match(/^(.*)[/\\]brain[/\\]([^/\\]+)[/\\]\.system_generated[/\\]logs[/\\]transcript.*\.jsonl$/);
   if (!m) return null;
   return path.join(m[1], "conversations", `${m[2]}.db`);
+}
+
+function antigravityReportedTotals(input, output, cached, written, reasoning) {
+  const tokens = (value) => Number.isSafeInteger(value) && value > 0 ? value : 0;
+  const totals = initTotals();
+  totals.input_tokens = tokens(input);
+  totals.cached_input_tokens = tokens(cached);
+  totals.cache_creation_input_tokens = tokens(written);
+  totals.reasoning_output_tokens = Math.min(tokens(output), tokens(reasoning));
+  totals.output_tokens = tokens(output) - totals.reasoning_output_tokens;
+  totals.total_tokens = totals.input_tokens + tokens(output) +
+    totals.cached_input_tokens + totals.cache_creation_input_tokens;
+  totals.billable_total_tokens = totals.total_tokens;
+  totals.conversation_count = 1;
+  return totals.total_tokens > 0 ? totals : null;
+}
+
+// `lineageOnly` answers "whose step is this?" for steps that are never billed
+// from their own counters: `{ borrowed: true }` for a step copied from another
+// cascade, `{ borrowed: false }` for one this session produced, null if unknown.
+function extractAntigravityStepInfo(buffer, sessionId, { lineageOnly = false } = {}) {
+  try {
+    const fields = findAntigravityProtoFields(buffer);
+    const get = (fields, num) => fields.find((field) => field.num === num)?.val;
+    const reference = get(fields, 20);
+    const generation = reference ? findAntigravityProtoFields(reference) : [];
+    const origin = get(generation, 4)?.toString();
+    const hasOrigin = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(origin);
+    if (hasOrigin && origin.toLowerCase() !== sessionId.toLowerCase()) {
+      return { borrowed: true, generationIndex: get(generation, 3) ?? 0 };
+    }
+    const lineage = hasOrigin ? { borrowed: false, generationIndex: get(generation, 3) ?? 0 } : null;
+    if (lineageOnly) return lineage;
+    const usageBuf = get(fields, 9);
+    const createdBuf = get(fields, 1);
+    if (!Buffer.isBuffer(usageBuf) || !Buffer.isBuffer(createdBuf)) return lineage;
+    const usage = findAntigravityProtoFields(usageBuf);
+    const created = findAntigravityProtoFields(createdBuf);
+    const millis = Number(get(created, 1) || 0) * 1000 + Number(get(created, 2) || 0) / 1e6;
+    const reasoning = get(usage, 9) || 0;
+    const visible = get(usage, 10);
+    // Step usage differs from generation metadata. The exported output count
+    // already includes reasoning; keep it separate in TokenTracker's totals.
+    const output = Number.isSafeInteger(visible) && Number.isSafeInteger(reasoning)
+      ? visible + reasoning : get(usage, 3);
+    const totals = antigravityReportedTotals(
+      get(usage, 2), output, get(usage, 5), get(usage, 4), reasoning,
+    );
+    const bucketStart = millis > 0 ? toUtcHalfHourStart(millis) : null;
+    return totals && bucketStart
+      ? { totals, bucketStart, timestamp: new Date(millis).toISOString(), generationIndex: reference ? (get(generation, 3) ?? 0) : null }
+      : lineage;
+  } catch (_err) {
+    return null;
+  }
 }
 
 function readAntigravityConversationDb(dbPath) {
@@ -23258,35 +26556,87 @@ function readAntigravityConversationDb(dbPath) {
   }
   try {
     if (!fssync.existsSync(effectiveDbPath)) return null;
-    const rows = readSqliteJsonRows(
-      effectiveDbPath,
-      "SELECT idx, quote(data) as hex FROM gen_metadata ORDER BY idx",
-      {
-        readOnly: true,
-        throwOnReadFailure: true,
-        maxBuffer: 64 * 1024 * 1024,
-        timeout: 15_000,
-      },
+    // A long-lived cascade and every fork of it carry tens of megabytes of
+    // metadata; a read that overflows the buffer would freeze the old totals.
+    const read = (sql) => readSqliteJsonRows(effectiveDbPath, sql, {
+      readOnly: true,
+      throwOnReadFailure: true,
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: 15_000,
+    });
+    const schema = read(
+      "SELECT name FROM pragma_table_info('steps') WHERE name IN ('idx','step_type','status','metadata')" +
+      " UNION ALL SELECT name FROM sqlite_master WHERE type='table' AND name='gen_metadata'",
     );
-    if (!Array.isArray(rows)) return null;
-
-    const stepMap = new Map();
-    for (const r of rows) {
-      if (!r || typeof r.hex !== "string" || !r.hex.startsWith("X'")) continue;
-      const buf = Buffer.from(r.hex.slice(2, -1), "hex");
-      const info = extractAntigravityGenInfo(buf);
-      if (
-        info &&
-        info.lastStepIndex != null &&
-        (info.hasUsageMetadata || info.contextTokens > 0)
-      ) {
-        stepMap.set(info.lastStepIndex + 1, info);
-      }
+    const queries = [];
+    if (schema.some(({ name }) => name === "gen_metadata")) {
+      queries.push("SELECT 0 AS kind, idx, 3 AS status, hex(data) AS hex FROM gen_metadata");
     }
-    // An empty map means the database was read successfully but has no usable
-    // metadata yet. Keep it distinct from null, which signals a transient read
-    // failure and must be retried on the next sync.
-    return stepMap;
+    if (schema.filter(({ name }) => name !== "gen_metadata").length === 4) {
+      // Only completed (status 3) steps are billed from their own counters, but
+      // lineage is needed for every planner step: a fork or /btw side question
+      // copies its parent's whole history, most of it as cleared (status 5)
+      // steps, together with the parent's generation metadata.
+      queries.push("SELECT 1 AS kind, idx, status, hex(metadata) AS hex FROM steps WHERE step_type=15");
+    }
+    const generationsByStep = new Map();
+    const generationsByIndex = new Map();
+    const nativeSteps = new Map();
+    const generations = new Map();
+    const linkedGenerations = [];
+    const stepBorrowed = new Map();
+    const inheritedSteps = new Set();
+    const inheritedGenerationIndexes = new Set();
+    const ownedGenerationIndexes = new Set();
+    const sessionId = path.basename(dbPath, ".db");
+    for (const r of queries.length ? read(queries.join(" UNION ALL ") + " ORDER BY kind,idx") : []) {
+      if (!r.hex) continue;
+      const buf = Buffer.from(r.hex, "hex");
+      if (r.kind === 1) {
+        const completed = Number(r.status) === 3;
+        const step = extractAntigravityStepInfo(buf, sessionId, { lineageOnly: !completed });
+        if (step?.borrowed) {
+          inheritedSteps.add(r.idx);
+          inheritedGenerationIndexes.add(step.generationIndex);
+        }
+        if (step) stepBorrowed.set(r.idx, step.borrowed === true);
+        if (step && step.borrowed !== true && step.generationIndex != null) {
+          ownedGenerationIndexes.add(step.generationIndex);
+        }
+        if (step && completed && !step.borrowed && step.totals) {
+          const generation = generationsByIndex.get(step.generationIndex);
+          nativeSteps.set(r.idx, { ...step, model: generation?.model, generationIdentity: generation?.generationIdentity });
+        }
+        continue;
+      }
+      const info = extractAntigravityGenInfo(buf);
+      if (!info) continue;
+      info.generationIdentity = antigravityGenerationIdentity(info, r.idx);
+      generationsByIndex.set(r.idx, info);
+    }
+    // Step rows sort after generation rows, so ownership is settled here. The
+    // planner step a generation produced decides it; the step's own generation
+    // reference covers generations that carry no step link, and there one of
+    // this session's own steps outranks a copied step: a copied step that omits
+    // its generation index would otherwise claim the session's generation 0.
+    for (const [idx, info] of generationsByIndex) {
+      const producedBy = info.lastStepIndex == null ? undefined : stepBorrowed.get(info.lastStepIndex + 1);
+      if (producedBy ?? (inheritedGenerationIndexes.has(idx) && !ownedGenerationIndexes.has(idx))) {
+        info.inherited = true;
+      }
+      if (!(info.hasUsageMetadata || info.contextTokens > 0)) continue;
+      // Inherited generations were billed by the cascade that ran them. Keeping
+      // them out of this map keeps every billing pass away from them.
+      if (info.hasUsageMetadata && !info.inherited && !generations.has(info.generationIdentity)) {
+        generations.set(info.generationIdentity, info);
+      }
+      if (info.lastStepIndex != null) linkedGenerations.push(info);
+    }
+    // A context-only alias can precede the reported counters in the database.
+    for (const info of linkedGenerations) {
+      generationsByStep.set(info.lastStepIndex + 1, generations.get(info.generationIdentity) || info);
+    }
+    return { generationsByStep, nativeSteps, generations, inheritedSteps };
   } catch (_) {
     return null;
   } finally {
@@ -23307,6 +26657,7 @@ async function parseAntigravityFile({
   initialModel,
   initialLastPlannerModel,
   initialUsageSource,
+  supplementUncovered = !(Number(lastLine) > 0),
   hourlyState,
   touchedBuckets,
   source,
@@ -23314,27 +26665,17 @@ async function parseAntigravityFile({
   projectTouchedBuckets,
   projectRef,
   projectKey,
+  onUsage,
+  onSessionEvent,
+  preloadedNative = null,
+  defaultModelCache = null,
 }) {
-  const raw = Buffer.isBuffer(rawBuffer)
+  const raw = filePath.endsWith(".db") ? "" : Buffer.isBuffer(rawBuffer)
     ? rawBuffer.toString("utf8")
     : await fs.readFile(filePath, "utf8").catch(() => null);
   if (raw === null) {
     throw new Error(`Antigravity transcript could not be read: ${filePath}`);
   }
-  if (!raw.trim()) {
-    return {
-      lastLine: 0,
-      eventsAggregated: 0,
-      contextTokens: 0,
-      previousContextTokens: 0,
-      currentModel: null,
-      lastPlannerModel: null,
-      usageSource: "estimated",
-      dbReadOk: true,
-      contributions: {},
-    };
-  }
-
   const allLines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -23347,7 +26688,11 @@ async function parseAntigravityFile({
   let eventsAggregated = 0;
   const contributions = {};
   const dbPath = resolveAntigravityDbPath(filePath);
-  const stepMap = dbPath ? readAntigravityConversationDb(dbPath) : null;
+  const database = dbPath ? readAntigravityConversationDb(dbPath) : null;
+  const stepMap = database?.generationsByStep;
+  const nativeSteps = database?.nativeSteps;
+  const matchedNativeSteps = new Set();
+  const hasNativeSteps = Boolean(nativeSteps?.size);
   // Resume cached context-token total + model so historical lines (i < lastLine)
   // don't need to be re-tokenized on every sync. Falls back to a full re-walk
   // when the cached state is missing (legacy cursor) or the file rotated.
@@ -23356,7 +26701,7 @@ async function parseAntigravityFile({
   const cachedTokens = Number.isFinite(initialContextTokens) ? initialContextTokens : 0;
   const cachedPrev = Number.isFinite(initialPrevContext) ? initialPrevContext : 0;
   const cachedModel = typeof initialModel === "string" ? initialModel : null;
-  const dbReadFailed = Boolean(dbPath) && stepMap === null;
+  const dbReadFailed = Boolean(dbPath) && database === null;
   if (dbReadFailed && initialUsageSource === "sqlite") {
     return {
       lastLine: Math.min(Number.isFinite(lastLine) ? lastLine : 0, lines.length),
@@ -23373,15 +26718,18 @@ async function parseAntigravityFile({
     };
   }
   const sqliteCursor = initialUsageSource === "sqlite";
-  const hasSqliteMetadata = Boolean(stepMap && stepMap.size > 0);
+  const hasSqliteMetadata =
+    Boolean(stepMap?.size || database?.generations.size || database?.inheritedSteps?.size) || hasNativeSteps;
   const resumed =
     canResume &&
     (cachedTokens > 0 || cachedModel !== null) &&
     (!hasSqliteMetadata || sqliteCursor);
-  const scanStart = resumed ? lastLine : 0;
+  const scanStart = resumed && !hasNativeSteps ? lastLine : 0;
+  let explicitModelSet = Boolean(resumed || typeof initialModel === "string");
+  let usedSettingsDefaultModel = false;
   let currentModel = resumed ? cachedModel : typeof initialModel === "string" ? initialModel : null;
   if (!currentModel) {
-    currentModel = await readAntigravityDefaultModel(filePath);
+    currentModel = await readAntigravityDefaultModel(filePath, defaultModelCache);
   }
   let contextTokens = resumed ? cachedTokens : 0;
   // Snapshot of contextTokens at the last PLANNER_RESPONSE we billed for. Only
@@ -23394,6 +26742,40 @@ async function parseAntigravityFile({
       typeof initialLastPlannerModel === "string" ? initialLastPlannerModel : cachedModel;
   }
   let lastCompletedLine = Math.min(Number.isFinite(lastLine) ? lastLine : 0, lines.length);
+  let supplementedSteps = null;
+  const seenGenerations = new Set();
+  // Reconstruct dedup state from the persisted transcript prefix on resumes.
+  for (let i = 0; i < scanStart; i++) {
+    try {
+      const event = JSON.parse(lines[i]);
+      const info = event.type === "PLANNER_RESPONSE" && stepMap?.get(event.step_index);
+      if (info?.hasUsageMetadata && (!event.status || event.status === "DONE") && event.created_at && toUtcHalfHourStart(event.created_at)) {
+        seenGenerations.add(info.generationIdentity);
+      }
+    } catch { /* same readable-prefix behavior as the parser */ }
+  }
+
+  const addStep = (model, bucketStart, totals) => {
+    const cKey = `${source}|${model}|${bucketStart}|${projectKey || ""}`;
+    if (!contributions[cKey]) {
+      contributions[cKey] = { source, model, bucketStart, projectKey, projectRef, totals: initTotals() };
+    }
+    addTotals(contributions[cKey].totals, totals);
+    if (applyBuckets === false || !hourlyState || !touchedBuckets) return;
+    const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
+    addTotals(bucket.totals, totals);
+    touchedBuckets.add(bucketKey(source, model, bucketStart));
+    if (projectKey && projectState && projectTouchedBuckets) {
+      const projectBucket = getProjectBucket(projectState, projectKey, source, bucketStart, projectRef);
+      addTotals(projectBucket.totals, totals);
+      projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
+    }
+  };
+
+  let transcriptUserTurns = 0;
+  let minTranscriptAtMs = Infinity;
+  let maxTranscriptAtMs = -Infinity;
+  const transcriptEventTimesMs = [];
 
   for (let i = scanStart; i < lines.length; i++) {
     const line = lines[i];
@@ -23406,28 +26788,75 @@ async function parseAntigravityFile({
       continue;
     }
 
+    const isPlanner = parsed.type === "PLANNER_RESPONSE";
+    const nativeStep = isPlanner ? nativeSteps?.get(parsed.step_index) : null;
+    const dbTurn =
+      isPlanner && stepMap && Number.isFinite(parsed.step_index)
+        ? stepMap.get(parsed.step_index)
+        : null;
+    // A turn copied from the parent cascade is that cascade's usage, whether it
+    // arrived as a completed step, a cleared step or bare generation metadata.
+    const inherited = isPlanner &&
+      Boolean(dbTurn?.inherited || database?.inheritedSteps.has(parsed.step_index));
+    if (inherited) {
+      seenGenerations.add(dbTurn?.generationIdentity);
+      lastCompletedLine = i + 1;
+      continue;
+    }
+
+    if (scanStart === 0) {
+      const parsedAtMs = Date.parse(parsed.created_at);
+      if (Number.isFinite(parsedAtMs)) {
+        if (parsedAtMs < minTranscriptAtMs) minTranscriptAtMs = parsedAtMs;
+        if (parsedAtMs > maxTranscriptAtMs) maxTranscriptAtMs = parsedAtMs;
+        if (transcriptEventTimesMs[transcriptEventTimesMs.length - 1] !== parsedAtMs) {
+          transcriptEventTimesMs.push(parsedAtMs);
+        }
+      }
+      if (parsed.type === "USER_INPUT") transcriptUserTurns += 1;
+    }
+
     const isNewEvent = i >= lastLine;
 
     if (parsed.type === "USER_INPUT" || parsed.type === "USER_SETTINGS_CHANGE") {
       const content = typeof parsed.content === "string" ? parsed.content : "";
       const model = parseAntigravityModelSelection(content);
-      if (model) currentModel = model;
+      if (model) {
+        currentModel = model;
+        explicitModelSet = true;
+      }
     }
 
     const eventContextTokens = antigravityContextTokens(parsed);
-    const dbTurn =
-      parsed.type === "PLANNER_RESPONSE" && stepMap && Number.isFinite(parsed.step_index)
-        ? stepMap.get(parsed.step_index)
-        : null;
+    if (nativeStep && matchedNativeSteps.has(parsed.step_index)) {
+      lastCompletedLine = i + 1;
+      continue;
+    }
+    if (dbTurn?.hasUsageMetadata) {
+      const identity = dbTurn.generationIdentity;
+      if (seenGenerations.has(identity)) {
+        lastCompletedLine = i + 1;
+        continue;
+      }
+      // A malformed timestamp cannot consume a generation: a later alias
+      // or the native supplemental pass must still be able to account for it.
+      if ((!parsed.status || parsed.status === "DONE") && (nativeStep?.bucketStart || (parsed.created_at && toUtcHalfHourStart(parsed.created_at)))) seenGenerations.add(identity);
+    }
     const dbContextTokens = dbTurn && dbTurn.contextTokens > 0 ? dbTurn.contextTokens : 0;
-    if (dbTurn && dbTurn.model) {
-      const norm = normalizeAntigravityTranscriptModel(dbTurn.model);
-      if (norm) currentModel = norm;
+    const recordedModel = isPlanner ? normalizeAntigravityTranscriptModel(
+      nativeStep?.model || parsed.model || dbTurn?.model,
+    ) : null;
+    if (recordedModel) {
+      currentModel = recordedModel;
+      explicitModelSet = true;
     }
 
+    onSessionEvent?.(parsed, currentModel, dbContextTokens);
     if (!isNewEvent) {
       if (parsed.type === "PLANNER_RESPONSE") {
-        if (dbTurn?.hasUsageMetadata) {
+        if (nativeStep?.totals) {
+          contextTokens = dbContextTokens || nativeStep.totals.input_tokens + nativeStep.totals.cached_input_tokens;
+        } else if (dbTurn?.hasUsageMetadata) {
           contextTokens =
             dbContextTokens > 0
               ? dbContextTokens
@@ -23445,14 +26874,8 @@ async function parseAntigravityFile({
       continue;
     }
 
-    const timestamp = parsed.created_at;
-    if (!timestamp) {
-      contextTokens += eventContextTokens;
-      lastCompletedLine = i + 1;
-      continue;
-    }
-
-    const bucketStart = toUtcHalfHourStart(timestamp);
+    const timestamp = nativeStep?.timestamp || parsed.created_at;
+    const bucketStart = nativeStep?.bucketStart || (timestamp ? toUtcHalfHourStart(timestamp) : null);
     if (!bucketStart) {
       contextTokens += eventContextTokens;
       lastCompletedLine = i + 1;
@@ -23462,9 +26885,24 @@ async function parseAntigravityFile({
     let model = currentModel || "antigravity-unknown";
     let delta = initTotals();
     let billedPlanner = false;
+    let reportedUsage = false;
 
-    if (parsed.type === "PLANNER_RESPONSE") {
-      if (dbTurn?.hasUsageMetadata) {
+    if (isPlanner && (!parsed.status || parsed.status === "DONE")) {
+      const nativeTotals = nativeStep?.totals;
+      const reported = (parsed.status === "DONE" || (!parsed.status && !nativeTotals && !dbTurn)) && antigravityReportedTotals(
+        parsed.input_tokens, parsed.output_tokens, parsed.cache_read_tokens, parsed.cache_write_tokens ?? parsed.cache_creation_tokens,
+        parsed.reasoning_tokens ?? nativeTotals?.reasoning_output_tokens,
+      );
+      reportedUsage = Boolean(reported || nativeTotals || dbTurn?.hasUsageMetadata);
+      if (reported || nativeTotals) {
+        delta = reported || nativeTotals;
+        billedPlanner = true;
+        if (nativeStep) {
+          matchedNativeSteps.add(parsed.step_index);
+          if (nativeStep.generationIdentity) seenGenerations.add(nativeStep.generationIdentity);
+        }
+        contextTokens = dbContextTokens || delta.input_tokens + delta.cached_input_tokens;
+      } else if (dbTurn?.hasUsageMetadata) {
         const uncached = dbTurn.uncachedInput || 0;
         const cached = dbTurn.cachedInput || 0;
         const reasoning = dbTurn.reasoningOutput || 0;
@@ -23477,9 +26915,10 @@ async function parseAntigravityFile({
 
         delta.input_tokens = uncached;
         delta.cached_input_tokens = cached;
+        delta.cache_creation_input_tokens = dbTurn.cacheWrite || 0;
         delta.output_tokens = output;
         delta.reasoning_output_tokens = reasoning;
-        delta.total_tokens = uncached + cached + output + reasoning;
+        delta.total_tokens = uncached + cached + delta.cache_creation_input_tokens + output + reasoning;
         delta.billable_total_tokens = delta.total_tokens;
         delta.conversation_count = 1;
         billedPlanner = delta.total_tokens > 0;
@@ -23521,35 +26960,13 @@ async function parseAntigravityFile({
       continue;
     }
 
-    const cKey = `${source}|${model}|${bucketStart}|${projectKey || ""}`;
-    if (!contributions[cKey]) {
-      contributions[cKey] = {
-        source,
-        model,
-        bucketStart,
-        projectKey: projectKey || null,
-        projectRef: projectRef || null,
-        totals: initTotals(),
-      };
-    }
-    addTotals(contributions[cKey].totals, delta);
-
-    if (applyBuckets !== false && hourlyState && touchedBuckets) {
-      const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
-      addTotals(bucket.totals, delta);
-      touchedBuckets.add(bucketKey(source, model, bucketStart));
-
-      if (projectKey && projectState && projectTouchedBuckets) {
-        const projectBucket = getProjectBucket(
-          projectState,
-          projectKey,
-          source,
-          bucketStart,
-          projectRef,
-        );
-        addTotals(projectBucket.totals, delta);
-        projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
-      }
+    if (!explicitModelSet) usedSettingsDefaultModel = true;
+    addStep(model, bucketStart, delta);
+    if (typeof onUsage === "function") {
+      onUsage({
+        timestamp: timestamp && toUtcHalfHourStart(timestamp) ? timestamp : bucketStart,
+        model, ...delta, usage_precision: reportedUsage ? "reported" : "estimated",
+      });
     }
     const isNewForCounter = watermarkLine > 0 ? i >= watermarkLine : true;
     if (isNewForCounter) {
@@ -23565,6 +26982,50 @@ async function parseAntigravityFile({
     lastCompletedLine = i + 1;
   }
 
+  // Only the new per-file ledger owns native-only history. Keep the
+  // pre-ledger baseline intact; a fork's parent steps must never be billed.
+  if (baselineLine === 0 && lastLine === 0) {
+    for (const [index, step] of nativeSteps || []) {
+      const identity = step.generationIdentity || stepMap.get(index)?.generationIdentity;
+      if (identity && seenGenerations.has(identity)) continue;
+      if (identity) seenGenerations.add(identity);
+      if (!step.totals || matchedNativeSteps.has(index)) continue;
+      const model = normalizeAntigravityTranscriptModel(step.model) || "antigravity-unknown";
+      addStep(model, step.bucketStart, step.totals);
+      if (typeof onUsage === "function") {
+        onUsage({ timestamp: step.timestamp || step.bucketStart, model, ...step.totals, usage_precision: "reported" });
+      }
+      if (watermarkLine === 0) eventsAggregated += 1;
+    }
+  }
+
+  // A transcript can lag the database. Attribute remaining generations once;
+  // remember linked steps so a later append retracts the old contribution.
+  if (baselineLine === 0 && supplementUncovered && database?.generations.size) {
+    const uncovered = new Map([...database.generations].filter(([id]) => !seenGenerations.has(id)));
+    const links = [...stepMap].filter(([, info]) => uncovered.has(info.generationIdentity)).map(([step]) => step);
+    if (links.length) supplementedSteps = links;
+    if (uncovered.size) {
+      const native = preloadedNative || await require("./antigravity-native").readAntigravityNativeSession(dbPath);
+      for (const event of native.events) {
+        const info = uncovered.get(event.generation_identity);
+        const timestamp = event.created_at;
+        const bucketStart = timestamp ? toUtcHalfHourStart(timestamp) : null;
+        if (!info || !bucketStart) continue;
+        const output = info.textOutput > 0 ? info.textOutput + info.reasoningOutput : info.outputTokens;
+        const delta = antigravityReportedTotals(info.uncachedInput, output, info.cachedInput,
+          info.cacheWrite, info.reasoningOutput);
+        if (!delta) continue;
+        const explicitInfoModel = normalizeAntigravityTranscriptModel(info.model);
+        if (!explicitInfoModel && !explicitModelSet) usedSettingsDefaultModel = true;
+        const model = explicitInfoModel || currentModel || "antigravity-unknown";
+        addStep(model, bucketStart, delta);
+        if (typeof onUsage === "function") onUsage({ timestamp, model, ...delta, usage_precision: "reported" });
+        eventsAggregated += 1;
+      }
+    }
+  }
+
   return {
     lastLine: lastCompletedLine,
     eventsAggregated,
@@ -23573,23 +27034,44 @@ async function parseAntigravityFile({
     currentModel,
     lastPlannerModel,
     usageSource: hasSqliteMetadata ? "sqlite" : "estimated",
-    dbReadOk: !dbPath || stepMap !== null,
+    hasNativeSteps,
+    dbReadOk: !dbPath || database !== null,
+    usedSettingsDefaultModel,
+    transcriptStats: scanStart === 0 ? {
+      turns: transcriptUserTurns,
+      minAtMs: Number.isFinite(minTranscriptAtMs) ? minTranscriptAtMs : null,
+      maxAtMs: Number.isFinite(maxTranscriptAtMs) ? maxTranscriptAtMs : null,
+      eventTimesMs: transcriptEventTimesMs.length > 1
+        ? [...transcriptEventTimesMs].sort((a, b) => a - b)
+        : transcriptEventTimesMs,
+    } : null,
+    ...(supplementedSteps ? { supplementedSteps } : {}),
     contributions,
   };
 }
 
-async function readAntigravityDefaultModel(filePath) {
+async function readAntigravityDefaultModel(filePath, defaultModelCache = null) {
+  let settingsPath = null;
   try {
     // filePath: …/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl
     // Go up 5 levels to reach the variant root (e.g. …/antigravity-cli/)
-    let dir = filePath;
-    for (let i = 0; i < 5; i++) dir = path.dirname(dir);
-    const raw = await fs.readFile(path.join(dir, "settings.json"), "utf8");
-    const settings = JSON.parse(raw);
-    if (settings.model && typeof settings.model === "string") {
-      return normalizeAntigravityTranscriptModel(settings.model);
+    let dir = filePath.endsWith(".db") ? path.dirname(path.dirname(filePath)) : filePath;
+    if (!filePath.endsWith(".db")) {
+      for (let i = 0; i < 5; i++) dir = path.dirname(dir);
     }
+    settingsPath = path.join(dir, "settings.json");
+    if (defaultModelCache instanceof Map && defaultModelCache.has(settingsPath)) {
+      return defaultModelCache.get(settingsPath);
+    }
+    const raw = await fs.readFile(settingsPath, "utf8");
+    const settings = JSON.parse(raw);
+    const resolved = settings.model && typeof settings.model === "string"
+      ? normalizeAntigravityTranscriptModel(settings.model)
+      : null;
+    if (defaultModelCache instanceof Map) defaultModelCache.set(settingsPath, resolved);
+    return resolved;
   } catch (_) {
+    if (settingsPath && defaultModelCache instanceof Map) defaultModelCache.set(settingsPath, null);
   }
   return null;
 }
@@ -23597,18 +27079,64 @@ async function readAntigravityDefaultModel(filePath) {
 function parseAntigravityModelSelection(content) {
   if (typeof content !== "string" || !content) return null;
   const match = content.match(
-    /changed setting `Model Selection` from .*? to ([^`\n]+?)(?:\s*\([^)]*\))?\.(?:\s+|$)/i,
+    /changed setting `Model Selection` from .*? to ([^`\n]+?)(?:\s*\(([^)]*)\))?\.(?:\s+|$)/i,
   );
   if (!match) return null;
-  return normalizeAntigravityTranscriptModel(match[1]);
+  // Keep a parenthetical "(fast)" label, including combined labels such as
+  // "(fast, thinking)", for Opus 5.5 / Opus 5.6 so the fast SKU survives, and
+  // for Fable 5.1 / Sonnet 5.6 so a fast marker stays unpriced. The label is
+  // captured from the destination, never from the "from" model.
+  const fastLabel =
+    typeof match[2] === "string" &&
+    /\bfast\b/i.test(match[2]) &&
+    (/opus[\s._-]*5[.-]5|5[.-]5[\s._-]*opus/i.test(match[1]) || /fable[\s._-]*5[.-]1/i.test(match[1]) ||
+    /opus[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*opus/i.test(match[1]) || /sonnet[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*sonnet/i.test(match[1]));
+  // Batch/Flex delivery labels and floating latest/preview labels are not
+  // priced SKUs for these models; keep the marker so pricing leaves them
+  // unpriced instead of billing the standard or fast rate.
+  const deliveryLabel =
+    typeof match[2] === "string" &&
+    /\b(?:batch|flex|latest|preview)\b/i.test(match[2]) &&
+    (/opus[\s._-]*5[.-]5|5[.-]5[\s._-]*opus/i.test(match[1]) || /fable[\s._-]*5[.-]1/i.test(match[1]) ||
+    /opus[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*opus/i.test(match[1]) || /sonnet[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*sonnet/i.test(match[1]))
+      ? match[2].match(/\b(?:batch|flex|latest|preview)\b/i)[0].toLowerCase()
+      : null;
+  let selected = fastLabel ? `${match[1]} fast` : match[1];
+  if (deliveryLabel) selected = `${selected} ${deliveryLabel}`;
+  return normalizeAntigravityTranscriptModel(selected);
 }
 
 function normalizeAntigravityTranscriptModel(modelName) {
   if (!modelName || typeof modelName !== "string") return null;
+  // Claude Opus 5.5 fast mode is a separately priced SKU
+  // (claude-opus-5-5-fast, $8/$40). Keep its `fast` marker, including a
+  // parenthetical "(fast)" label, instead of folding it into Opus 5.5 standard.
+  const opus55Fast = /opus[\s._-]*5[.-]5|5[.-]5[\s._-]*opus/i.test(modelName) && /\bfast\b/i.test(modelName);
+  // Fable 5.1 has no published fast SKU: keep a `fast` marker so the id stays
+  // unpriced rather than being billed as standard Fable 5.1.
+  const fable51Fast = /fable[\s._-]*5[.-]1/i.test(modelName) && /\bfast\b/i.test(modelName);
+  // Claude Opus 5.6 fast mode is a separately priced SKU
+  // (claude-opus-5-6-fast, $8/$40): keep its `fast` marker.
+  const opus56Fast = /opus[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*opus/i.test(modelName) && /\bfast\b/i.test(modelName);
+  // Sonnet 5.6 has no published fast SKU: keep a `fast` marker so the id stays
+  // unpriced rather than being billed as standard Sonnet 5.6.
+  const sonnet56Fast = /sonnet[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*sonnet/i.test(modelName) && /\bfast\b/i.test(modelName);
+  const keepFast = opus55Fast || fable51Fast || opus56Fast || sonnet56Fast;
+  const keepDelivery =
+    (/opus[\s._-]*5[.-]5|5[.-]5[\s._-]*opus/i.test(modelName) || /fable[\s._-]*5[.-]1/i.test(modelName) ||
+      /opus[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*opus/i.test(modelName) ||
+      /sonnet[\s._-]*5[.-]6(?![0-9])|5[.-]6[\s._-]*sonnet/i.test(modelName)) &&
+    /\b(?:batch|flex|latest|preview)\b/i.test(modelName);
   let slug = modelName
     .trim()
-    .replace(/\([^)]*\)/g, " ")
-    .replace(/\b(thinking|xhigh|high|medium|low|fast)\b/gi, " ")
+    .replace(/\(([^)]*)\)/g, (_, inner) => {
+      let kept = keepFast && /\bfast\b/i.test(inner) ? " fast " : " ";
+      if (keepDelivery && /\b(?:batch|flex|latest|preview)\b/i.test(inner)) {
+        kept += " " + inner.match(/\b(?:batch|flex|latest|preview)\b/i)[0] + " ";
+      }
+      return kept;
+    })
+    .replace(keepFast ? /\b(thinking|xhigh|high|medium|low)\b/gi : /\b(thinking|xhigh|high|medium|low|fast)\b/gi, " ")
     .toLowerCase()
     .replace(/[^a-z0-9.]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -24626,6 +28154,7 @@ function inspectDshZstdFrames(data, maxOutputBytes = DSH_SESSION_TEXT_MAX_BYTES)
     : DSH_SESSION_TEXT_MAX_BYTES;
   let offset = 0;
   let totalContentBytes = 0;
+  let minTotalContentBytes = 0;
   let allContentSizesDeclared = true;
   let frames = 0;
   const frameRanges = [];
@@ -24691,6 +28220,7 @@ function inspectDshZstdFrames(data, maxOutputBytes = DSH_SESSION_TEXT_MAX_BYTES)
 
     let lastBlock = false;
     let frameUpperBound = 0;
+    let frameMinBytes = 0;
     while (!lastBlock) {
       need(3, "block header");
       const blockHeader = input[offset] | (input[offset + 1] << 8) | (input[offset + 2] << 16);
@@ -24704,12 +28234,15 @@ function inspectDshZstdFrames(data, maxOutputBytes = DSH_SESSION_TEXT_MAX_BYTES)
       offset += payloadBytes;
       // A raw block emits blockSize bytes; an RLE block expands to blockSize
       // repeated bytes; a compressed block cannot emit more than the frame's
-      // window or Zstandard's 128 KiB maximum block size. This gives frames
-      // without FCS a safe allocation bound before native decompression.
-      frameUpperBound += blockType === 2
-        ? Math.min(Number(windowSize) || 128 * 1024, 128 * 1024)
-        : blockSize;
-      if (declaredContentBytes == null && frameUpperBound > limit) {
+      // window or Zstandard's 128 KiB maximum block size. Raw/RLE sizes are
+      // exact lower bounds, while compressed block sizes are upper bounds only.
+      if (blockType === 2) {
+        frameUpperBound += Math.min(Number(windowSize) || 128 * 1024, 128 * 1024);
+      } else {
+        frameUpperBound += blockSize;
+        frameMinBytes += blockSize;
+      }
+      if (declaredContentBytes == null && frameMinBytes > limit) {
         throw new Error(`DeepSeek Harness decompressed session log exceeds ${limit} bytes`);
       }
     }
@@ -24717,14 +28250,20 @@ function inspectDshZstdFrames(data, maxOutputBytes = DSH_SESSION_TEXT_MAX_BYTES)
       need(4, "checksum");
       offset += 4;
     }
-    const boundedFrameBytes = declaredContentBytes == null
-      ? frameUpperBound
-      : Number(declaredContentBytes);
+    const declaredBytes = declaredContentBytes == null ? null : Number(declaredContentBytes);
+    const minFrameBytes = declaredBytes == null ? frameMinBytes : declaredBytes;
+    const boundedFrameBytes = declaredBytes == null ? frameUpperBound : declaredBytes;
+    minTotalContentBytes += minFrameBytes;
     totalContentBytes += boundedFrameBytes;
-    if (allContentSizesDeclared && totalContentBytes > limit) {
+    if (minTotalContentBytes > limit) {
       throw new Error(`DeepSeek Harness decompressed session log exceeds ${limit} bytes`);
     }
-    frameRanges.push({ start: frameStart, end: offset, maxContentBytes: boundedFrameBytes });
+    frameRanges.push({
+      start: frameStart,
+      end: offset,
+      declaredContentBytes: declaredBytes,
+      maxContentBytes: boundedFrameBytes,
+    });
     frames += 1;
   }
 
@@ -24737,9 +28276,36 @@ function inspectDshZstdFrames(data, maxOutputBytes = DSH_SESSION_TEXT_MAX_BYTES)
   };
 }
 
-// Node 24 is shipped with the Windows application and includes zstd.
-async function decodeDshZstdFrame(frameBytes) {
-  return require("node:zlib").zstdDecompressSync(frameBytes);
+// Node 24 supports bounded native decoding, even without a declared frame size.
+async function decodeDshZstdFrame(
+  frameBytes,
+  { maxOutputBytes = null, declaredContentBytes = null, totalLimit = maxOutputBytes } = {},
+) {
+  const zlib = require("node:zlib");
+  const hasLimit = Number.isSafeInteger(maxOutputBytes) && maxOutputBytes >= 0;
+  const reportedLimit = Number.isSafeInteger(totalLimit) && totalLimit >= 0 ? totalLimit : maxOutputBytes;
+  if (hasLimit && declaredContentBytes != null && declaredContentBytes > maxOutputBytes) {
+    throw new Error(`DeepSeek Harness decompressed session log exceeds ${reportedLimit} bytes`);
+  }
+  if (typeof zlib.zstdDecompressSync !== "function") {
+    throw new Error("DeepSeek Harness requires native zstd support (Node 24)");
+  }
+  if (!hasLimit) {
+    return zlib.zstdDecompressSync(frameBytes);
+  }
+  let decoded;
+  try {
+    decoded = zlib.zstdDecompressSync(frameBytes, { maxOutputLength: Math.max(1, maxOutputBytes) });
+  } catch (error) {
+    if (error && error.code === "ERR_BUFFER_TOO_LARGE") {
+      throw new Error(`DeepSeek Harness decompressed session log exceeds ${reportedLimit} bytes`);
+    }
+    throw error;
+  }
+  if (decoded.length > maxOutputBytes) {
+    throw new Error(`DeepSeek Harness decompressed session log exceeds ${reportedLimit} bytes`);
+  }
+  return decoded;
 }
 
 // Decode one independent Harness append frame at a time; per-frame decoding
@@ -24750,14 +28316,23 @@ async function decodeDshZstd(
   { maxOutputBytes = DSH_SESSION_TEXT_MAX_BYTES, inspected = null } = {},
 ) {
   const input = Buffer.isBuffer(data) ? data : Buffer.from(data || []);
-  const frameInfo = inspected || inspectDshZstdFrames(input, maxOutputBytes);
+  const limit = Number.isSafeInteger(maxOutputBytes) && maxOutputBytes >= 0
+    ? maxOutputBytes
+    : DSH_SESSION_TEXT_MAX_BYTES;
+  const frameInfo = inspected || inspectDshZstdFrames(input, limit);
   const parts = [];
   let total = 0;
   for (const frame of frameInfo.frameRanges) {
-    const decoded = await decodeDshZstdFrame(input.subarray(frame.start, frame.end));
+    const remaining = limit - total;
+    const decoded = await decodeDshZstdFrame(input.subarray(frame.start, frame.end), {
+      maxOutputBytes: remaining,
+      maxContentBytes: frame.maxContentBytes,
+      declaredContentBytes: frame.declaredContentBytes,
+      totalLimit: limit,
+    });
     total += decoded.length;
-    if (total > maxOutputBytes) {
-      throw new Error(`DeepSeek Harness decompressed session log exceeds ${maxOutputBytes} bytes`);
+    if (total > limit) {
+      throw new Error(`DeepSeek Harness decompressed session log exceeds ${limit} bytes`);
     }
     parts.push(decoded);
   }
@@ -25897,7 +29472,7 @@ async function parseDshIncremental({ sessionFiles, cursors, queuePath, onProgres
 // non-owning duplicate is re-read rather than storing a second full ledger.
 const COMMAND_CODE_SOURCE = "command-code";
 const COMMAND_CODE_STATE_VERSION = 3;
-const COMMAND_CODE_FILE_CACHE_VERSION = 3;
+const COMMAND_CODE_FILE_CACHE_VERSION = 4;
 const COMMAND_CODE_HEADER_MAX_BYTES = 65536;
 const COMMAND_CODE_HOME_DIR = ".commandcode";
 const COMMAND_CODE_PROJECTS_DIR = "projects";
@@ -26188,7 +29763,14 @@ function normalizeCommandCodeState(raw) {
       const size = Number(value.size);
       const mtimeMs = Number(value.mtimeMs);
       if (!Number.isFinite(size) || !Number.isFinite(mtimeMs)) continue;
-      files[key] = { size, mtimeMs };
+      const file = { size, mtimeMs };
+      for (const field of ["ino", "ctimeMs", "nlink"]) {
+        if (Number.isFinite(Number(value[field]))) file[field] = Number(value[field]);
+      }
+      if (typeof value.contentHash === "string" && value.contentHash) {
+        file.contentHash = value.contentHash;
+      }
+      files[key] = file;
     }
   }
   const fileIndex = {};
@@ -26223,54 +29805,110 @@ function normalizeCommandCodeState(raw) {
 // TOCTOU shape CodeQL reports as js/file-system-race). Returns null for a
 // missing or non-file path while preserving durable history. Other observation
 // failures propagate before any queues or cursors are published.
+async function hashCommandCodeFile(handle, size) {
+  // A full digest is deliberate. The Linux QA fixture reproduced collisions
+  // across all available stat fields, so sampling or metadata-only checks
+  // would still be allowed to serve stale token totals.
+  const hash = crypto.createHash("sha256");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  while (offset < size) {
+    const length = Math.min(buffer.length, size - offset);
+    const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    if (!bytesRead) return null;
+    hash.update(buffer.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+  return hash.digest("hex");
+}
+
 async function readCommandCodeSessionSnapshot(filePath, previous = null, headerRanges = null) {
   let handle;
   try {
     handle = await fs.open(filePath, "r");
     let stat = await handle.stat();
     if (!stat.isFile()) return null;
-    const metadata = { size: stat.size, mtimeMs: stat.mtimeMs };
+    const metadata = {
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ino: stat.ino || 0,
+      ctimeMs: stat.ctimeMs,
+      nlink: stat.nlink || 0,
+    };
     if (
       previous &&
       previous.size === metadata.size &&
       previous.mtimeMs === metadata.mtimeMs &&
+      previous.ino === metadata.ino &&
+      previous.ctimeMs === metadata.ctimeMs &&
+      previous.nlink === metadata.nlink &&
       (!headerRanges || headerRanges.reduce((sum, range) => sum + range.length, 0) <= COMMAND_CODE_HEADER_MAX_BYTES)
     ) {
-      if (!headerRanges) return { ...metadata, unchanged: true, text: null };
-      // Store byte ranges, never cwd. Positional reads through this same handle
-      // refresh only header lines, preserving Unicode and leading whitespace
-      // without materializing any of the cached message bodies.
-      const headers = [];
-      let complete = true;
-      for (const { start, length } of headerRanges) {
-        const data = Buffer.alloc(length);
-        let offset = 0;
-        while (offset < length) {
-          const { bytesRead } = await handle.read(data, offset, length - offset, start + offset);
-          if (!bytesRead) { complete = false; break; }
-          offset += bytesRead;
-        }
-        if (!complete) break;
-        headers.push(data.toString("utf8"));
-      }
+      const contentHash = await hashCommandCodeFile(handle, stat.size);
       const finalStat = await handle.stat();
-      if (complete && finalStat.size === stat.size && finalStat.mtimeMs === stat.mtimeMs) {
-        return { ...metadata, unchanged: true, text: headers.join("\n") };
+      if (
+        !previous.contentHash ||
+        previous.contentHash !== contentHash ||
+        !contentHash ||
+        finalStat.size !== stat.size ||
+        finalStat.mtimeMs !== stat.mtimeMs ||
+        finalStat.ino !== stat.ino ||
+        finalStat.ctimeMs !== stat.ctimeMs ||
+        finalStat.nlink !== stat.nlink
+      ) {
+        stat = finalStat;
+      } else {
+        const headers = headerRanges
+          ? []
+          : null;
+        if (headers) {
+          for (const { start, length } of headerRanges) {
+            const data = Buffer.alloc(length);
+            let offset = 0;
+            while (offset < length) {
+              const { bytesRead } = await handle.read(data, offset, length - offset, start + offset);
+              if (!bytesRead) return { ...metadata, contentHash, unchanged: false, text: "" };
+              offset += bytesRead;
+            }
+            headers.push(data.toString("utf8"));
+          }
+        }
+        const afterHeaders = await handle.stat();
+        if (
+          afterHeaders.size === stat.size &&
+          afterHeaders.mtimeMs === stat.mtimeMs &&
+          afterHeaders.ino === stat.ino &&
+          afterHeaders.ctimeMs === stat.ctimeMs &&
+          afterHeaders.nlink === stat.nlink
+        ) {
+          return { ...metadata, contentHash, unchanged: true, text: headers?.join("\n") || null };
+        }
+        stat = afterHeaders;
       }
-      // The file changed during the header read. Rebuild through this handle;
-      // positional reads above did not advance its full-read file position.
-      stat = finalStat;
     }
     const data = await handle.readFile();
     const finalStat = await handle.stat();
-    const finalMetadata = { size: finalStat.size, mtimeMs: finalStat.mtimeMs };
+    const finalMetadata = {
+      size: finalStat.size,
+      mtimeMs: finalStat.mtimeMs,
+      ino: finalStat.ino || 0,
+      ctimeMs: finalStat.ctimeMs,
+      nlink: finalStat.nlink || 0,
+      contentHash: crypto.createHash("sha256").update(data).digest("hex"),
+    };
     // Appends and equal-size rewrites during a full read both need a retry:
     // old bytes must not be acknowledged under the rewritten file's metadata.
     if (
       finalMetadata.size !== data.length ||
       finalMetadata.size !== stat.size ||
-      finalMetadata.mtimeMs !== stat.mtimeMs
-    ) finalMetadata.mtimeMs = -1;
+      finalMetadata.mtimeMs !== stat.mtimeMs ||
+      finalMetadata.ino !== (stat.ino || 0) ||
+      finalMetadata.ctimeMs !== stat.ctimeMs ||
+      finalMetadata.nlink !== (stat.nlink || 0)
+    ) {
+      finalMetadata.mtimeMs = -1;
+      finalMetadata.ctimeMs = -1;
+    }
     return { ...finalMetadata, unchanged: false, text: data.toString("utf8") };
   } catch (error) {
     if (isCommandCodePathMissing(error)) return null;
@@ -26335,7 +29973,14 @@ async function parseCommandCodeIncremental({
       projectEnabled && ownsSnapshot ? index.headerRanges : null,
     );
     if (!snapshot) continue;
-    nextFiles[filePath] = { size: snapshot.size, mtimeMs: snapshot.mtimeMs };
+    nextFiles[filePath] = {
+      size: snapshot.size,
+      mtimeMs: snapshot.mtimeMs,
+      ino: snapshot.ino,
+      ctimeMs: snapshot.ctimeMs,
+      nlink: snapshot.nlink,
+      contentHash: snapshot.contentHash,
+    };
 
     const parsed = extractCommandCodeSessionUsage(snapshot.text);
 
@@ -26518,6 +30163,8 @@ module.exports = {
   listOpencodeMessageFiles,
   readOpencodeDbMessages,
   readOpencodeDbMessagesIncremental,
+  opencodeDbIdentity,
+  sameOpencodeDbIdentity,
   readMimoDbMessages,
   readZcodeDbMessages,
   coerceEpochMs,
@@ -26534,6 +30181,7 @@ module.exports = {
   resolveQoderCnProjectsDir,
   listQoderNewSessionFiles,
   parseQoderNewIncremental,
+  migrateLegacyQoderJsonlKeys,
   resolveKiroBasePath,
   resolveKiroDbPath,
   resolveKiroJsonlPath,
@@ -26653,6 +30301,8 @@ module.exports = {
   readUnslothUsageRows,
   normalizeUnslothUsageRow,
   parseUnslothIncremental,
+  parseOllamaIncremental,
+  parseMlxIncremental,
   resolveAnythingllmDbPath,
   parseAnythingllmTimestamp,
   readAnythingllmUsageRows,
@@ -26683,12 +30333,26 @@ module.exports = {
   resolvePiDefaultModel,
   parsePiIncremental,
   piAgentDirCollidesWithOmp,
+  piSourceForProvider,
   omoAgentDirCollidesWithOmp,
   resolvePrimeAgentHome,
   resolvePrimeAgentDir,
   resolvePrimeAgentSessionFiles,
   resolvePrimeAgentDefaultModel,
   parsePrimeAgentIncremental,
+  DEEPAI_CODE_SOURCE,
+  resolveDeepaiCodeUserdataDir,
+  resolveDeepaiCodeAgentDirs,
+  resolveDeepaiCodeSessionsDir,
+  resolveDeepaiCodeSessionFiles,
+  parseDeepaiCodeIncremental,
+  FREE_PI_SOURCE,
+  resolveFreePiHome,
+  resolveFreePiAgentDir,
+  resolveFreePiSessionFiles,
+  resolveFreePiInstalls,
+  freePiAgentDirCollision,
+  parseFreePiIncremental,
   resolveMinimaxCodeHome,
   resolveMinimaxCodeSessionsDir,
   resolveMinimaxCodeSessionFiles,
@@ -26698,6 +30362,21 @@ module.exports = {
   resolveCraftSessionFiles,
   resolveCraftDefaultModel,
   parseCraftIncremental,
+  isDoubaoEstimateEnabled,
+  isDoubaoExactEnabled,
+  resolveDoubaoIdbStoreDiscovery,
+  resolveDoubaoIdbStoreDirs,
+  resolveDoubaoWorkspaceRoot,
+  resolveDoubaoSessionDiscovery,
+  resolveDoubaoSessionFiles,
+  estimateDoubaoTextTokens,
+  estimateDoubaoSkillCatalogTokens,
+  resolveDoubaoSkillRoots,
+  resolveDoubaoSystemTokens,
+  resolveDoubaoImageTokens,
+  resolveDoubaoContextLimit,
+  parseDoubaoIncremental,
+  parseDoubaoUsageIncremental,
   resolveReasonixHome,
   resolveReasonixTelemetryFiles,
   normalizeReasonixModel,
@@ -26718,6 +30397,10 @@ module.exports = {
   toUtcHalfHourStart,
   totalsKey,
   claudeMessageDedupKey,
+  claudeMessageDedupKeys,
+  claudeBareMessageId,
+  claudeMessageAlreadySeen,
+  rememberClaudeMessage,
   normalizeClaudeUsage,
   groupBucketKey,
   // Exposed for regression tests covering nested-group remote URLs.
@@ -26729,11 +30412,13 @@ module.exports = {
   resolveGrokBuildHome,
   resolveGrokBuildSessions,
   parseGrokBuildIncremental,
+  extractGrokTurnUsageEvents,
 
   // Antigravity (Google Gemini) - Session logs parser
   ANTIGRAVITY_CURSOR_VERSION,
   ANTIGRAVITY_EXTRACTOR_REVISION,
   resolveAntigravityBrainDirs,
+  findAntigravityTranscript,
   listAntigravitySessionFiles,
   listAntigravityTranscripts,
   listAntigravityTranscriptsWithStatus,
@@ -26743,11 +30428,7 @@ module.exports = {
   resolveAntigravityDbPath,
   extractAntigravityGenInfo,
   readAntigravityConversationDb,
-  normalizeAntigravityTranscriptModel,
-  parseAntigravityModelSelection,
-  readAntigravityDefaultModel,
-  antigravityContextTokens,
-  antigravityValueTokens,
+  parseAntigravityFile,
 
   // Trae SOLO (ByteDance AI IDE)
   resolveTraePath,

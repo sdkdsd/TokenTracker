@@ -1,4 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { applyOverviewRangeToSearchParams, parseOverviewRangeFromSearch, readOverviewPeriod } from "../lib/overview-period-pref";
+import { buildProfileOptions, mergeKnownProfiles, profileSourceIds } from "../lib/profile-filter";
+import { yearTrendRows } from "../lib/trend-stats";
 import { useActivityHeatmap } from "../hooks/use-activity-heatmap.js";
 import { useDashboardCardOrder } from "../hooks/use-dashboard-card-order.js";
 import { useProjectUsageSummary } from "../hooks/use-project-usage-summary";
@@ -116,11 +120,15 @@ export function DashboardPage() {
   const [manualSyncLoading, setManualSyncLoading] = useState(false);
   const timeZone = useMemo(() => getBrowserTimeZone(), []);
   const tzOffsetMinutes = useMemo(() => getBrowserTimeZoneOffsetMinutes(), []);
-  const [selectedPeriod, setSelectedPeriod] = useState("month");
-  const [customFrom, setCustomFrom] = useState(null);
-  const [customTo, setCustomTo] = useState(null);
+  // The URL represents the range currently on screen. A clean launch
+  // uses the saved preference without overwriting it when the user browses.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedRange = useMemo(() => parseOverviewRangeFromSearch(searchParams), [searchParams]);
+  const [lastCustom, setLastCustom] = useState(null);
   const [customRangeOpen, setCustomRangeOpen] = useState(false);
-  const period = screenshotMode ? "total" : selectedPeriod;
+  const custom = selectedRange?.period === "custom" ? selectedRange : lastCustom;
+  const { from: customFrom, to: customTo, times: customTimes } = custom || {};
+  const period = screenshotMode ? "total" : selectedRange?.period || readOverviewPeriod();
   const range = useMemo(() => {
     if (period === "custom" && customFrom && customTo) {
       return { from: customFrom, to: customTo };
@@ -134,10 +142,14 @@ export function DashboardPage() {
   const from = range.from;
   const to = range.to;
 
+  const timeWindow = period === "custom" && customTimes
+    ? `${from}T${customTimes.start}/${to}T${customTimes.end}` : "";
+  const [selectedProfile, setSelectedProfile] = useState("");
+  const [knownProfiles, setKnownProfiles] = useState([]);
   const [selectedDevice, setSelectedDevice] = useState(null);
   const { devices: activeDevices, accountSources, refresh: refreshDevices, currentDeviceId,
     loading: devicesLoading, revision: localRevision } = useLocalDevices({
-    from, to, timeZone, tzOffsetMinutes,
+    from, to, timeZone, tzOffsetMinutes, timeWindow, profile: selectedProfile,
   });
   const accountSourceRows = useMemo(
     () => accountSources.filter((row) => Number(row.total_tokens) > 0),
@@ -213,6 +225,7 @@ export function DashboardPage() {
     daily,
     summary,
     rolling,
+    syncWarnings = [],
     loading: usageLoading,
     error: usageError,
     refresh: refreshUsage,
@@ -227,6 +240,8 @@ export function DashboardPage() {
     now,
     localRevision,
     deviceId: selectedDevice,
+    timeWindow,
+    profile: selectedProfile,
   });
   const {
     daily: dailyBreakdownDaily,
@@ -244,6 +259,8 @@ export function DashboardPage() {
     now,
     localRevision,
     deviceId: selectedDevice,
+    timeWindow,
+    profile: selectedProfile,
   });
 
   const {
@@ -259,7 +276,16 @@ export function DashboardPage() {
     tzOffsetMinutes,
     localRevision,
     deviceId: selectedDevice,
+    timeWindow,
+    profile: selectedProfile,
   });
+
+  useEffect(() => {
+    if (selectedProfile) return;
+    const ids = profileSourceIds((modelBreakdown?.sources || []).map((entry) => entry.source));
+    if (ids.length) setKnownProfiles((previous) => mergeKnownProfiles(previous, ids));
+  }, [modelBreakdown, selectedProfile]);
+  const profileOptions = useMemo(() => buildProfileOptions(knownProfiles), [knownProfiles, resolvedLocale]);
 
   const [projectUsageLimit, setProjectUsageLimit] = useState(3);
   const {
@@ -272,6 +298,8 @@ export function DashboardPage() {
     to,
     timeZone,
     tzOffsetMinutes,
+    timeWindow,
+    profile: selectedProfile,
   });
 
   const shareDailyToTrend = period === "week" || period === "month";
@@ -303,6 +331,8 @@ export function DashboardPage() {
     sharedRange: shareDailyToTrend ? { from, to } : null,
     localRevision,
     deviceId: selectedDevice,
+    timeWindow,
+    profile: selectedProfile,
   });
 
   // Stable useTrendData config handed to the zoom modal so it can hold its OWN
@@ -317,11 +347,15 @@ export function DashboardPage() {
       now,
       localRevision,
       deviceId: selectedDevice,
+      timeWindow,
+      profile: selectedProfile,
     }),
     [
       baseUrl, cacheKey, trendTimeZone, trendTzOffsetMinutes, now,
       localRevision,
       selectedDevice,
+      timeWindow,
+      selectedProfile,
     ],
   );
 
@@ -339,7 +373,26 @@ export function DashboardPage() {
     now,
     localRevision,
     deviceId: selectedDevice,
+    profile: selectedProfile,
   });
+  const trendYearRows = useMemo(() => yearTrendRows(heatmap, heatmapDaily), [heatmap, heatmapDaily]);
+  const canOpenSessions = !screenshotMode && !selectedProfile && (!selectedDevice || selectedDevice === currentDeviceId);
+  const rememberTrend = useCallback(() => {
+    // Only restore on back navigation to this particular range.
+    window.history.replaceState({ ...window.history.state, trendScroll: window.scrollY }, "");
+  }, []);
+  const [savedScroll] = useState(() => window.history.state?.trendScroll);
+  const restored = useRef(false);
+  useEffect(() => {
+    if (restored.current || trendLoading || !trendRows.length || !Number.isFinite(savedScroll)) return;
+    const frame = window.requestAnimationFrame(() => {
+      window.scrollTo(0, savedScroll);
+      restored.current = true;
+      const { trendScroll, ...state } = window.history.state || {};
+      window.history.replaceState(state, "");
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [savedScroll, trendLoading, trendRows]);
 
   const detailsDateKey = useMemo(() => {
     if (period === "day") return "hour";
@@ -410,7 +463,7 @@ export function DashboardPage() {
   useEffect(() => {
     if (!DETAILS_PAGED_PERIODS.has(period)) return;
     setDetailsPage(0);
-  }, [period, sort.dir, sort.key]);
+  }, [period, sort.dir, sort.key, from, to, timeWindow, selectedDevice, selectedProfile]);
   const pagedDetails = useMemo(() => {
     if (!DETAILS_PAGED_PERIODS.has(period)) return sortedDetails;
     return paginateRows(sortedDetails, detailsPage, DETAILS_PAGE_SIZE);
@@ -532,37 +585,24 @@ export function DashboardPage() {
     return count;
   }, [heatmap?.active_days, heatmap?.weeks, heatmapDaily]);
 
-  const [prevPeriod, setPrevPeriod] = useState("month");
-  const handlePeriodChange = useCallback((p) => {
-    if (p === "custom") {
-      setPrevPeriod((prev) => (prev === "custom" ? "month" : prev));
-      setSelectedPeriod((cur) => {
-        // If already have custom dates, switch to custom immediately
-        if (customFrom && customTo) return "custom";
-        return cur;
-      });
+  const setRange = useCallback((value) => {
+    setSearchParams((params) => applyOverviewRangeToSearchParams(params, value), { replace: true, preventScrollReset: true });
+  }, [setSearchParams]);
+
+  const handlePeriodChange = useCallback((next) => {
+    if (next === "custom") {
       setCustomRangeOpen(true);
-    } else {
-      setSelectedPeriod(p);
-      setPrevPeriod(p);
-      setCustomRangeOpen(false);
+      return;
     }
-  }, [customFrom, customTo]);
-
-  const handleCustomRangeApply = useCallback((fromDate, toDate) => {
-    setCustomFrom(fromDate);
-    setCustomTo(toDate);
-    setSelectedPeriod("custom");
+    if (selectedRange?.period === "custom") setLastCustom(selectedRange);
+    setRange({ period: next });
     setCustomRangeOpen(false);
-  }, []);
+  }, [selectedRange, setRange]);
 
-  const handleCustomRangeOpenChange = useCallback((open) => {
-    setCustomRangeOpen(open);
-    // If popover closed without applying and no custom dates exist, revert
-    if (!open && selectedPeriod === "custom" && !customFrom) {
-      setSelectedPeriod(prevPeriod);
-    }
-  }, [selectedPeriod, customFrom, prevPeriod]);
+  const handleCustomRangeApply = useCallback((fromDate, toDate, times) => {
+    setRange({ period: "custom", from: fromDate, to: toDate, times });
+    setCustomRangeOpen(false);
+  }, [setRange]);
 
   // Refreshes can originate from the manual button, a visibility event, and
   // the local queue watcher at nearly the same time.  Keep one in-flight
@@ -579,6 +619,8 @@ export function DashboardPage() {
       to || "",
       todayKey || "",
       selectedDevice || "all",
+      selectedProfile,
+      timeWindow,
       timeZone || "",
       tzOffsetMinutes ?? "",
     ].join("\u001f"),
@@ -589,6 +631,8 @@ export function DashboardPage() {
       from,
       period,
       selectedDevice,
+      selectedProfile,
+      timeWindow,
       timeZone,
       todayKey,
       to,
@@ -761,17 +805,22 @@ export function DashboardPage() {
     () => buildFleetData(modelBreakdown, { copyFn: copy }),
     [modelBreakdown],
   );
-  const topModels = useMemo(
-    () => buildTopModels(modelBreakdown, { limit: 3, copyFn: copy }),
+  const rankedModels = useMemo(
+    () => buildTopModels(modelBreakdown, { limit: Number.MAX_SAFE_INTEGER, copyFn: copy }),
     [modelBreakdown],
   );
+  const topModels = useMemo(() => rankedModels.slice(0, 3), [rankedModels]);
 
   const shareCardData = useShareCardData({
     handle: copy("dashboard.identity.fallback"),
     startDate: identityStartDate,
     activeDays,
     summary,
-    topModels,
+    topModels: rankedModels,
+    trendRows: trendRowsForDisplay,
+    today: todayKey,
+    costLabel: summaryCostValue,
+    timeWindow,
     period,
     periodFrom: from,
     periodTo: to,
@@ -805,6 +854,12 @@ export function DashboardPage() {
   return (
     <>
     {(syncFailed || usageError) && <p role="alert" className="mx-6 mt-4 text-sm text-amber-700 dark:text-amber-300">{copy("local.sync_failed")}</p>}
+    {syncWarnings.length > 0 && (
+      <div role="status" className="mx-6 mt-4 text-sm text-amber-700 dark:text-amber-300">
+        {syncWarnings.includes("qoder_unreadable") && <p>{copy("dashboard.sync.qoder_unreadable")}</p>}
+        {syncWarnings.includes("cursor_export_failed") && <p>{copy("dashboard.sync.cursor_export_failed")}</p>}
+      </div>
+    )}
     <DashboardView
       revision={revision}
       copy={copy}
@@ -815,12 +870,14 @@ export function DashboardPage() {
       projectUsageEntries={projectUsageEntries}
       projectUsageLimit={projectUsageLimit}
       setProjectUsageLimit={setProjectUsageLimit}
-      projectDetailQuery={{ from, to, timeZone, tzOffsetMinutes }}
+      projectDetailQuery={{ from, to, timeZone, tzOffsetMinutes, timeWindow, profile: selectedProfile, device: selectedDevice, revision }}
       topModels={topModels}
       trendRowsForDisplay={trendRowsForDisplay}
       trendFromForDisplay={trendFromForDisplay}
       trendToForDisplay={trendToForDisplay}
       trendZoomConfig={trendZoomConfig}
+      trendYearRows={trendYearRows}
+      onSessionDrilldown={canOpenSessions ? rememberTrend : null}
       usageFrom={from}
       usageTo={to}
       period={period}
@@ -830,9 +887,13 @@ export function DashboardPage() {
       setSelectedPeriod={handlePeriodChange}
       customFrom={customFrom}
       customTo={customTo}
+      customTimes={customTimes}
+      profileOptions={profileOptions}
+      selectedProfile={selectedProfile}
+      onProfileChange={setSelectedProfile}
       onCustomRangeApply={handleCustomRangeApply}
       customRangeOpen={customRangeOpen}
-      onCustomRangeOpenChange={handleCustomRangeOpenChange}
+      onCustomRangeOpenChange={setCustomRangeOpen}
       summaryLabel={summaryLabel}
       summaryValue={summaryValue}
       hasSummary={hasSummary}
@@ -858,7 +919,7 @@ export function DashboardPage() {
       toggleSort={toggleSort}
       sortIconFor={sortIconFor}
       pagedDetails={pagedDetails}
-      dailyBreakdownRows={sortedDailyBreakdownRows}
+      dailyBreakdownRows={period === "custom" ? pagedDetails : sortedDailyBreakdownRows}
       dailyBreakdownColumns={dailyBreakdownColumns}
       dailyBreakdownAriaSortFor={dailyAriaSortFor}
       dailyBreakdownSortIconFor={dailySortIconFor}

@@ -30,6 +30,8 @@ export function useTrendData({
   sharedRange,
   localRevision = 0,
   deviceId = null,
+  timeWindow,
+  profile,
 }: any = {}) {
   const [rows, setRows] = useState<any[]>([]);
   const [range, setRange] = useState<{ from?: any; to?: any }>(() => ({ from, to }));
@@ -61,7 +63,7 @@ export function useTrendData({
     if (!cacheKey) return null;
     const host = safeHost(baseUrl) || "default";
     const tzKey = getTimeZoneCacheKey({ timeZone, offsetMinutes: tzOffsetMinutes });
-    const deviceScope = `${deviceId || "all"}${!localRevision ? "" : `.r${localRevision}`}`;
+    const deviceScope = `${deviceId || "all"}${timeWindow ? `.timeWindow.${timeWindow}` : ""}${profile ? `.profile.${profile}` : ""}${!localRevision ? "" : `.r${localRevision}`}`;
     if (mode === "hourly") {
       const dayKey = to || from || "day";
       return `tokentracker.trend.${cacheKey}.local.${host}.hourly.${dayKey}.${tzKey}.${deviceScope}`;
@@ -118,6 +120,8 @@ export function useTrendData({
     months,
     localRevision,
     deviceId,
+    timeWindow,
+    profile,
     timeZone,
     tzOffsetMinutes,
     sharedEnabled,
@@ -158,6 +162,8 @@ export function useTrendData({
           baseUrl,
           day,
           device: deviceId,
+          timeWindow,
+          profile,
           timeZone,
           tzOffsetMinutes,
         });
@@ -167,6 +173,8 @@ export function useTrendData({
           months,
           to,
           device: deviceId,
+          timeWindow,
+          profile,
           timeZone,
           tzOffsetMinutes,
         });
@@ -176,6 +184,8 @@ export function useTrendData({
           from,
           to,
           device: deviceId,
+          timeWindow,
+          profile,
           timeZone,
           tzOffsetMinutes,
         });
@@ -307,6 +317,8 @@ export function useTrendData({
     writeCache,
     localRevision,
     deviceId,
+    timeWindow,
+    profile,
     beginRequest,
   ]);
 

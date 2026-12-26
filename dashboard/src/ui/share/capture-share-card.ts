@@ -1,5 +1,5 @@
-import { SHARE_CARD_HEIGHT, SHARE_CARD_WIDTH } from "./share-card-constants";
-// Note: SHARE_CARD_WIDTH/HEIGHT are kept as fallbacks; actual size is read from the node.
+import { SHARE_CARD_HEIGHT, SHARE_CARD_WIDTH, SHARE_PIXEL_RATIO } from "./share-card-constants";
+import { capturePoster } from "./variants/PosterCanvas";
 
 async function waitForFonts(): Promise<void> {
   if (typeof document === "undefined") return;
@@ -21,12 +21,14 @@ export async function captureShareCard(
   options: CaptureOptions = {},
 ): Promise<Blob | null> {
   if (typeof window === "undefined" || !node) return null;
+  const pixelRatio = options.pixelRatio ?? SHARE_PIXEL_RATIO;
+  const poster = node.querySelector<HTMLCanvasElement>("canvas[data-poster]");
+  if (poster) return capturePoster(poster, pixelRatio);
   await waitForFonts();
   // Give the browser one frame so the newly mounted card paints fully.
   await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
 
   const { toBlob, toPng } = await import("html-to-image");
-  const pixelRatio = options.pixelRatio ?? 2;
 
   // Read actual size from the node (supports variant-specific dimensions)
   const w = node.offsetWidth || SHARE_CARD_WIDTH;

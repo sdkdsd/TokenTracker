@@ -62,7 +62,7 @@ test("unversioned Codex cache is rebuilt and survives reload while other sources
     const meta=JSON.parse(await fs.readFile(queue+".meta.json"));delete meta.adapters;await fs.writeFile(queue+".meta.json",JSON.stringify(meta));
     const second=await buildSessionAnalytics({home});assert.equal(second.find(r=>r.source==="codex").total_tokens,10);
     assert.deepEqual(second.filter(r=>r.source!=="codex"),preserved);
-    assert.match(JSON.parse(await fs.readFile(queue+".meta.json")).adapters, /codex@1/);
+    assert.match(JSON.parse(await fs.readFile(queue+".meta.json")).adapters, /codex@2/);
     const cached=await buildSessionAnalytics({home});const codex=cached.find(r=>r.source==="codex");
     assert.equal(codex.total_tokens,10);assert.equal(codex.model_usage[0].total_tokens,10);assert.equal(codex.usage_buckets[0].total_tokens,10);
   }finally{await fs.rm(home,{recursive:true,force:true});}

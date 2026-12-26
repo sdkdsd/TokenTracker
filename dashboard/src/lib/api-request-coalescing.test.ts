@@ -11,6 +11,21 @@ describe("usage GET request coalescing", () => {
     vi.unstubAllGlobals();
   });
 
+  it("does not cache an intermediate snapshot or reuse it for the follow-up", async () => {
+    const pending = { refreshing: true, stale: true, session_count: 1 };
+    const fresh = { session_count: 2 };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json(pending))
+      .mockResolvedValueOnce(Response.json(fresh));
+    vi.stubGlobal("fetch", fetchMock);
+    const dates = { from: "2026-07-01", to: "2026-07-14" };
+    await expect(getSessionInsights(dates)).resolves.toEqual(pending);
+    await expect(getSessionInsights({ ...dates, awaitInflight: true })).resolves.toEqual(fresh);
+    expect(new URL(fetchMock.mock.calls[1][0]).searchParams.get("await_inflight")).toBe("1");
+    await expect(getSessionInsights(dates)).resolves.toEqual(fresh);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("shares an identical in-flight request but does not cache settled results", async () => {
     let resolveFirst: ((value: Response) => void) | null = null;
     const firstResponse = new Promise<Response>((resolve) => {

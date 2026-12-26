@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import { copy } from "../../../lib/copy";
 import { formatCompactNumber, formatUsdCurrency } from "../../../lib/format";
 import { sessionModels, sessionOwnCost, sessionOwnTokens, summarizeSessions } from "../../../lib/sessions-insights";
-import { formatDuration, formatWhen } from "../../../lib/session-format";
+import { formatDuration, formatWhen, sessionUsageBadge } from "../../../lib/session-format";
 import { useCurrency } from "../../../hooks/useCurrency";
 import { useLocale } from "../../../hooks/useLocale";
 import { ProviderIcon } from "./ProviderIcon.jsx";
@@ -122,6 +122,8 @@ export function SessionDetailModal({ session, detailError, subagents = [], onClo
   }, [onClose]);
 
   const hasSubagents = subagentTokens > 0 || subagentCost > 0;
+  const usageUnavailable = session.usage_precision === "unavailable";
+  const usageBadge = sessionUsageBadge(session);
   const combinedPartial = session.cost_is_partial || (hasSubagents && descendants.costIsPartial);
   // The headline numbers cover the whole thread; the breakdown below them only
   // appears when there is something to break down.
@@ -166,8 +168,8 @@ export function SessionDetailModal({ session, detailError, subagents = [], onClo
           {detailError && <p role="alert" className="mb-3 text-sm text-amber-700 dark:text-amber-300">{copy("sessions.detail.error")}</p>}
           <section aria-label={copy("sessions.detail.consumption")}>
             <dl className="grid grid-cols-2 overflow-hidden rounded-lg border border-oai-gray-200 dark:border-oai-gray-800">
-              <Kpi label={copy("sessions.col.tokens")}>{formatCompactNumber(ownTokens + subagentTokens)}</Kpi>
-              <Kpi label={copy("sessions.col.cost")} className="border-l">{combinedPartial && ownCost + subagentCost === 0 ? copy("dashboard.cost_breakdown.unpriced_label") : <>{combinedPartial ? "≥" : ""}{formatCost(ownCost + subagentCost)}</>}</Kpi>
+              <Kpi label={copy("sessions.col.tokens")}>{usageUnavailable && !hasSubagents ? copy("sessions.detail.not_recorded") : formatCompactNumber(ownTokens + subagentTokens)}</Kpi>
+              <Kpi label={copy("sessions.col.cost")} className="border-l">{usageUnavailable && !hasSubagents ? copy("sessions.detail.not_recorded") : combinedPartial && ownCost + subagentCost === 0 ? copy("dashboard.cost_breakdown.unpriced_label") : <>{combinedPartial ? "≥" : ""}{formatCost(ownCost + subagentCost)}</>}</Kpi>
               <Kpi label={copy("sessions.summary.speed")} className="border-t" title={hasSpeed ? copy("sessions.performance.samples", { count: performance.estimated_request_count }) : copy("sessions.detail.no_speed")}>
                 {hasSpeed ? <SessionPerformance performance={performance} /> : "—"}
               </Kpi>
@@ -193,14 +195,14 @@ export function SessionDetailModal({ session, detailError, subagents = [], onClo
             <p className="mt-3 text-xs leading-5 text-oai-gray-500 dark:text-oai-gray-400">
               {copy("sessions.detail.cost_source")} · {costSourceLabel(session.cost_source)}
               {session.cost_is_partial ? <span className="text-amber-700 dark:text-amber-300"> · {copy("sessions.cost.partial_title")}</span> : null}
-              {session.usage_is_incomplete ? <span className="text-amber-700 dark:text-amber-300"> · {copy("sessions.badge.partial_usage")}</span> : null}
+              {usageBadge ? <span className="text-amber-700 dark:text-amber-300"> · {usageBadge}</span> : null}
             </p>
           </section>
 
           <section className="mt-6">
             <h3 className="text-sm font-medium text-oai-black dark:text-white">{copy("sessions.detail.tokens")}</h3>
             <dl className="mt-2 grid grid-cols-1 gap-x-8 gap-y-1.5 sm:grid-cols-2">
-              {TOKEN_ROWS.map(({ key, label }) => <Stat key={key} label={label()}>{session[key] == null ? "—" : formatCompactNumber(session[key])}</Stat>)}
+              {TOKEN_ROWS.map(({ key, label }) => <Stat key={key} label={label()}>{usageUnavailable ? copy("sessions.detail.not_recorded") : session[key] == null ? "—" : formatCompactNumber(session[key])}</Stat>)}
             </dl>
           </section>
 
@@ -220,8 +222,8 @@ export function SessionDetailModal({ session, detailError, subagents = [], onClo
                   <li key={model.model} className="py-2.5">
                     <div className="grid grid-cols-[minmax(0,1fr)_80px_88px] items-baseline gap-3 text-sm">
                       <span className="min-w-0 break-words text-oai-black dark:text-white">{model.model || copy("sessions.model.unknown")}</span>
-                      <span className="text-right tabular-nums">{formatCompactNumber(model.total_tokens)}</span>
-                      <span className="text-right tabular-nums">{unpriced && !hasKnownCost ? "—" : formatCost(modelCost)}</span>
+                      <span className="text-right tabular-nums">{usageUnavailable ? copy("sessions.detail.not_recorded") : formatCompactNumber(model.total_tokens)}</span>
+                      <span className="text-right tabular-nums">{usageUnavailable ? copy("sessions.detail.not_recorded") : unpriced && !hasKnownCost ? "—" : formatCost(modelCost)}</span>
                     </div>
                     {/* Per-model speed and the pricing disclosure share one muted
                         line under the model so a single-model session stays two

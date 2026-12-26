@@ -48,6 +48,7 @@ export function Button({
 
   return (
     <Component
+      data-tt-button={variant}
       className={mergedClassName}
       onClick={onClick}
       disabled={disabled}

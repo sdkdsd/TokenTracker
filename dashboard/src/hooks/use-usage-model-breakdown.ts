@@ -12,6 +12,8 @@ export function useUsageModelBreakdown({
   tzOffsetMinutes,
   localRevision = 0,
   deviceId = null,
+  timeWindow,
+  profile,
 }: any = {}) {
   const [breakdown, setBreakdown] = useState<any | null>(null);
   const [source, setSource] = useState<string>("edge");
@@ -23,8 +25,8 @@ export function useUsageModelBreakdown({
     if (!cacheKey) return null;
     const host = safeHost(baseUrl) || "default";
     const tzKey = getTimeZoneCacheKey({ timeZone, offsetMinutes: tzOffsetMinutes });
-    return `tokentracker.modelBreakdown.${cacheKey}.local.${host}.${from}.${to}.${tzKey}.${deviceId || "all"}${!localRevision ? "" : `.r${localRevision}`}`;
-  }, [baseUrl, cacheKey, deviceId, from, timeZone, to, tzOffsetMinutes, localRevision]);
+    return `tokentracker.modelBreakdown.${cacheKey}.local.${host}.${from}.${to}.${tzKey}.${deviceId || "all"}${timeWindow ? `.timeWindow.${timeWindow}` : ""}${profile ? `.profile.${profile}` : ""}${!localRevision ? "" : `.r${localRevision}`}`;
+  }, [baseUrl, cacheKey, deviceId, timeWindow, profile, from, timeZone, to, tzOffsetMinutes, localRevision]);
 
   const readCache = useCallback(() => {
     if (!storageKey || typeof window === "undefined") return null;
@@ -66,6 +68,8 @@ export function useUsageModelBreakdown({
     to,
     localRevision,
     deviceId,
+    timeWindow,
+    profile,
     timeZone,
     tzOffsetMinutes,
     cacheAllowed,
@@ -83,6 +87,8 @@ export function useUsageModelBreakdown({
         from,
         to,
         device: deviceId,
+        timeWindow,
+        profile,
         timeZone,
         tzOffsetMinutes,
       });
@@ -129,6 +135,8 @@ export function useUsageModelBreakdown({
     writeCache,
     localRevision,
     deviceId,
+    timeWindow,
+    profile,
     beginRequest,
   ]);
 

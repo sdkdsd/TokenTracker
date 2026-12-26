@@ -20,7 +20,7 @@ internal static class Program
         using var tray = new TrayApplicationContext();
         using var lifetime = new CancellationTokenSource();
         SingleInstance.StartListener(tray.RequestActivation, lifetime.Token);
-        if (!background) tray.RequestActivation();
+        if (tray.Behavior.OpenOnFirstLaunch(background)) tray.RequestActivation();
         try { Application.Run(tray); }
         finally { lifetime.Cancel(); }
     }

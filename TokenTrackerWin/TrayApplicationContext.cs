@@ -6,8 +6,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
 {
     private readonly Control _dispatcher = new();
     private readonly ServerManager _server = new();
-    private readonly LocalSettings _settings = new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TokenTracker"));
+    private static readonly string SettingsDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TokenTracker");
+    private readonly LocalSettings _settings = new(SettingsDirectory);
+    internal WindowBehavior Behavior { get; } = new(SettingsDirectory);
     private readonly ContextMenuStrip _menu = new() { ShowCheckMargin = true, ShowImageMargin = false };
     private readonly TrayMenuRenderer _renderer = new();
     private readonly ToolStripMenuItem _summary = new(), _open = new(), _sync = new(), _startup = new(), _quit = new();
@@ -78,7 +80,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (_dashboard is null || _dashboard.IsDisposed)
         {
-            _dashboard = new DashboardWindow(_server, _settings);
+            _dashboard = new DashboardWindow(_server, _settings, Behavior);
             _dashboard.SettingsRequested += PushSettings;
             _dashboard.StartupChanged += SetStartup;
             _dashboard.QuitRequested += ExitThread;
@@ -131,6 +133,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void PushSettings() => _dashboard?.PushSettings(new
     {
         platform = "windows", launchAtLogin = _startup.Checked, launchAtLoginSupported = _startup.Enabled,
+        launchSilently = Behavior.StartSilently, launchSilentlySupported = true,
+        quitOnClose = Behavior.QuitOnClose, quitOnCloseSupported = true,
         isSyncing = _syncing, version = typeof(Program).Assembly.GetName().Version?.ToString(3)
     });
 

@@ -11,7 +11,7 @@ const {
   summarizeGenerationSpeed, summarizeSessions, sessionsToCsv, resolveSessionSidecarPath,
 } = require("../src/lib/session-analytics");
 
-const SIX = ["codex", "dsh", "antigravity", "claude", "zcode", "opencode"];
+const EIGHT = ["codex", "dsh", "antigravity", "claude", "zcode", "opencode", "doubao", "workbuddy"];
 const instant = "2026-09-14T16:01:02.000Z";
 const forbidden = "must-not-survive-the-adapter";
 const fixture = (t) => {
@@ -32,7 +32,7 @@ const claude = (sessionId, output = 300) => jsonl([
     message: { id: sessionId + "-a", model: "A", usage: { input_tokens: 10, output_tokens: output }, stop_reason: "end_turn" } },
 ]);
 
-// Complete example of a seventh, metadata-only session adapter. No usage
+// Complete example of a ninth, metadata-only session adapter. No usage
 // provider, API, UI, or scanner code is changed by registering it.
 function example(overrides = {}) {
   return {
@@ -44,16 +44,22 @@ function example(overrides = {}) {
   };
 }
 
-test("default registry discovers exactly six sources and ignores other agents' logs", async (t) => {
+test("default registry discovers exactly eight sources and ignores other agents' logs", async (t) => {
   const home = fixture(t);
   for (const other of ["grok", "kimi", "omp", "pi", "cursor"]) {
     write(home, "." + other + "/sessions/agent.jsonl", claude(other));
   }
-  assert.deepEqual(sessionSources(), SIX);
-  assert.deepEqual(Object.keys(await discoverSessionFiles(home)), [...SIX, "incomplete"]);
+  assert.deepEqual(sessionSources(), EIGHT);
+  assert.deepEqual(Object.keys(await discoverSessionFiles(home)), [...EIGHT, "incomplete"]);
   const rows = await buildSessionAnalytics({ home });
   assert.equal(rows.length, 0);
-  assert.deepEqual(listSessionsForBrowser(rows).facets.sources, SIX);
+  const result = listSessionsForBrowser(rows);
+  assert.deepEqual(result.facets.sources, EIGHT);
+  assert.equal(result.data_health.scope, "local_sessions");
+  assert.equal(result.data_health.status, "observed");
+  assert.equal(result.data_health.latest_event_at, null);
+  assert.deepEqual(result.data_health.sources.map(row => row.source), EIGHT);
+  assert.ok(result.data_health.sources.every(row => row.status === "not_observed"));
 });
 
 test("example registration validates identity, normalizes counters, keeps only metadata and invalidates the index", async (t) => {
@@ -77,7 +83,7 @@ test("example registration validates identity, normalizes counters, keeps only m
   assert.throws(() => registerSessionAdapter(example({ source: "bad", resume: "x && bad" })), /Invalid/);
   const rows = await buildSessionAnalytics({ home });
   const browser = listSessionsForBrowser(rows);
-  assert.deepEqual(browser.facets.sources, [...SIX, "example"]);
+  assert.deepEqual(browser.facets.sources, [...EIGHT, "example"]);
   assert.equal(browser.sessions.length, 1);
   const row = browser.sessions[0];
   assert.equal(row.resume_command, "example resume first");
@@ -110,7 +116,7 @@ test("example registration validates identity, normalizes counters, keeps only m
   await buildSessionAnalytics({ home, recheck: true });
   assert.equal(calls, 2);
   unregister();
-  assert.deepEqual(sessionSources(), SIX);
+  assert.deepEqual(sessionSources(), EIGHT);
   assert.equal((await buildSessionAnalytics({ home })).length, 0);
 });
 
@@ -134,6 +140,17 @@ test("failed or malformed adapter reads preserve the last complete copy and retr
   const stale = await buildSessionAnalytics({ home, force: true });
   assert.equal(stale.skippedFiles, 1);
   assert.equal(stale[0].total_tokens, 500);
+  const partial = listSessionsForBrowser(stale, { from: "2099-01-01" });
+  assert.equal(partial.session_count, 0);
+  assert.equal(partial.data_health.status, "partial");
+  assert.equal(partial.data_health.skipped_units, 1);
+  assert.equal(partial.data_health.latest_event_at, instant, "inventory timestamps are independent of the list filter");
+  assert.deepEqual(partial.data_health.sources.at(-1), {
+    source: "example", status: "partial", discovered_units: 1, failed_units: 1,
+    discovery_failed_units: 0, latest_event_at: instant,
+  });
+  assert.equal(calls, 2, "reading health cannot rescan logs");
+  assert.doesNotMatch(JSON.stringify(partial.data_health), /transient|a\.example|tt-adapter-/);
   assert.deepEqual(fs.readFileSync(sidecar), before);
   fail = false;
   assert.equal((await buildSessionAnalytics({ home })).skippedFiles, 0);
@@ -274,10 +291,85 @@ test("an access-denied database is marked incomplete and a readable profile bypa
     const stale = await buildSessionAnalytics({ home, recheck: true });
     assert.equal(stale.length, 1);
     assert.equal(stale.incompleteDirs[0].error, "EACCES");
-    assert.equal(listSessionsForBrowser(stale).skipped_files, 1);
+    const result = listSessionsForBrowser(stale);
+    assert.equal(result.skipped_files, 1);
+    assert.equal(result.data_health.discovery_failed_units, 1);
+    assert.equal(result.data_health.skipped_units, 0);
+    const opencode = result.data_health.sources.find(row => row.source === "opencode");
+    assert.equal(opencode.status, "partial");
+    assert.equal(opencode.discovery_failed_units, 1);
+    assert.equal(opencode.failed_units, 0);
+    assert.doesNotMatch(JSON.stringify(result.data_health), /EACCES|tt-adapter-|opencode\.db|denied|cloud|account/);
     assert.equal(summarizeGenerationSpeed(stale).skipped_files, 1);
   } finally {
     fs.statSync = stat;
   }
-  assert.equal((await buildSessionAnalytics({ home })).length, 2);
+  const recovered = await buildSessionAnalytics({ home });
+  assert.equal(recovered.length, 2);
+  assert.equal(listSessionsForBrowser(recovered).data_health.status, "observed");
+});
+
+test("a failed multi-install batch retains one copy of its previous complete source", async (t) => {
+  const home = fixture(t);
+  const files = ["left", "right"].map((id) => write(home, id + ".example",
+    JSON.stringify({ id, events: [{ id: "turn", timestamp: instant, output_tokens: 300 }] })));
+  const unregister = registerSessionAdapter(example({
+    batch: true, discover: () => files,
+    plan(paths) {
+      return { groups: paths.map(file => [file]), options: ([file]) => ({ variant: path.basename(file) }) };
+    },
+    scan(paths, options) {
+      assert.equal(options.variant, path.basename(paths[0]));
+      return example().scan(paths);
+    },
+  }));
+  t.after(unregister);
+  const first = await buildSessionAnalytics({ home });
+  assert.equal(first.length, 2);
+  fs.writeFileSync(files[0], "corrupt");
+  const second = await buildSessionAnalytics({ home, recheck: true });
+  assert.equal(second.skippedFiles, 1);
+  assert.deepEqual(second.map(row => row.session_id).sort(), ["left", "right"]);
+});
+
+test("adapters opt in to alternate usage sources and distinguish aggregate from per-request counts", async (t) => {
+  const home = fixture(t);
+  const record = { id: "agent", usage_precision: "mixed", profile_source: "example-pro", events: [
+    { id: "input", timestamp: instant, model: "A", input_tokens: 5, usage_events: 0 },
+    { id: "batch", timestamp: instant, model: "A", output_tokens: 800, usage_events: 3,
+      completed: true, request_duration_ms: 8000 },
+  ] };
+  const file = write(home, "a.example", JSON.stringify(record));
+  for (const usageSources of [true, "example-pro", ["unsafe/path"], ["all"]]) {
+    assert.throws(() => registerSessionAdapter(example({ usageSources })), /Invalid usage/);
+  }
+  t.after(registerSessionAdapter(example({ usageSources: ["example-pro"] })));
+  const rows = await buildSessionAnalytics({ home });
+  assert.equal(rows[0].usage_precision, "mixed");
+  assert.equal(rows[0].usage_buckets[0].profile_source, "example-pro");
+  assert.equal(rows[0].usage_buckets[0].usage_events, 3);
+  assert.equal(rows[0].total_tokens, 805);
+  const [speed] = summarizeGenerationSpeed(rows).rows;
+  assert.equal(speed.kind, "unknown");
+  assert.equal(speed.total_requests, 3);
+  fs.writeFileSync(file, JSON.stringify({ ...record, profile_source: "undeclared" }));
+  const retry = await buildSessionAnalytics({ home, recheck: true });
+  assert.equal(retry.skippedFiles, 1);
+  assert.equal(retry[0].profile_source, "example-pro");
+});
+
+test("coverage allowlists registered sources, counts and timestamps even with a damaged index", () => {
+  const sessions = [];
+  sessions.scanHealth = {
+    checked_at: forbidden, sources: {
+      [forbidden]: { failed_units: 42 },
+      codex: { failed_units: forbidden, discovered_units: -1, path: forbidden, debug: forbidden },
+    },
+  };
+  const health = listSessionsForBrowser(sessions).data_health;
+  assert.deepEqual(health.sources.map(row => row.source), EIGHT);
+  assert.equal(health.checked_at, null);
+  assert.equal(health.complete_through, null);
+  assert.equal(health.sources[0].failed_units, 0);
+  assert.ok(!JSON.stringify(health).includes(forbidden));
 });

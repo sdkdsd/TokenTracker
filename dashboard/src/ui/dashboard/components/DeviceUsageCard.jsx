@@ -140,7 +140,7 @@ export function DeviceUsageCard({ devices = [], accountSources = [], currentDevi
                         className={`shrink-0 text-[13px] font-semibold tabular-nums text-oai-black dark:text-oai-white transition-opacity duration-150`}
                       >
                         {formatTokens(tokens)}
-                        <span className="text-oai-gray-400 dark:text-oai-gray-500 font-normal">
+                        <span className="text-oai-gray-500 dark:text-oai-gray-400 font-normal">
                           {DOT_DIVIDER}
                           {percent}
                           {PCT_SIGN}
@@ -178,7 +178,7 @@ export function DeviceUsageCard({ devices = [], accountSources = [], currentDevi
                   <span className="block truncate text-[13px] font-medium text-oai-black dark:text-oai-white">
                     {formatProviderDisplayName(s.source)}
                   </span>
-                  <span className="shrink-0 text-[10px] uppercase tracking-wide text-oai-gray-400 dark:text-oai-gray-500">
+                  <span className="shrink-0 text-[10px] uppercase tracking-wide text-oai-gray-500 dark:text-oai-gray-400">
                     {copy("local.unassigned")}
                   </span>
                 </div>
@@ -187,7 +187,7 @@ export function DeviceUsageCard({ devices = [], accountSources = [], currentDevi
                   className="shrink-0 text-[13px] font-semibold tabular-nums text-oai-black dark:text-oai-white"
                 >
                   {formatTokens(tokens)}
-                  <span className="text-oai-gray-400 dark:text-oai-gray-500 font-normal">
+                  <span className="text-oai-gray-500 dark:text-oai-gray-400 font-normal">
                     {DOT_DIVIDER}
                     {percent}
                     {PCT_SIGN}

@@ -15,6 +15,22 @@ describe("useUsageData device scope", () => {
     try { window.localStorage.clear(); } catch { /* ignore */ }
   });
 
+  it("keeps only known sync warnings in memory and clears them after a clean refresh", async () => {
+    vi.mocked(getUsageSummary).mockResolvedValueOnce({
+      totals: { total_tokens: 17 },
+      sync_warnings: ["qoder_unreadable", "cursor_export_failed", "qoder_unreadable", "/fixture/private"],
+    });
+    const { result } = renderHook(() => useUsageData({
+      baseUrl: "http://127.0.0.1", from: "2026-06-01", to: "2026-06-30",
+      includeDaily: false, cacheKey: "warning", timeZone: "UTC",
+    }));
+    await waitFor(() => expect(result.current.syncWarnings).toEqual(["qoder_unreadable", "cursor_export_failed"]));
+    expect(result.current.summary.total_tokens).toBe(17);
+    expect(JSON.stringify(window.localStorage)).not.toMatch(/qoder_unreadable|cursor_export_failed|fixture/);
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.syncWarnings).toEqual([]);
+  });
+
   it("forwards deviceId to the local daily fetcher", async () => {
     renderHook(() =>
       useUsageData({

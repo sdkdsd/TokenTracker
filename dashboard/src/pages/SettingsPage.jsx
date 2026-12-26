@@ -1,8 +1,9 @@
 import React from "react";
-import { FolderOpen, FlaskConical, Monitor, Palette, HardDrive } from "lucide-react";
+import { FolderOpen, FlaskConical, Monitor, Palette, HardDrive, Database } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { AppearanceSection } from "../components/settings/AppearanceSection.jsx";
 import { LabsSection } from "../components/settings/LabsSection.jsx";
+import { LocalModelsSection } from "../components/settings/LocalModelsSection.jsx";
 import { LocalDataSection } from "../components/settings/LocalDataSection.jsx";
 import { ScanRootsSection } from "../components/settings/ScanRootsSection.jsx";
 import { SectionCard, SettingsRow, ToggleSwitch } from "../components/settings/Controls.jsx";
@@ -31,12 +32,27 @@ export function SettingsPage() {
               />
             }
           />
+          {[
+            ["launchSilently", "settings.menubar.silentStart"],
+            ["quitOnClose", "settings.menubar.quitOnClose"],
+          ].map(([key, label]) => settings?.[key + "Supported"] === true && (
+            <SettingsRow key={key} label={copy(label)} hint={copy(label + "Hint")}
+              control={
+                <ToggleSwitch
+                  checked={settings[key] === true}
+                  onChange={() => setSetting(key, !settings[key])}
+                  ariaLabel={copy(label)}
+                />
+              }
+            />
+          ))}
           <SettingsRow label={copy("shared.app_name")} hint={settings?.version}
             control={<Button variant="secondary" onClick={() => runAction("quit")}>{copy("local.quit")}</Button>} />
         </SectionCard>
       )
     }] : []),
     { id: "paths", label: copy("local.paths"), Icon: FolderOpen, content: <ScanRootsSection /> },
+    { id: "local-models", label: copy("local.models"), Icon: Database, content: <LocalModelsSection /> },
     { id: "local-data", label: copy("settings.local_data.title"), Icon: HardDrive, content: <LocalDataSection /> },
     { id: "labs", label: copy("settings.section.labs"), Icon: FlaskConical, content: <LabsSection /> },
   ];

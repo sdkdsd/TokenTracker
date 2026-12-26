@@ -61,6 +61,21 @@ describe("SessionInsightsCard", () => {
     vi.clearAllMocks();
   });
 
+  it("keeps a stale summary visible until the in-progress refresh completes", async () => {
+    let finish;
+    getSessionInsights.mockResolvedValueOnce({ ...data, refreshing: true })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    getContextHealth.mockResolvedValue(null);
+    render(<SessionInsightsCard from="2026-07-01" to="2026-07-31" />);
+    expect(await screen.findByText("gpt-5.6-sol")).toBeVisible();
+    expect(getSessionInsights).toHaveBeenCalledWith({
+      from: "2026-07-01", to: "2026-07-31", awaitInflight: true,
+    });
+    await act(async () => finish({ ...data, by_model: [{ ...data.by_model[0], model: "fresh-model" }] }));
+    expect(await screen.findByText("fresh-model")).toBeVisible();
+    expect(screen.queryByText("gpt-5.6-sol")).toBeNull();
+  });
+
   it("does not fetch or reserve card space while the Beta feature is disabled", () => {
     preference.enabled = false;
 

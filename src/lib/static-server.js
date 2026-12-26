@@ -7,9 +7,12 @@ const { negotiateEncoding } = require("./accept-encoding");
 const gzip = promisify(zlib.gzip);
 const brotliCompress = promisify(zlib.brotliCompress);
 const COMPRESSIBLE_EXTENSIONS = new Set([".html", ".js", ".mjs", ".css", ".json", ".svg", ".xml", ".txt", ".webmanifest"]);
-const STATIC_COMPRESSION_CACHE_MAX = 16;
+const STATIC_COMPRESSION_CACHE_MAX = 64;
 const STATIC_COMPRESSION_MAX_BYTES = 8 * 1024 * 1024;
+// Limit both file count and memory as the dashboard loads more lazy chunks.
 const staticCompressionCache = new Map();
+const CACHE_BYTES = 16 * 1024 * 1024;
+let cachedBytes = 0;
 
 function sendNotAcceptable(res) {
   const message = "Not Acceptable";
@@ -45,14 +48,23 @@ const MIME_TYPES = {
 async function compressedAsset(filePath, stat, encoding, handle) {
   const key = `${filePath}\0${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}\0${encoding}`;
   const cached = staticCompressionCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    staticCompressionCache.delete(key);
+    staticCompressionCache.set(key, cached);
+    return cached;
+  }
   const source = await handle.readFile();
   const body = encoding === "br"
     ? await brotliCompress(source, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
     : await gzip(source);
-  staticCompressionCache.set(key, body);
-  while (staticCompressionCache.size > STATIC_COMPRESSION_CACHE_MAX) {
-    staticCompressionCache.delete(staticCompressionCache.keys().next().value);
+  if (!staticCompressionCache.has(key)) {
+    staticCompressionCache.set(key, body);
+    cachedBytes += body.length;
+  }
+  while (staticCompressionCache.size > STATIC_COMPRESSION_CACHE_MAX || cachedBytes > CACHE_BYTES) {
+    const oldest = staticCompressionCache.keys().next().value;
+    cachedBytes -= staticCompressionCache.get(oldest).length;
+    staticCompressionCache.delete(oldest);
   }
   return body;
 }

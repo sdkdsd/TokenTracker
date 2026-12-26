@@ -5,7 +5,7 @@ import { formatUsdCurrency } from "./format";
 export function formatSummaryCost(totalCostUsd, { modelBreakdown, currency, rate } = {}) {
   const hasUnpricedUsage = (modelBreakdown?.sources || []).some((source) =>
     (source.models || []).some((model) =>
-      model.pricing?.status === "unpriced" && model.cost_source !== "provider_reported" &&
+      model.pricing?.status === "unpriced" && !["provider_reported", "allocated"].includes(model.cost_source) &&
       Number(model.totals?.total_tokens) > 0,
     ),
   );

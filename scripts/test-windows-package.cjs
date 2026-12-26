@@ -106,7 +106,8 @@ async function smoke(publish) {
     assert.ok(token);
     const light = { auto: true, background: true, allLocalSources: true, nativeOnlyWsl: true };
     // Simulate the fresh-install path, then a timer tick and a manual rescan.
-    for (const body of [{}, light, {}]) {
+    for (const [index, body] of [{}, light, light, {}].entries()) {
+      if (index === 1) fixtures.push(writeSession(path.join(home, ".codex", "archived_sessions"), "02", 3, 40, 10));
       const result = await (await get("/functions/tokentracker-local-sync", 200, {
         method: "POST", headers: { "content-type": "application/json", "x-tokentracker-local-auth": token },
         body: JSON.stringify(body)
@@ -114,15 +115,15 @@ async function smoke(publish) {
       assert.equal(result.ok, true);
       const route = "/functions/tokentracker-usage-summary?from=" + day + "&to=" + day + "&tz=UTC&tz_offset_minutes=0";
       const { totals } = await (await get(route)).json();
-      assert.equal(totals.total_tokens, 225);
-      assert.equal(totals.output_tokens, 45);
+      assert.equal(totals.total_tokens, index === 0 ? 225 : 275);
+      assert.equal(totals.output_tokens, index === 0 ? 45 : 55);
     }
     if (process.argv.includes("--bridge")) {
       await require("./test-windows-bridge.cjs").checkBridge(origin, env);
     }
     for (const { log, text } of fixtures) assert.equal(fs.readFileSync(log, "utf8"), text);
     console.log("Package service passed. " + (windows ? "Bundled node.exe" : "Host Node " + process.version)
-      + ", local pages, removed routes, SQLite WASM, fresh, timed and manual scans, stable active + archived usage and unchanged source.");
+      + ", local pages, removed routes, SQLite WASM, fresh, timed and manual scans, incremental and stable active + archived usage and unchanged source.");
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       const exited = once(child, "exit");

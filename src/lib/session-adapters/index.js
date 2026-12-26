@@ -3,14 +3,19 @@
 const extensions = require("./extensions");
 const { makeRecord } = require("./record");
 
+function validSource(source) {
+  return typeof source === "string" && /^[a-z][a-z0-9_-]{0,47}$/.test(source) &&
+    source !== "incomplete" && source !== "all";
+}
+
 function createSessionRegistry(builtIns, helpers) {
   const adapters = new Map();
   function add(adapter) {
     const { source, version, discover, scan, batch, dependencies, resume } = adapter;
-    if (typeof source !== "string" || !/^[a-z][a-z0-9_-]{0,47}$/.test(source) ||
-        source === "incomplete" || source === "all" ||
+    if (!validSource(source) ||
         !Number.isSafeInteger(version) || version < 1 ||
         typeof discover !== "function" || typeof scan !== "function" ||
+        (adapter.plan && typeof adapter.plan !== "function") ||
         (dependencies && typeof dependencies !== "function") ||
         (resume && !/^[a-zA-Z0-9._-]+(?: [a-zA-Z0-9._-]+)*$/.test(resume))) {
       throw new TypeError("Invalid session adapter");
@@ -22,13 +27,23 @@ function createSessionRegistry(builtIns, helpers) {
 
   function register(adapter) {
     if (typeof adapter?.scan !== "function") throw new TypeError("Invalid session scanner");
-    const { source, scan } = adapter;
+    const { source, scan, usageSources = [] } = adapter;
+    if (!Array.isArray(usageSources) || !usageSources.every(validSource)) {
+      throw new TypeError("Invalid usage sources");
+    }
+    // Only code can declare additional usage provider IDs. A transcript
+    // cannot arbitrarily attribute its samples to another provider.
+    const allowed = new Set(usageSources);
     return add({
       ...adapter,
-      async scan(paths) {
-        const records = await scan([paths].flat());
+      async scan(paths, options) {
+        const records = await scan([paths].flat(), options);
         if (!Array.isArray(records)) throw new TypeError("Expected a session array");
-        return records.map((record) => makeRecord(source, record, helpers));
+        const rows = records.map((record) => makeRecord(source, record, helpers, allowed));
+        if (Number.isSafeInteger(records.skippedFiles) && records.skippedFiles > 0) {
+          Object.defineProperty(rows, "skippedFiles", { value: records.skippedFiles });
+        }
+        return rows;
       },
     });
   }

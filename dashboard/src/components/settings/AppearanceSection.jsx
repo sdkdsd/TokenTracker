@@ -3,12 +3,14 @@ import { Info, Languages, Monitor, Moon, Sun } from "lucide-react";
 import { useTheme } from "../../hooks/useTheme.js";
 import { useLocale } from "../../hooks/useLocale.js";
 import { useCurrency } from "../../hooks/useCurrency.js";
+import { useOverviewPeriodPref } from "../../hooks/use-overview-period-pref.js";
+import { OVERVIEW_PERIODS } from "../../lib/overview-period-pref.js";
 import { useTokenFormat } from "../../hooks/useTokenFormat.js";
-import { DE_LOCALE, EN_LOCALE, JA_LOCALE, KO_LOCALE, SYSTEM_LOCALE, ZH_CN_LOCALE, ZH_TW_LOCALE } from "../../lib/locale";
+import { DE_LOCALE, EN_LOCALE, FR_LOCALE, JA_LOCALE, KO_LOCALE, SYSTEM_LOCALE, ZH_CN_LOCALE, ZH_TW_LOCALE } from "../../lib/locale";
 import { CURRENCY_USD, getSupportedCurrencies } from "../../lib/currency";
 import { copy } from "../../lib/copy";
 import { Select } from "../../ui/components";
-import { SectionCard, SegmentedControl, SettingsRow } from "./Controls.jsx";
+import { SectionCard, SegmentedControl, SettingsRow, ToggleSwitch } from "./Controls.jsx";
 import { TOKEN_FORMAT_MODES, TOKEN_GROUPINGS, TOKEN_UNIT_SYSTEMS } from "../../lib/token-format.js";
 
 function buildThemeOptions() {
@@ -28,6 +30,7 @@ function buildLanguageOptions() {
     { value: JA_LOCALE, label: copy("settings.appearance.language.japanese") },
     { value: KO_LOCALE, label: copy("settings.appearance.language.korean") },
     { value: DE_LOCALE, label: copy("settings.appearance.language.german") },
+    { value: FR_LOCALE, label: copy("settings.appearance.language.french") },
   ];
 }
 
@@ -108,7 +111,8 @@ function CurrencyHint({ currency, rate, rateSource, rateFetchedAt }) {
 }
 
 export function AppearanceSection() {
-  const { theme, setTheme } = useTheme();
+  const { theme, setTheme, appearance, setAppearance } = useTheme();
+  const { period, setOverviewPeriod } = useOverviewPeriodPref();
   const { locale, setLocale } = useLocale();
   const { currency, rate, rateSource, rateFetchedAt, setCurrency, setRate } = useCurrency();
   const {
@@ -126,6 +130,27 @@ export function AppearanceSection() {
         label={copy("settings.appearance.theme.label")}
         hint={copy("settings.appearance.theme.hint")}
         control={<SegmentedControl options={buildThemeOptions()} value={theme} onChange={setTheme} />}
+      />
+      <SettingsRow
+        label={copy("settings.appearance.glass.label")}
+        hint={copy("settings.appearance.glass.hint")}
+        control={<ToggleSwitch
+          checked={appearance === "glass"}
+          onChange={() => setAppearance(appearance === "glass" ? "classic" : "glass")}
+          ariaLabel={copy("settings.appearance.glass.label")}
+        />}
+      />
+      <SettingsRow
+        label={copy("settings.appearance.overview_period.label")}
+        hint={copy("settings.appearance.overview_period.hint")}
+        control={
+          <SegmentedControl
+            ariaLabel={copy("settings.appearance.overview_period.label")}
+            options={OVERVIEW_PERIODS.map(value => ({ value, label: copy("usage.period." + value) }))}
+            value={period}
+            onChange={setOverviewPeriod}
+          />
+        }
       />
       <SettingsRow
         label={copy("settings.appearance.language.label")}

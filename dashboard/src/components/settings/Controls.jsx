@@ -70,9 +70,9 @@ export function SectionCard({ title, subtitle, action, children }) {
 export const SETTINGS_INPUT_CLASS =
   "w-full rounded-md border border-oai-gray-300 bg-transparent px-2.5 py-1.5 text-sm text-oai-black outline-none transition-colors focus:border-oai-brand-500 focus:ring-1 focus:ring-inset focus:ring-oai-brand-500 dark:border-oai-gray-700 dark:text-white";
 
-export function SegmentedControl({ options, value, onChange, disabled = false }) {
+export function SegmentedControl({ options, value, onChange, disabled = false, ariaLabel }) {
   return (
-    <div className="inline-flex items-center rounded-lg border border-oai-gray-200 bg-oai-gray-50 p-0.5 dark:border-oai-gray-800 dark:bg-oai-gray-900">
+    <div data-tt-segmented="" role={ariaLabel ? "group" : undefined} aria-label={ariaLabel} className="inline-flex max-w-full flex-wrap items-center rounded-lg border border-oai-gray-200 bg-oai-gray-50 p-0.5 dark:border-oai-gray-800 dark:bg-oai-gray-900">
       {options.map(({ value: optionValue, label, Icon }) => {
         const active = value === optionValue;
         return (

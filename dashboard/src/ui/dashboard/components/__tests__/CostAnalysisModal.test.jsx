@@ -88,3 +88,19 @@ it("keeps request-only (zero-token) providers out of the dollar ranking", () => 
   expect(screen.getByText("GROK")).toBeTruthy();
   expect(screen.queryByText("QODER")).toBeNull();
 });
+
+it("shows recorded zero and allocated charges with the counter precision", async () => {
+  const user = userEvent.setup();
+  render(<CostAnalysisModal isOpen onClose={() => {}} fleetData={[{
+    label: "DOUBAO", usd: 1.2, usage: 200,
+    models: [
+      { name: "explicit-zero", usage: 100, cost: 0, costSource: "provider_reported", pricing: { status: "unpriced" } },
+      { name: "allocated", usage: 100, cost: 1.2, usagePrecision: "mixed", costSource: "allocated", pricing: { status: "unpriced" } },
+    ],
+  }]} />);
+  expect(screen.getByText("$0.00")).toBeVisible();
+  expect(screen.queryByText("Unpriced")).toBeNull();
+  await user.click(screen.getByText("allocated"));
+  expect(screen.getByText(copy("usage.evidence.allocated"))).toBeVisible();
+  expect(screen.getByText(copy("usage.precision.mixed"))).toBeVisible();
+});

@@ -7,7 +7,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 
-test("documented seventh adapter works at the CLI, survives restart and unloads without changing usage", t => {
+test("documented ninth adapter works at the CLI, survives restart and unloads without changing usage", t => {
   const root = path.resolve(__dirname, "..");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tt-extension-"));
   t.after(() => fs.rmSync(home, { recursive:true, force:true }));

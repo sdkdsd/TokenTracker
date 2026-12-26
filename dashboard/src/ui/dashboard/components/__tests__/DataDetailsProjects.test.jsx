@@ -205,3 +205,12 @@ it("closes the modal via the close button", async () => {
     ).toBeNull();
   });
 });
+
+it("lets a long custom selection reach its older daily rows", () => {
+  const setDetailsPage = vi.fn();
+  renderProjects({ period: "custom", detailsPage: 0, detailsPageCount: 4, setDetailsPage });
+  fireEvent.click(screen.getByRole("tab", { name: copy("dashboard.daily.title") }));
+  expect(screen.getByRole("button", { name: copy("details.pagination.prev") })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: copy("details.pagination.next") }));
+  expect(setDetailsPage.mock.calls[0][0](0)).toBe(1);
+});

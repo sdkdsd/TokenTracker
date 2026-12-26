@@ -3,7 +3,7 @@ import { ThemeContext } from "../ui/foundation/ThemeProvider.jsx";
 
 /**
  * @typedef {"light" | "dark" | "system"} Theme
- * @typedef {{ theme: Theme, setTheme: (theme: Theme) => void, toggleTheme: () => void, resolvedTheme: "light" | "dark" }} UseThemeReturn
+ * @typedef {{ appearance: "glass" | "classic", setAppearance: (value: "classic" | "glass") => void, theme: Theme, setTheme: (theme: Theme) => void, toggleTheme: () => void, resolvedTheme: "light" | "dark" }} UseThemeReturn
  */
 
 /**

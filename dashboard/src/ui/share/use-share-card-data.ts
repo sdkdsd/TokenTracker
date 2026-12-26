@@ -1,68 +1,18 @@
 import { useMemo } from "react";
-import {
-  buildShareCardData,
-  type ShareCardData,
-  type ShareCardModel,
-  type ShareCardPeriod,
-} from "./build-share-card-data";
+import { buildShareCardData, type ShareCardData } from "./build-share-card-data";
 
-interface UseShareCardDataParams {
-  handle: string;
-  startDate: string | null;
-  activeDays: number;
-  summary: any;
-  topModels: ShareCardModel[] | null | undefined;
-  period: ShareCardPeriod;
-  periodFrom: string | null;
-  periodTo: string | null;
-  heatmap: any;
-  currency?: string;
-  exchangeRate?: number;
-}
+type ShareInput = Omit<Parameters<typeof buildShareCardData>[0], "capturedAt">;
 
-export function useShareCardData(params: UseShareCardDataParams): ShareCardData {
-  const {
-    handle,
-    startDate,
-    activeDays,
-    summary,
-    topModels,
-    period,
-    periodFrom,
-    periodTo,
-    heatmap,
-    currency,
-    exchangeRate,
-  } = params;
-
-  const rate = exchangeRate;
+export function useShareCardData({
+  handle, startDate, activeDays, summary, topModels, period, periodFrom, periodTo,
+  heatmap, currency, exchangeRate, costLabel, trendRows, today, timeWindow,
+}: ShareInput): ShareCardData {
   return useMemo(
-    () =>
-      buildShareCardData({
-        handle,
-        startDate,
-        activeDays,
-        summary,
-        topModels,
-        period,
-        periodFrom,
-        periodTo,
-        heatmap,
-        currency,
-        exchangeRate: typeof rate === "number" ? rate : undefined,
-      }),
-    [
-      handle,
-      startDate,
-      activeDays,
-      summary,
-      topModels,
-      period,
-      periodFrom,
-      periodTo,
-      heatmap,
-      currency,
-      rate,
-    ],
+    () => buildShareCardData({
+      handle, startDate, activeDays, summary, topModels,
+      period, periodFrom, periodTo, heatmap, currency, exchangeRate, costLabel, trendRows, today, timeWindow,
+    }),
+    [handle, startDate, activeDays, summary, topModels, period, periodFrom,
+      periodTo, heatmap, currency, exchangeRate, costLabel, trendRows, today, timeWindow],
   );
 }

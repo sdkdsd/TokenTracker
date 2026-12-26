@@ -247,7 +247,13 @@ export function modelSpeedTierStandard(model: any): ModelSpeedTierSplit | null {
  */
 export function isUnpricedModel(model: any) {
   if (model?.unpriced === true) return true;
-  return model?.costSource !== "provider_reported" && model?.pricing?.status === "unpriced";
+  return !["provider_reported", "allocated"].includes(model?.costSource) && model?.pricing?.status === "unpriced";
+}
+
+// Usage precision describes token counters, independently of how USD cost was obtained.
+function combineUsagePrecision(left: string | undefined, right: string | undefined) {
+  if (!right || !["reported", "mixed", "estimated"].includes(right)) return left;
+  return left && left !== right ? "mixed" : right;
 }
 
 function addTotalsInto(target: any, add: any) {
@@ -286,6 +292,7 @@ function mergeSourcesByAlias(sources: any[]) {
       merged = { source, source_scope: entry?.source_scope, totals: emptyTotals(), models: new Map() };
       bySource.set(source, merged);
     }
+    merged.usagePrecision = combineUsagePrecision(merged.usagePrecision, entry.usage_precision);
     addTotalsInto(merged.totals, entry?.totals);
     for (const model of Array.isArray(entry?.models) ? entry.models : []) {
       const id = model?.model_id || model?.model || "";
@@ -301,6 +308,9 @@ function mergeSourcesByAlias(sources: any[]) {
         merged.models.set(id, modelRow);
       } else {
         modelRow.tiers = mergeSpeedTiers(modelRow.tiers ?? null, modelTiers);
+        if (modelRow.cost_source !== model?.cost_source && (modelRow.cost_source || model?.cost_source)) modelRow.cost_source = "mixed";
+        if (model?.has_allocated_cost) modelRow.has_allocated_cost = true;
+        modelRow.usage_precision = combineUsagePrecision(modelRow.usage_precision, model.usage_precision);
       }
       addTotalsInto(modelRow.totals, model?.totals);
     }
@@ -331,6 +341,7 @@ export function buildFleetData(modelBreakdown: any, { copyFn }: AnyRecord = {}) 
       const totalRequests = Math.max(0, toFiniteNumber(entry?.totals?.conversation_count) ?? 0);
       return {
         source: entry?.source,
+        usagePrecision: entry.usagePrecision,
         totalTokens: Number.isFinite(totalTokens) ? totalTokens : 0,
         totalRequests,
         totalCost: Number.isFinite(totalCost) ? totalCost : 0,
@@ -371,17 +382,12 @@ export function buildFleetData(modelBreakdown: any, { copyFn }: AnyRecord = {}) 
           const name = resolveModelName(model, safeCopy("shared.placeholder.short"));
           const id = resolveModelId(model);
           const explicitModelCost = toFiniteNumber(model?.totals?.total_cost_usd);
-          // Request-only models book no cost — the endpoint total is a literal
-          // 0 and there is no token base to prorate entry cost from, so keep
-          // null and let the UI show "—" instead of a fabricated "$0.00".
-          const modelCost =
-            modelTokens <= 0
-              ? null
-              : explicitModelCost != null
-                ? explicitModelCost
-                : entry.totalCost > 0 && entry.totalTokens > 0
-                  ? (modelTokens / entry.totalTokens) * entry.totalCost
-                  : null;
+          // Tokens are not a prerequisite for a recorded request-only charge.
+          const hasRecordedCost = ["provider_reported", "allocated", "mixed"].includes(model?.cost_source);
+          const modelCost = explicitModelCost != null && (modelTokens > 0 || hasRecordedCost)
+            ? explicitModelCost
+            : modelTokens > 0 && entry.totalCost > 0 && entry.totalTokens > 0
+              ? (modelTokens / entry.totalTokens) * entry.totalCost : null;
           // Per-model token-type splits feed the expandable detail rows in
           // the All-models and per-provider model lists. The API already
           // returns them; previously they were dropped here. Speed tiers were
@@ -404,6 +410,8 @@ export function buildFleetData(modelBreakdown: any, { copyFn }: AnyRecord = {}) 
             tiers: model?.tiers ?? null,
             pricing: model?.pricing || null,
             costSource: model?.cost_source || null,
+            ...(model.usage_precision && { usagePrecision: model.usage_precision }),
+            ...(model?.has_allocated_cost ? { hasAllocatedCost: true } : {}),
           };
         })
         .filter(Boolean);
@@ -420,6 +428,7 @@ export function buildFleetData(modelBreakdown: any, { copyFn }: AnyRecord = {}) 
           : null;
       return {
         source: entry.source,
+        ...(entry.usagePrecision && { usagePrecision: entry.usagePrecision }),
         label,
         totalPercent: String(totalPercent),
         totalPercentValue: totalPercentRaw,
@@ -484,7 +493,13 @@ export function buildAllModels(fleetData: any) {
       tokens: { input: 0, output: 0, cached: 0, cacheCreate: 0, reasoning: 0 },
       tiers: null as ModelSpeedTiers | null,
       pricing: null as any,
+      costSources: new Set<string>(),
+      precisions: new Set<string>(),
+      hasAllocatedCost: false,
     };
+    if (model?.costSource) current.costSources.add(model.costSource);
+    current.precisions.add(model?.usagePrecision || "");
+    current.hasAllocatedCost ||= Boolean(model?.hasAllocatedCost || model?.costSource === "allocated");
     current.usage += usage;
     current.requests += requests;
     // Combine token-type splits across tools alongside the usage total.
@@ -533,6 +548,9 @@ export function buildAllModels(fleetData: any) {
       tokens: { ...model.tokens },
       tiers: model.tiers,
       pricing: model.pricing,
+      ...((model.precisions.size > 1 || !model.precisions.has("")) && { usagePrecision: model.precisions.size > 1 ? "mixed" : [...model.precisions][0] }),
+      ...(model.hasAllocatedCost ? { hasAllocatedCost: true } : {}),
+      ...(model.costSources.size ? { costSource: model.costSources.size === 1 ? [...model.costSources][0] : "mixed" } : {}),
       share: totalUsage > 0
         ? Math.round((model.usage / totalUsage) * 1000) / 10
         : 0,
@@ -541,6 +559,39 @@ export function buildAllModels(fleetData: any) {
       if (b.usage !== a.usage) return b.usage - a.usage;
       return String(a.name).localeCompare(String(b.name));
     });
+}
+
+// Match the All-models table's prefix rules. Pool the numerators and
+// denominators before dividing so a short sample cannot skew a long one.
+export function modelSpeeds(models: any[], samples: any[]) {
+  const names = buildBareModelNameIndex(models);
+  type Timing = { tokens: number; ms: number; count: number };
+  type Stats = { end_to_end: Timing; decode: Timing; requests: number };
+  const totals = new Map<string, Stats>();
+  const counted = new Set<string>();
+  const empty = () => ({ tokens: 0, ms: 0, count: 0 });
+  for (const sample of samples) {
+    const id = resolveAggregateModelIdentity(sample?.model, names)?.key;
+    if (!id) continue;
+    const stats = totals.get(id) || { end_to_end: empty(), decode: empty(), requests: 0 };
+    totals.set(id, stats);
+    // Both timing kinds share a request denominator for this exact ledger
+    // group. Count it once even when the source offers both measurements.
+    const group = JSON.stringify([sample.source, sample.model]);
+    if (!counted.has(group) && sample.total_requests > 0) {
+      stats.requests += Number(sample.total_requests);
+      counted.add(group);
+    }
+    const kind = sample.kind;
+    if (kind !== "end_to_end" && kind !== "decode") continue;
+    const tokens = Number(sample.output_tokens), ms = Number(sample.duration_ms), count = Number(sample.sample_count);
+    if (![tokens, ms, count].every(n => Number.isFinite(n) && n > 0)) continue;
+    const sum = stats[kind as "end_to_end" | "decode"];
+    sum.tokens += tokens;
+    sum.ms += ms;
+    sum.count += count;
+  }
+  return totals;
 }
 
 export function buildTopModels(modelBreakdown: any, { limit = 3, copyFn }: AnyRecord = {}) {

@@ -172,6 +172,8 @@ export function DashboardView(props) {
               timeZoneLabel={trendTimeZoneLabel}
               showTimeZoneLabel={false}
               zoomConfig={trendZoomConfig}
+              yearRows={props.trendYearRows}
+              onSessionDrilldown={props.onSessionDrilldown}
             />
           </FadeIn>
         );
@@ -219,6 +221,12 @@ export function DashboardView(props) {
               onOpenShare={screenshotMode ? null : onOpenShare}
               customFrom={customFrom}
               customTo={customTo}
+              allowTimes
+              customTimes={props.customTimes}
+              timeWindow={projectDetailQuery?.timeWindow}
+              profileOptions={props.profileOptions}
+              selectedProfile={props.selectedProfile}
+              onProfileChange={props.onProfileChange}
               onCustomRangeApply={onCustomRangeApply}
               customRangeOpen={customRangeOpen}
               onCustomRangeOpenChange={onCustomRangeOpenChange}
@@ -236,6 +244,7 @@ export function DashboardView(props) {
         return (
           <FadeIn delay={delay}>
             <GenerationSpeedCard from={usageFrom} to={usageTo} device={selectedDevice}
+              profile={props.selectedProfile} timeWindow={projectDetailQuery?.timeWindow}
               revision={String(props.revision) + "-" + localHistoryRevision} fleetData={fleetData} />
           </FadeIn>
         );
@@ -248,6 +257,8 @@ export function DashboardView(props) {
               projectLimit={projectUsageLimit}
               onProjectLimitChange={setProjectUsageLimit}
               projectDetailQuery={projectDetailQuery}
+              fleetData={fleetData}
+              canTimeModels={!screenshotMode}
               copy={copy}
               hasDetailsActual={hasDetailsActual}
               dailyEmptyPrefix={dailyEmptyPrefix}

@@ -8,8 +8,8 @@ internal sealed class LocalSettings
 {
     internal static readonly string[] Keys =
     [
-        "tokentracker-theme", "tokentracker-locale", "tt.tokenUnitSystem",
-        "tt.tokenFormat", "tt.tokenGrouping", "tokentracker-currency",
+        "tokentracker-theme", "tokentracker-appearance", "tokentracker-locale", "tt.tokenUnitSystem",
+        "tt.tokenFormat", "tt.tokenGrouping", "tt.overviewPeriod", "tt:trend-view", "tokentracker-currency",
         "tokentracker-exchange-rates", "tokentracker-exchange-rate-source",
         "tokentracker-exchange-rate-fetched-at"
     ];
@@ -38,7 +38,7 @@ internal sealed class LocalSettings
             if (!File.Exists(legacy)) return;
             using var json = JsonDocument.Parse(File.ReadAllText(legacy));
             foreach (var (oldKey, key) in new[] {
-                ("Theme", "tokentracker-theme"), ("Locale", "tokentracker-locale"),
+                ("Theme", "tokentracker-theme"), ("Appearance", "tokentracker-appearance"), ("Locale", "tokentracker-locale"),
                 ("TokenUnitSystem", "tt.tokenUnitSystem") })
             {
                 if (json.RootElement.TryGetProperty(oldKey, out var item)
@@ -49,8 +49,13 @@ internal sealed class LocalSettings
         catch { _writable = !File.Exists(_path); }
     }
 
-    private static bool Allowed(string key, string? value) =>
-        Keys.Contains(key) && value is { Length: > 0 and <= 4096 };
+    private static bool Allowed(string key, string? value) => key switch
+    {
+        "tokentracker-appearance" => value is "classic" or "glass",
+        "tt.overviewPeriod" => value is "day" or "week" or "month" or "total",
+        "tt:trend-view" => value is "year" or "period",
+        _ => Keys.Contains(key) && value is { Length: > 0 and <= 4096 }
+    };
 
     public void Set(string key, string? value)
     {

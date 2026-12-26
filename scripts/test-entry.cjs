@@ -69,6 +69,14 @@ function fixture() {
 function addRemainingSources() {
   const { DatabaseSync } = require("node:sqlite");
   const at = seconds => Date.parse(time(seconds));
+  write(".workbuddy/projects/synthetic/session.jsonl", [
+    { id: "wb1", type: "message", sessionId: "desktop-wb", timestamp: at(128),
+      providerData: { messageId: "wb-msg", model: "auto", rawUsage: { prompt_tokens: 40, completion_tokens: 12 } },
+      content: canary },
+  ]);
+  write("AppData/Local/Doubao/User Data/Default/.doubao/agent_mode/workspace/.sessions/db1/agents/main/system/trajectory.jsonl", [
+    { role: "user", content: canary }, { role: "assistant", content: "synthetic reply" },
+  ]);
   const dshId = "8f1c9d42-0000-4000-8000-000000000001";
   write(".dsh/sessions/--repo-harness-app--/" + dshId + "/session.v4.jsonl", [
     { type:"session", version:4, id:dshId, createdAt:at(1), cwd:"C:/repo/harness-app" },
@@ -217,14 +225,35 @@ async function run() {
     assert.doesNotMatch(filtered, /gpt-5|untimed/);
     await page.getByRole("button", { name: "Open share card" }).click();
     const sheet = page.getByRole("dialog", { name: "Share your stats" });
-    for (const label of ["Neon", "Broadsheet"]) {
+    await sheet.locator("#share-handle").fill("Synthetic name");
+    const caption = await sheet.getByRole("textbox", { name: "Copy caption" }).inputValue();
+    assert.ok(caption.includes(day.replaceAll("-", ".")));
+    assert.ok(caption.includes(Number(summary.totals.billable_total_tokens || summary.totals.total_tokens).toLocaleString("en-US")));
+    assert.doesNotMatch(caption, /https?:|synthetic-body-not-in-index/);
+    // Exercise clipboard intent without changing any real system clipboard.
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+      configurable: true, value: { writeText: async value => { window.copiedCaption = value; } },
+    }));
+    await sheet.getByRole("button", { name: "Copy caption" }).click();
+    assert.equal(await page.evaluate(() => window.copiedCaption), caption);
+    for (const [label, width, height] of [
+      ["Neon", 2160, 3730], ["Broadsheet", 2400, 3260], ["Stats", 2160, 3120], ["Orbit", 2160, 2700],
+    ]) {
       await sheet.getByRole("button", { name: label, exact: true }).click();
+      if (["Stats", "Orbit"].includes(label)) {
+        const canvas = sheet.locator("canvas[data-poster]");
+        assert.equal(await canvas.count(), 1);
+        const description = await canvas.getAttribute("aria-label");
+        assert.ok(description.includes("Synthetic name") && description.includes(day.replaceAll("-", ".")));
+      }
       const [download] = await Promise.all([
-        page.waitForEvent("download", { timeout: 45000 }),
+        page.waitForEvent("download", { timeout: 120000 }),
         sheet.getByRole("button", { name: /Download/ }).click(),
       ]);
       const bytes = fs.readFileSync(await download.path());
       assert.equal(bytes.subarray(0,8).toString("hex"), "89504e470d0a1a0a");
+      assert.equal(bytes.readUInt32BE(16), width);
+      assert.equal(bytes.readUInt32BE(20), height);
       assert.ok(bytes.length > 20000);
       console.log(label + " verified PNG", bytes.length);
     }
@@ -255,10 +284,19 @@ async function run() {
     assert.deepEqual(JSON.parse(fs.readFileSync(config)), { machineId:"local-machine-synthetic", legacy: { kept:true }, scanRoots: {
       codex:["~/other-code"], claude:["~/other-claude"], other:["preserve"] } });
     addRemainingSources();
+    assert.deepEqual(await get("/api/local-models", 200, { headers }), { ollama: false, doubao: false });
+    await get("/api/local-models", 200, { method: "POST", headers, body: JSON.stringify({ ollama: false, doubao: true }) });
     assert.ok((await sync({})).ok);
-    const six = ["antigravity", "claude", "codex", "dsh", "opencode", "zcode"];
+    const eight = ["antigravity", "claude", "codex", "doubao", "dsh", "opencode", "workbuddy", "zcode"];
     const after = await get(sessions + "&refresh=1");
-    assert.deepEqual(after.sessions.map(r => r.source).sort(), six);
+    assert.deepEqual(after.sessions.map(r => r.source).sort(), eight);
+    const breakdown = await get(fn + "usage-model-breakdown" + dayQuery);
+    for (const source of ["doubao", "workbuddy"]) {
+      const usage = breakdown.sources.find(item => item.source === source);
+      assert.ok(usage.totals.total_tokens > 0);
+      if (source === "doubao") assert.equal(usage.usage_precision, "estimated");
+      assert.equal(after.sessions.find(row => row.source === source).total_tokens, usage.totals.total_tokens);
+    }
     const allSpeed = await speed(dayQuery);
     for (const [source, expected] of Object.entries({ antigravity:null, dsh:30, opencode:35, zcode:45 })) {
       const row = allSpeed.find(r => r.source === source && (r.sample_count || source === "antigravity"));
@@ -266,16 +304,16 @@ async function run() {
       assert.equal(row.tokens_per_second, expected, source);
     }
     await page.goto(origin + "/sessions");
-    await page.waitForFunction(() => document.querySelectorAll('[data-testid="sessions-list"] > li.sessions-row').length === 6);
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="sessions-list"] > li.sessions-row').length === 8);
     const cli = format => require("node:child_process").execFileSync(runtime, [entry, "sessions", "--refresh",
       "--from", day, "--to", day, "--format", format], { env, cwd:root, windowsHide:true, encoding:"utf8", timeout:45000 });
     const summaryText = cli("json");
     const csv = cli("csv");
-    assert.equal(JSON.parse(summaryText).session_count, 6);
-    for (const source of six) assert.ok(csv.includes('"' + source + '"'), "CSV missing " + source);
+    assert.equal(JSON.parse(summaryText).session_count, 8);
+    for (const source of eight) assert.ok(csv.includes('"' + source + '"'), "CSV missing " + source);
     assert.ok(![summaryText, csv].some(value => value.includes(canary)));
     for (const [file, content] of originals) assert.ok(fs.readFileSync(file).equals(Buffer.from(content)), "Source modified");
-    console.log("All six session readers verified together through HTTP, list UI, JSON and CSV. No synthetic body retained.");
+    console.log("All eight session readers verified together through HTTP, list UI, JSON and CSV. No synthetic body retained.");
     assert.deepEqual(errors, []);
     console.log("Chromium passed. Day, source, model, speed, search, detail, path settings, original logs and no external page requests.");
   } catch (error) {

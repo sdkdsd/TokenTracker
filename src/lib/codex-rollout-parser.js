@@ -45,7 +45,7 @@ const {
 const DISCOVERY_FULL_AUDIT_INTERVAL_MS = 60 * 1000;
 const CODEX_ROLLOUT_TEXT_MAX_BYTES = 256 * 1024 * 1024;
 
-async function readCodexRolloutText(filePath, { maxOutputBytes = CODEX_ROLLOUT_TEXT_MAX_BYTES } = {}) {
+async function readCodexRolloutText(filePath, { maxOutputBytes = CODEX_ROLLOUT_TEXT_MAX_BYTES, contentHasher = null } = {}) {
   if (typeof filePath !== "string" || !/\.jsonl\.zstd?$/i.test(filePath)) {
     return fs.readFile(filePath, "utf8");
   }
@@ -53,7 +53,7 @@ async function readCodexRolloutText(filePath, { maxOutputBytes = CODEX_ROLLOUT_T
   // require lazily so this module stays loadable without pulling the whole
   // rollout graph at import time.
   const rollout = require("./rollout");
-  const snapshot = await rollout.readCodexRolloutSnapshot(filePath, { maxOutputBytes });
+  const snapshot = await rollout.readCodexRolloutSnapshot(filePath, { maxOutputBytes, contentHasher });
   if (!snapshot) {
     // Treat undecodable / vanished archives as recoverable I/O so grouped
     // session reads (live + archive) can still use a readable sibling copy.
@@ -129,7 +129,7 @@ function getZonedParts(date, timeZoneContext = {}) {
   }
 
   if (Number.isFinite(offsetMinutes)) {
-    const shifted = new Date(dt.getTime() - Number(offsetMinutes) * 60_000);
+    const shifted = new Date(dt.getTime() + Number(offsetMinutes) * 60_000);
     return [
       { type: "year", value: String(shifted.getUTCFullYear()).padStart(4, "0") },
       { type: "month", value: String(shifted.getUTCMonth() + 1).padStart(2, "0") },
@@ -150,6 +150,7 @@ function timestampDayKey(timestamp, timeZoneContext) {
 }
 
 function isTimestampInRequestedDayRange(timestamp, { from, to, timeZoneContext } = {}) {
+  if (timeZoneContext?.inWindow && !timeZoneContext.inWindow({ hour_start: timestamp })) return false;
   if (!from && !to) return true;
   const day = timestampDayKey(timestamp, timeZoneContext);
   if (!day) return false;
@@ -221,6 +222,8 @@ function nextDayKey(dayKey) {
   return date.toISOString().slice(0, 10);
 }
 
+// offsetMinutes is positive east of UTC (Asia/Shanghai = 480), as sent by the
+// dashboard, so local midnight is UTC midnight minus the offset.
 function metadataRangeBounds(from, to, timeZoneContext) {
   const offsetMinutes = timeZoneContext?.offsetMinutes;
   if (Number.isFinite(offsetMinutes)) {
@@ -230,10 +233,10 @@ function metadataRangeBounds(from, to, timeZoneContext) {
     const toUtcExclusive = afterTo ? Date.parse(`${afterTo}T00:00:00.000Z`) : null;
     return {
       fromMs: Number.isFinite(fromUtc)
-        ? fromUtc + offsetMinutes * 60_000 - dstGuardMs
+        ? fromUtc - offsetMinutes * 60_000 - dstGuardMs
         : null,
       toMs: Number.isFinite(toUtcExclusive)
-        ? toUtcExclusive + offsetMinutes * 60_000 + dstGuardMs
+        ? toUtcExclusive - offsetMinutes * 60_000 + dstGuardMs
         : null,
     };
   }
@@ -605,6 +608,8 @@ async function parseCodexRolloutFile(filePath, {
   ledgerUsage = false,
   onObject = null,
   onUsage = null,
+  onSkippedFile = null,
+  sessionHasher = null,
 } = {}) {
   const filePaths = (Array.isArray(filePath) ? filePath : [filePath]).filter(Boolean);
   const primaryFilePath = filePaths[0] || String(filePath || "");
@@ -1060,8 +1065,9 @@ async function parseCodexRolloutFile(filePath, {
     startOffset,
     endOffset,
     readProgress,
-    contentHasher,
+    contentHasher: sessionHasher || contentHasher,
     sourceHandle,
+    onSkippedFile,
   })) {
     if (ledgerUsage && obj?.type === "turn_context" && typeof obj?.payload?.current_date === "string") {
       ledgerCurrentDate = obj.payload.current_date.trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || null;
@@ -1411,7 +1417,7 @@ async function* readCodexObjectsFull(filePath, diagnostics, fileIndex, {
   // into lines. `readProgress` stays null so callers never persist a fake
   // byte cursor for them.
   if (typeof filePath === "string" && /\.jsonl\.zstd?$/i.test(filePath)) {
-    const text = await readCodexRolloutText(filePath);
+    const text = await readCodexRolloutText(filePath, { contentHasher });
     let lineIndex = 0;
     const lines = text.split("\n");
     for (let index = 0; index < lines.length; index += 1) {
@@ -1465,13 +1471,14 @@ async function* iterateCodexObjects(filePaths, diagnostics, options = {}) {
   for (let fileIndex = 0; fileIndex < filePaths.length; fileIndex += 1) {
     const fileRecords = [];
     try {
-      for await (const record of readCodexObjects(filePaths[fileIndex], diagnostics, fileIndex)) {
+      for await (const record of readCodexObjects(filePaths[fileIndex], diagnostics, fileIndex, { contentHasher: options.contentHasher })) {
         fileRecords.push(record);
       }
       for (const record of fileRecords) records.push(record);
       scannedFiles += 1;
     } catch (error) {
       if (!isRecoverableGroupedReadError(error)) throw error;
+      if (typeof options.onSkippedFile === "function") options.onSkippedFile(filePaths[fileIndex]);
     }
   }
   if (!scannedFiles) {

@@ -2,7 +2,7 @@ namespace TokenTrackerWin;
 
 internal static class StartupScan
 {
-    // Lightweight scans skip archives. Only a known missing cursor identifies
+    // Background scans also check the archive inventory. Only a missing cursor identifies
     // an uninitialized installation. A read error must not force migration.
     public static bool NeedsFullScan(string? profile)
     {

@@ -1,5 +1,7 @@
 import React, { forwardRef } from "react";
 import { copy } from "../../lib/copy";
+import { OrbitCard } from "./variants/OrbitCard";
+import { StatsCard } from "./variants/StatsCard";
 import { BroadsheetCard } from "./variants/BroadsheetCard.jsx";
 import { AnnualReportCard } from "./variants/AnnualReportCard.jsx";
 import { SHARE_CARD_WIDTH, SHARE_CARD_HEIGHT, VARIANT_SIZES } from "./share-card-constants";
@@ -7,10 +9,14 @@ import { SHARE_CARD_WIDTH, SHARE_CARD_HEIGHT, VARIANT_SIZES } from "./share-card
 export const SHARE_VARIANTS = [
   { id: "annual-report", labelKey: "share.variant.neon" },
   { id: "broadsheet", labelKey: "share.variant.broadsheet" },
+  { id: "stats", labelKey: "share.variant.stats" },
+  { id: "orbit", labelKey: "share.variant.orbit" },
 ];
 
 const VARIANT_MAP = {
   broadsheet: BroadsheetCard,
+  stats: StatsCard,
+  orbit: OrbitCard,
   "annual-report": AnnualReportCard,
 };
 

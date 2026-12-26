@@ -8,6 +8,11 @@ const path = require("node:path");
 const assert = require("node:assert/strict");
 const root = path.resolve(__dirname, "..");
 const matrix = [
+  ["DeepAI Code", "deepai", "parseDeepaiCodeIncremental maps pi usage"],
+  ["FreePi CLI", "free-pi", "CLI sync resumes shared Pi session after scoped free-pi sync"],
+  ["豆包", "doubao", "parseDoubaoIncremental rebuilds every round trip", "parseDoubaoUsageIncremental bills exact input once"],
+  ["Ollama", "ollama", "Ollama ledger parser buckets usage once", "Ollama proxy relays responses unchanged"],
+  ["MLX-LM 本地账本", "mlx", "MLX ledger sync is idempotent"],
   ["Claude Code", "claude", "parseClaudeIncremental aggregates usage into half-hour buckets"],
   ["Codex CLI / Desktop", "codex", "parseRolloutIncremental separates interleaved cumulative usage lineages", "compressed Codex archives are discovered and counted once"],
   ["AStudio", "acode", "parseRolloutIncremental deduplicates Acode live and archived session copies"],
@@ -59,7 +64,7 @@ const matrix = [
 const sync = fs.readFileSync(path.join(root, "src/commands/sync.js"), "utf8");
 const gates = new Set(Array.from(sync.matchAll(/sourceAllowed\("([^"]+)"\)/g), m => m[1]));
 const background = new Set(Array.from(sync.match(/const AUTO_SYNC_SOURCES = new Set\(\[([\s\S]+?)\]\);/)[1].matchAll(/"([^"]+)"/g), m => m[1]));
-assert.equal(matrix.length, 47);
+assert.equal(matrix.length, 52);
 assert.deepEqual(gates, new Set(matrix.flatMap(([, keys]) => keys.split(" "))));
 assert.deepEqual(background, gates);
 const base = process.argv.indexOf("--baseline");
@@ -67,8 +72,9 @@ if (base !== -1) {
   const prior = fs.readFileSync(path.resolve(process.argv[base+1], "src/commands/sync.js"), "utf8");
   const readCalls = source => new Set(Array.from(
     source.matchAll(/(?:await|=)\s+(parse\w+(?:Incremental|Usage|Records|Sessions|Csv))\s*\(/g), m => m[1]));
-  assert.deepEqual(gates, new Set(Array.from(prior.matchAll(/sourceAllowed\("([^"]+)"\)/g), m => m[1])));
-  assert.deepEqual(readCalls(sync), readCalls(prior));
+  const previous = new Set(Array.from(prior.matchAll(/sourceAllowed\("([^"]+)"\)/g), m => m[1]));
+  assert.deepEqual(previous.difference(gates), new Set(), "Every baseline source must remain");
+  assert.deepEqual(readCalls(prior).difference(readCalls(sync)), new Set(), "Every baseline parser must remain");
   console.log("Baseline matches " + gates.size + " source IDs and " + readCalls(sync).size + " directly called parser names.");
 }
 if (!process.argv[2]) throw new Error("Usage: node scripts/verify-providers.cjs suite.tap [--baseline folder] [--write]");
@@ -79,7 +85,7 @@ const passed = [...tap.matchAll(/^\s*ok \d+ - (.+)$/gm)].map(m => m[1].trim()).f
 const output = [
   "# 用量兼容性实测",
   "",
-  "基线 4d1c1b5 的 README 列出 47 款工具。sync 的 48 个来源开关全部保留。Kimi 和 Qoder 各有两个开关，Dots 由 pi 解析为 pi-dots。Kiro CLI 归入 Kiro，Copilot 的三条读取路径单独验证。实际队列还允许按供应商细分的 pi-* 和 prime-agent-* 等来源。会话适配器清单独立维护。",
+  "基线 4d1c1b5 的 README 列出 47 款工具。保留原有 48 个来源开关，另增 5 个，共 53 个。MLX-LM 仅读取本地已有账本，不安装 Python 钩子。Kimi 和 Qoder 各有两个开关，Dots 由 pi 解析为 pi-dots。Kiro CLI 归入 Kiro，Copilot 的三条读取路径单独验证。实际队列还允许按供应商细分的 pi-* 和 prime-agent-* 等来源。会话适配器清单独立维护。",
   "",
   "以下取自隔离测试中通过且未跳过的用例。每个名称都可以在 test 下定位。Cursor 与 TRAE Work CN 的上网读取使用合成响应，未验证真实登录或线上返回。不同版本的可选格式、路径和组合不等同于逐台 Windows 真机验证。",
   "",

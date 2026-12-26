@@ -13,6 +13,8 @@ export function useProjectUsageSummary({
   source,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: any = {}) {
   const [entries, setEntries] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -25,6 +27,8 @@ export function useProjectUsageSummary({
     source,
     timeZone,
     tzOffsetMinutes,
+    timeWindow,
+    profile,
   ]);
 
   const refresh = useCallback(async () => {
@@ -41,6 +45,8 @@ export function useProjectUsageSummary({
         source,
         timeZone,
         tzOffsetMinutes,
+        timeWindow,
+        profile,
       });
       if (!isCurrent()) return;
       setEntries(Array.isArray(res?.entries) ? res.entries : []);
@@ -52,7 +58,7 @@ export function useProjectUsageSummary({
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [baseUrl, from, source, timeZone, to, tzOffsetMinutes, beginRequest]);
+  }, [baseUrl, from, source, timeZone, to, tzOffsetMinutes, timeWindow, profile, beginRequest]);
 
   useEffect(() => {
     setEntries([]);

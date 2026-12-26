@@ -49,9 +49,9 @@ function accumulator() {
   const total = normalizePerformance();
   const byModel = new Map();
   const byMinute = new Map();
-  function add(model, delta, at) {
+  function add(model, delta, at, profile) {
     if (model && Number.isFinite(at)) {
-      const key = Math.floor(at / 60000) + "\0" + model;
+      const key = Math.floor(at / 60000) + "\0" + model + (profile ? "\0" + profile : "");
       const sample = byMinute.get(key) || {};
       for (const field of SUM_FIELDS) {
         if (delta[field] !== undefined) sample[field] = (sample[field] || 0) + nonNegative(delta[field]);
@@ -66,17 +66,17 @@ function accumulator() {
     }
     if (usage) byModel.set(model, usage);
   }
-  function request(model, outputTokens, start, end, at = end) {
+  function request(model, outputTokens, start, end, at = end, profile) {
     const duration = start !== null && end !== null ? end - start : 0;
-    record(model, outputTokens, duration, at);
+    record(model, outputTokens, duration, at, profile);
   }
   function requestDuration(model, outputTokens, durationMs, at) {
     record(model, outputTokens, durationMs, at);
   }
-  function record(model, outputTokens, duration, at) {
+  function record(model, outputTokens, duration, at, profile) {
     if (!Number.isFinite(outputTokens) || !Number.isFinite(duration)) return;
     if (outputTokens < MIN_OUTPUT || duration < MIN_DURATION_MS || duration > MAX_DURATION_MS) return;
-    add(model, { estimated_output_tokens: outputTokens, estimated_duration_ms: duration, estimated_request_count: 1 }, at);
+    add(model, { estimated_output_tokens: outputTokens, estimated_duration_ms: duration, estimated_request_count: 1 }, at, profile);
   }
   function finish() {
     // Division is only needed for the final result, never per event.
@@ -88,7 +88,8 @@ function accumulator() {
 
 function attachBucketPerformance(buckets, timing) {
   for (const bucket of buckets) {
-    const key = Math.floor(Date.parse(bucket.timestamp) / 60000) + "\0" + bucket.model;
+    const key = Math.floor(Date.parse(bucket.timestamp) / 60000) + "\0" + bucket.model +
+      (bucket.profile_source ? "\0" + bucket.profile_source : "");
     const sample = timing.byMinute?.get(key);
     if (sample) bucket.performance = sample;
   }
@@ -100,7 +101,7 @@ function createClaudePerformanceCollector() {
   const messages = new Map();
   const totals = accumulator();
 
-  function consume(obj, key, countedUsage, model) {
+  function consume(obj, key, countedUsage, model, profile) {
     const timestamp = timestampMs(obj?.timestamp || obj?.message?.timestamp);
     if (typeof obj?.uuid === "string" && !nodes.has(obj.uuid)) {
       nodes.set(obj.uuid, {
@@ -115,10 +116,17 @@ function createClaudePerformanceCollector() {
       // Later content blocks extend only the timing, never the numerator.
       timing = {
         parent: obj.parentUuid, startsAtFirstBlock: obj.apiBlockIndex == null || obj.apiBlockIndex === 0,
-        at: timestamp, end: null, complete: false, invalid: false, model,
+        at: timestamp, end: null, complete: false, invalid: false, model, profile,
         output: nonNegative(countedUsage?.output_tokens) + nonNegative(countedUsage?.reasoning_output_tokens),
       };
       messages.set(key, timing);
+    }
+    // A zero-usage SDK mirror may arrive before the canonical billable block.
+    if (countedUsage && !timing.output) {
+      timing.output = nonNegative(countedUsage.output_tokens) + nonNegative(countedUsage.reasoning_output_tokens);
+      timing.at = timestamp;
+      timing.profile = profile;
+      timing.model = model;
     }
     if (timestamp !== null) timing.end = timing.end === null ? timestamp : Math.max(timing.end, timestamp);
     timing.complete ||= ["end_turn", "tool_use", "max_tokens", "stop_sequence"].includes(obj.message?.stop_reason);
@@ -135,7 +143,7 @@ function createClaudePerformanceCollector() {
         if (node.type === "attachment") { parent = node.parent; continue; }
         // A user row includes tool results. Their completion timestamp keeps
         // time spent executing the tool outside the next inference window.
-        if (node.type === "user" && !node.invalid) totals.request(timing.model, timing.output, node.timestamp, timing.end, timing.at);
+        if (node.type === "user" && !node.invalid) totals.request(timing.model, timing.output, node.timestamp, timing.end, timing.at, timing.profile);
         break;
       }
     }

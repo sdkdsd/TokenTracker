@@ -60,8 +60,9 @@ async function fetchLocalJson(slug: string, params: AnyRecord = {}) {
   });
 }
 
-function buildTimeZoneParams({ timeZone, tzOffsetMinutes }: AnyRecord = {}) {
+function buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow }: AnyRecord = {}) {
   const params: AnyRecord = {};
+  if (timeWindow) params.time_window = timeWindow;
   const tz = typeof timeZone === "string" ? timeZone.trim() : "";
   if (tz) params.tz = tz;
   if (Number.isFinite(tzOffsetMinutes)) {
@@ -70,8 +71,10 @@ function buildTimeZoneParams({ timeZone, tzOffsetMinutes }: AnyRecord = {}) {
   return params;
 }
 
-function buildFilterParams({ source, model, device }: AnyRecord = {}) {
+function buildFilterParams({ source, model, device, profile }: AnyRecord = {}) {
   const params: AnyRecord = {};
+  const normalizedProfile = typeof profile === "string" ? profile.trim().toLowerCase() : "";
+  if (normalizedProfile) params.profile = normalizedProfile;
   const normalizedSource = typeof source === "string" ? source.trim().toLowerCase() : "";
   if (normalizedSource) params.source = normalizedSource;
   const normalizedModel = typeof model === "string" ? model.trim() : "";
@@ -89,10 +92,12 @@ export async function getUsageSummary({
   device,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
   rolling = false,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const filterParams = buildFilterParams({ source, model, device });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const filterParams = buildFilterParams({ source, model, device, profile });
   const rollingParams = rolling ? { rolling: "1" } : {};
   return fetchLocalJson(PATHS.usageSummary, { from, to, ...filterParams, ...tzParams, ...rollingParams });
 }
@@ -104,9 +109,11 @@ export async function getProjectUsageSummary({
   limit,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const filterParams = buildFilterParams({ source });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const filterParams = buildFilterParams({ source, profile });
   const params: AnyRecord = { ...filterParams, ...tzParams };
   if (from) params.from = from;
   if (to) params.to = to;
@@ -120,9 +127,11 @@ export async function getProjectUsageDetail({
   to,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const params: AnyRecord = { project_key: projectKey, ...tzParams };
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const params: AnyRecord = { project_key: projectKey, ...buildFilterParams({ profile }), ...tzParams };
   if (from) params.from = from;
   if (to) params.to = to;
   return fetchLocalJson(PATHS.projectUsageDetail, params);
@@ -165,9 +174,11 @@ export async function getUsageModelBreakdown({
   device,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const filterParams = buildFilterParams({ source, device });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const filterParams = buildFilterParams({ source, device, profile });
   return fetchLocalJson(PATHS.usageModelBreakdown, { from, to, ...filterParams, ...tzParams });
 }
 
@@ -185,16 +196,21 @@ export async function getOutcomes({
   return fetchLocalJson(PATHS.outcomes, { from, to, ...filterParams });
 }
 
-export async function getSessionInsights({ from, to, refresh = false }: AnyRecord = {}) {
+export async function getSessionInsights({ from, to, refresh = false, awaitInflight = false }: AnyRecord = {}) {
   const cacheKey = `${from || ""}\0${to || ""}`;
   const cached = sessionInsightsResponseCache.get(cacheKey);
-  if (!refresh && cached && Date.now() - cached.fetchedAt < SESSION_INSIGHTS_RESPONSE_TTL_MS) {
+  if (!refresh && !awaitInflight && cached && Date.now() - cached.fetchedAt < SESSION_INSIGHTS_RESPONSE_TTL_MS) {
     return cached.value;
   }
 
-  return coalesceJsonGet(`session-insights:${cacheKey}:${refresh ? "refresh" : "normal"}`, async () => {
+  const mode = refresh ? "refresh" : awaitInflight ? "await" : "normal";
+  return coalesceJsonGet(`session-insights:${cacheKey}:${mode}`, async () => {
     try {
-      const value = await fetchLocalJson(PATHS.sessionInsights, { from, to, refresh: refresh ? "1" : "" });
+      const value = await fetchLocalJson(PATHS.sessionInsights, {
+        from, to, refresh: refresh ? "1" : "", await_inflight: awaitInflight ? "1" : "",
+      });
+      // An intermediate snapshot must not displace a newer completed response.
+      if (value?.refreshing) return value;
       sessionInsightsResponseCache.set(cacheKey, { fetchedAt: Date.now(), value });
       if (sessionInsightsResponseCache.size > 32) {
         const oldest = sessionInsightsResponseCache.keys().next().value;
@@ -206,7 +222,7 @@ export async function getSessionInsights({ from, to, refresh = false }: AnyRecor
       if (
         stale &&
         Date.now() - stale.fetchedAt < SESSION_INSIGHTS_RESPONSE_STALE_IF_ERROR_MS &&
-        !refresh
+        !refresh && !awaitInflight
       ) {
         return stale.value;
       }
@@ -226,9 +242,11 @@ export async function getUsageCategoryBreakdown({
   device,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  return fetchLocalJson(PATHS.usageCategoryBreakdown, { from, to, source, ...buildFilterParams({ device }), ...tzParams });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  return fetchLocalJson(PATHS.usageCategoryBreakdown, { from, to, source, ...buildFilterParams({ device, profile }), ...tzParams });
 }
 
 export async function getUsageDaily({
@@ -239,9 +257,11 @@ export async function getUsageDaily({
   device,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const filterParams = buildFilterParams({ source, model, device });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const filterParams = buildFilterParams({ source, model, device, profile });
   return fetchLocalJson(PATHS.usageDaily, { from, to, ...filterParams, ...tzParams });
 }
 
@@ -252,9 +272,11 @@ export async function getUsageHourly({
   device,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const filterParams = buildFilterParams({ source, model, device });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const filterParams = buildFilterParams({ source, model, device, profile });
   const params = day ? { day, ...filterParams, ...tzParams } : { ...filterParams, ...tzParams };
   return fetchLocalJson(PATHS.usageHourly, params);
 }
@@ -267,9 +289,11 @@ export async function getUsageMonthly({
   device,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const filterParams = buildFilterParams({ source, model, device });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const filterParams = buildFilterParams({ source, model, device, profile });
   return fetchLocalJson(PATHS.usageMonthly, {
     ...(months ? { months: String(months) } : {}),
     ...(to ? { to } : {}),
@@ -286,9 +310,11 @@ export async function getUsageHeatmap({
   device,
   timeZone,
   tzOffsetMinutes,
+  timeWindow,
+  profile,
 }: AnyRecord = {}) {
-  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  const filterParams = buildFilterParams({ source, model, device });
+  const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes, timeWindow });
+  const filterParams = buildFilterParams({ source, model, device, profile });
   return fetchLocalJson(PATHS.usageHeatmap, {
     weeks: String(weeks),
     to,

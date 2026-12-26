@@ -12,10 +12,16 @@ const { resolveDumateDbPaths, parseDumateIncremental } = require("../lib/dumate"
 const wsl = require("../lib/wsl-probe");
 const {
   T3_ANTIGRAVITY_REL,
-  discoverT3AntigravityBrainDirs,
+  dedupeOrcaAntigravityConversations,
+  discoverAntigravityHostBrainDirs,
   hostDiscoveryIncomplete,
   mergeAntigravityInventories,
 } = require("../lib/antigravity-discovery");
+const {
+  resolveOpencodeNativeRoots,
+  resolveOpencodeDbCursorKey,
+  dedupeOpencodeDbMessagesAcrossRoots,
+} = require("../lib/opencode-discovery");
 const {
   ensureDir,
   readJson,
@@ -37,6 +43,8 @@ const {
   listOpencodeMessageFiles,
   readOpencodeDbMessages,
   readOpencodeDbMessagesIncremental,
+  opencodeDbIdentity,
+  sameOpencodeDbIdentity,
   readMimoDbMessages,
   readZcodeDbMessages,
   hasZcodeNativeUsageSchema,
@@ -47,6 +55,7 @@ const {
   resolveQoderCnProjectsDir,
   listQoderNewSessionFiles,
   parseQoderNewIncremental,
+  migrateLegacyQoderJsonlKeys,
   resolveKiroDbPath,
   resolveKiroJsonlPath,
   resolveKiroBasePath,
@@ -100,10 +109,20 @@ const {
   piAgentDirCollidesWithOmp,
   resolvePrimeAgentSessionFiles,
   parsePrimeAgentIncremental,
+  resolveDeepaiCodeSessionFiles,
+  parseDeepaiCodeIncremental,
+  resolveFreePiSessionFiles,
+  resolveFreePiInstalls,
+  parseFreePiIncremental,
   resolveMinimaxCodeSessionFiles,
   parseMinimaxCodeIncremental,
   resolveCraftSessionFiles,
   parseCraftIncremental,
+  isDoubaoEstimateEnabled,
+  isDoubaoExactEnabled,
+  resolveDoubaoSessionDiscovery,
+  parseDoubaoIncremental,
+  parseDoubaoUsageIncremental,
   resolveReasonixTelemetryFiles,
   parseReasonixIncremental,
   resolveMuseSessionFiles,
@@ -135,6 +154,8 @@ const {
   parseOpenSquillaIncremental,
   resolveUnslothDbPath,
   parseUnslothIncremental,
+  parseOllamaIncremental,
+  parseMlxIncremental,
   resolveAnythingllmDbPath,
   parseAnythingllmIncremental,
   resolveDevinDbPath,
@@ -155,16 +176,24 @@ const {
   toUtcHalfHourStart,
   totalsKey,
   claudeMessageDedupKey,
+  claudeMessageDedupKeys,
+  rememberClaudeMessage,
   coerceEpochMs,
   hasZcodeCursorState,
   resolveZcodeInstallPaths,
 } = require("../lib/rollout");
+const { resolveOllamaLedgerPath } = require("../lib/ollama-proxy");
+const { isProfileSource } = require("../lib/profile-source");
+const { writeJsonAtomicSync } = require("../lib/atomic-json");
+const { readLocalModels } = require("../lib/local-models");
 const { computeClaudeGroundTruthBuckets } = require("../lib/claude-categorizer");
 const { createProgress, renderBar, formatNumber } = require("../lib/progress");
 const {
   isCursorInstalled,
-  extractCursorSessionToken,
+  extractCursorAuth,
   fetchCursorUsageCsv,
+  fetchCursorGrokBotUsage,
+  fetchCursorGrokBotBillingItems,
   parseCursorCsv,
 } = require("../lib/cursor-config");
 const {
@@ -183,6 +212,10 @@ const {
   extraScanRootPaths,
   hasAnyScanChild,
   resolveEnvRoot,
+  PROFILE_SOURCES_FILE,
+  loadProfileNames,
+  profileRootKey,
+  rememberProfileNames,
   resolveScanRoots,
   scanRootDirState,
 } = require("../lib/scan-roots");
@@ -292,10 +325,13 @@ const AUTO_SYNC_SOURCES = new Set([
   "craft",
   "cursor",
   "devin",
+  "doubao",
   "droid",
   "dumate",
   "dsh",
+  "deepai",
   "every-code",
+  "free-pi",
   "gemini",
   "goose",
   "grok",
@@ -322,12 +358,21 @@ const AUTO_SYNC_SOURCES = new Set([
   "roocode",
   "trae-cn",
   "trae",
+  "mlx",
+  "ollama",
   "unsloth",
   "workbuddy",
   "workbuddy-ai",
   "zcode",
   "zed",
 ]);
+// How far back the first read of Cursor's Grok Bot billing items reaches.
+// Grok Bot usage before then stays as the older sources recorded it.
+const CURSOR_GROK_BOT_BILLING_BACKFILL_DAYS = 90;
+// A slow full export previously failed every time at 90s. Reconcile the
+// entire ledger on manual sync and at least daily. In between, request the
+// tail from a complete half-hour boundary, including two hours of overlap.
+const CURSOR_SLOW_EXPORT_MS = 90000;
 const BACKGROUND_AUTO_SYNC_SOURCES = new Set([
   // Keep unscoped native 5-minute syncs bounded to dated local session trees.
   "acode",
@@ -337,9 +382,25 @@ const BACKGROUND_AUTO_SYNC_SOURCES = new Set([
   "reasonix",
 ]);
 
-function warnProviderParseFailure(label, err, opts) {
-  if (opts?.auto) return;
+// `force` says it in an automatic run too. The desktop apps refresh through
+// `--auto`, and their server log keeps stderr, so a failure that would leave a
+// report inconclusive — Cursor's usage export, the one #1128 came from — is
+// said there as well.
+function warnProviderParseFailure(label, err, opts, { force = false } = {}) {
+  if (opts?.auto && !force) return;
   process.stderr.write(`${label} sync: ${err && err.message ? err.message : err}\n`);
+}
+
+// Unlike warnProviderParseFailure this is not silenced for --auto: the native
+// app's startup sync is exactly where unreadable Qoder files were skipped
+// without a trace (#1242). Previous usage is kept; say why it did not update.
+function warnQoderUnreadable(label, parsed) {
+  const count = Number(parsed?.unreadableFiles || 0);
+  if (count <= 0) return;
+  const code = parsed?.unreadableCode ? ` (${parsed.unreadableCode})` : "";
+  process.stderr.write(
+    `${label} sync: ${count} session path${count === 1 ? "" : "s"} could not be read${code}; kept previously recorded usage instead of treating it as deleted.\n`,
+  );
 }
 
 function mergeParseResult(total, next) {
@@ -504,6 +565,7 @@ async function cmdSync(argv, context = {}) {
   const home = context.home || os.homedir();
   const trackerDir = context.trackerDataDir || (await resolveTrackerPaths({ home })).trackerDir;
 
+  const configPath = path.join(trackerDir, "config.json");
   await ensureDir(trackerDir);
   if (opts.fromOpenclaw) {
     await writeOpenclawSignal(trackerDir);
@@ -524,7 +586,6 @@ async function cmdSync(argv, context = {}) {
     // try/finally so an auxiliary diagnostic never strands the sync lock.
     await clearSyncSkip(trackerDir);
     progress = !opts.auto ? createProgress({ stream: process.stdout }) : null;
-    const configPath = path.join(trackerDir, "config.json");
     const cursorsPath = path.join(trackerDir, "cursors.json");
     const queuePath = path.join(trackerDir, "queue.jsonl");
     const projectQueuePath = path.join(trackerDir, "project.queue.jsonl");
@@ -548,12 +609,25 @@ async function cmdSync(argv, context = {}) {
     // and that single value feeds discovery AND the cursor store below.
     // config.scanRoots adds roots for every process.
     const codexNativeValue = resolveEnvRoot("codex", { env: process.env, home }) || path.join(home, ".codex");
+    // A split root keeps the source it was first given (profile-sources.json),
+    // whatever order or set of roots this process happens to see.
+    const knownProfileNames = await loadProfileNames(trackerDir);
     const scanRoots = resolveScanRoots({
       home,
       env: process.env,
       config,
       base: { codex: [codexNativeValue], claude: [path.join(home, ".claude")] },
+      profileNames: knownProfileNames,
     });
+    const rememberedProfileNames = rememberProfileNames(knownProfileNames, scanRoots);
+    if (rememberedProfileNames !== knownProfileNames) {
+      try {
+        writeJsonAtomicSync(path.join(trackerDir, PROFILE_SOURCES_FILE), rememberedProfileNames);
+      } catch (err) {
+        // Not remembering a name must not stop collection; the next sync retries.
+        if (!opts.auto) process.stderr.write(`Could not save profile names: ${err?.message || err}\n`);
+      }
+    }
     const codexCursorRoots = scanRoots.codex.map((entry) => entry.path);
     const cursorStore = await openCursorStore({
       trackerDir,
@@ -604,6 +678,14 @@ async function cmdSync(argv, context = {}) {
       claudeInstallHomes.map((h) => path.join(h, "projects")),
       extraScanRootPaths(scanRoots.claude).map((h) => path.join(h, "projects")),
     );
+    // splitScanRoots: an extra Claude root files its sessions under its own
+    // source ("claude@work") instead of adding to "claude". Keyed by the same
+    // projects/ path that claudeProjectsDirs holds.
+    const claudeProfileSourceByDir = new Map(
+      scanRoots.claude
+        .filter((entry) => entry.profile && entry.exists)
+        .map((entry) => [path.join(entry.path, "projects"), entry.source]),
+    );
     const xdgDataHome = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
     const kiloHome = process.env.KILO_HOME || path.join(xdgDataHome, "kilo");
 
@@ -635,6 +717,158 @@ async function cmdSync(argv, context = {}) {
       if (autoSourceScope) return sources.includes(autoSourceScope);
       return true;
     };
+    let codexAuditPending = false;
+    // ── Cursor (API-based) ──
+    // One-time migration: earlier CLI versions mis-parsed the Cursor CSV after
+    // Cursor inserted new "Cloud Agent ID"/"Automation ID" columns, writing
+    // cursor records under model="unknown". Purge those local buckets, emit
+    // zero retractions to update derived totals, and reset
+    // the incremental cursor so the fixed parser re-fetches all affected rows.
+    if (isFullSourceScan) {
+      await migrateCursorUnknownBuckets({ cursors, queuePath });
+    }
+
+    let cursorResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+    // A successful empty RPC or billing read still moves its checkpoint. The
+    // no-op commit gate below must not drop it.
+    let cursorApiCheckpointAdvanced = false;
+    const cursorInstalled = cursorSyncDeps.isInstalled || isCursorInstalled;
+    const cursorAuthExtractor = cursorSyncDeps.extractAuth || extractCursorAuth;
+    const cursorUsageFetcher = cursorSyncDeps.fetchUsageCsv || fetchCursorUsageCsv;
+    // Cursor has no local ledger. Never inspect credentials by default.
+    const cursorEnabled = process.env.TOKENTRACKER_CURSOR_USAGE === "1" || !!cursorSyncDeps.fetchUsageCsv;
+    if (cursorEnabled && sourceAllowed("cursor") && cursorInstalled({ home, trackerDir })) {
+      const cursorAuth = cursorAuthExtractor({ home, trackerDir });
+      if (cursorAuth) {
+        try {
+          if (progress?.enabled) {
+            progress.start(`Fetching Cursor usage...`);
+          }
+          const untilMs = Date.now();
+          const hourMs = 60 * 60 * 1000;
+          // A first sync or a long interruption can predate the last week.
+          // Keep the RPC fallback within a single monthly window.
+          const oldest = untilMs - 30 * 24 * hourMs;
+          const priorFetch = cursors.cursorApi?.grokBotSyncedThrough || 0;
+          const sinceMs = Math.floor(Math.max(oldest, priorFetch - 2 * hourMs) / hourMs) * hourMs;
+          const grokBotFetcher = cursorSyncDeps.fetchGrokBotUsage || fetchCursorGrokBotUsage;
+          // Grok Bot tokens now come from Cursor's billing items (see
+          // fetchCursorGrokBotBillingItems). The first fetch reaches back a
+          // bounded CURSOR_GROK_BOT_BILLING_BACKFILL_DAYS; later ones resume
+          // from the checkpoint with the same two-hour overlap as above. Once
+          // billing items own Grok Bot, the usage-event RPC has nothing left
+          // to add and is no longer called.
+          const billingFetcher = cursorSyncDeps.fetchGrokBotBillingItems || fetchCursorGrokBotBillingItems;
+          const billingFrom = Date.parse(cursors.cursorApi?.grokBotBillingFrom || "");
+          const billingChecked = cursors.cursorApi?.grokBotBillingSyncedThrough || 0;
+          const halfHourMs = 30 * 60 * 1000;
+          const billingSinceMs = Math.floor(Math.max(
+            untilMs - CURSOR_GROK_BOT_BILLING_BACKFILL_DAYS * 24 * hourMs,
+            billingChecked ? billingChecked - 2 * hourMs : 0,
+            Number.isFinite(billingFrom) ? billingFrom : 0,
+          ) / halfHourMs) * halfHourMs;
+          const csvAccount = cursorAuth.userId
+            ? require("node:crypto").createHash("sha256").update(cursorAuth.userId).digest("hex") : null;
+          const baseline = cursors.cursorApi?.slowCsvBaseline;
+          const recent = opts.auto && csvAccount && baseline?.account === csvAccount &&
+            Number.isSafeInteger(baseline.at) && baseline.at <= untilMs && untilMs - baseline.at < 24 * hourMs;
+          const csvOptions = { cookie: cursorAuth.cookie };
+          if (recent) {
+            csvOptions.sinceMs = Math.floor((baseline.at - 2 * hourMs) / halfHourMs) * halfHourMs;
+            csvOptions.untilMs = untilMs;
+          }
+          let slowExport = false;
+          const [csv, bots, billing] = await Promise.allSettled([
+            Promise.resolve().then(() => cursorUsageFetcher(csvOptions)).then(text => {
+              slowExport = Date.now() - untilMs >= CURSOR_SLOW_EXPORT_MS;
+              return text;
+            }),
+            cursorAuth.accessToken && (!cursorSyncDeps.fetchUsageCsv || cursorSyncDeps.fetchGrokBotUsage) && !Number.isFinite(billingFrom)
+              ? grokBotFetcher({ accessToken: cursorAuth.accessToken, sinceMs, untilMs })
+              : null,
+            cursorSyncDeps.fetchUsageCsv && !cursorSyncDeps.fetchGrokBotBillingItems ? null : billingFetcher({ cookie: cursorAuth.cookie, sinceMs: billingSinceMs, untilMs }),
+          ]);
+          if (billing.status === "rejected") {
+            // Once billing items own Grok Bot nothing else reports it, so a
+            // failure is said in the desktop apps' automatic refresh too.
+            // An account Cursor does not offer billing items to is not a
+            // failure while the export and the RPC still report Grok Bot; once
+            // billing items have taken over, say it like any other failure.
+            const billingUnavailable = billing.reason?.code === "CURSOR_BILLING_UNAVAILABLE" &&
+              !Number.isFinite(billingFrom);
+            if (!billingUnavailable) {
+              warnProviderParseFailure("Cursor Grok Bot", billing.reason, opts, { force: true });
+            }
+          }
+          const grokBotBilling = billing.status === "fulfilled" && Array.isArray(billing.value)
+            ? { records: billing.value, sinceMs: billingSinceMs, untilMs }
+            : null;
+          // An export that could not be fetched, or that has rows this parser
+          // cannot read, is said so either way — in the desktop apps' automatic
+          // refresh too, since that is where #1128 was reported from and its
+          // server log keeps stderr. It used to be passed over in silence
+          // whenever the Bot RPC delivered rows, and Cursor then looked like it
+          // tracked nothing on the Tokens tab while its Bot usage did show.
+          let records = [];
+          if (csv.status === "fulfilled") {
+            try {
+              records = parseCursorCsv(csv.value);
+            } catch (err) {
+              warnProviderParseFailure("Cursor", err, opts, { force: true });
+            }
+          } else {
+            warnProviderParseFailure("Cursor", csv.reason, opts, { force: true });
+          }
+          const grokBotRecords = bots.status === "fulfilled" ? bots.value || [] : [];
+          if (records.length || grokBotRecords.length || grokBotBilling) {
+            if (progress?.enabled) {
+              progress.start(
+                `Parsing Cursor ${renderBar(0)} 0/${formatNumber(records.length)} records | buckets 0`,
+              );
+            }
+            cursorResult = await parseCursorApiIncremental({
+              records,
+              grokBotRecords,
+              grokBotBilling,
+              cursors,
+              queuePath,
+              onProgress: (p) => {
+                if (!progress?.enabled) return;
+                const pct = p.total > 0 ? p.index / p.total : 1;
+                progress.update(
+                  `Parsing Cursor ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(
+                    p.total,
+                  )} records | buckets ${formatNumber(p.bucketsQueued)}`,
+                );
+              },
+              source: "cursor",
+            });
+          }
+          if (!recent && records.length && csvAccount) {
+            if (slowExport) {
+              cursors.cursorApi.slowCsvBaseline = { account: csvAccount, at: untilMs };
+              cursorApiCheckpointAdvanced = true;
+            } else if (baseline) {
+              delete cursors.cursorApi.slowCsvBaseline;
+              cursorApiCheckpointAdvanced = true;
+            }
+          }
+          if (bots.status === "fulfilled" && bots.value) {
+            if (!cursors.cursorApi) cursors.cursorApi = {};
+            cursors.cursorApi.grokBotSyncedThrough = untilMs;
+            cursorApiCheckpointAdvanced = true;
+          }
+          if (grokBotBilling) {
+            if (!cursors.cursorApi) cursors.cursorApi = {};
+            cursors.cursorApi.grokBotBillingSyncedThrough = untilMs;
+            cursorApiCheckpointAdvanced = true;
+          }
+        } catch (err) {
+          warnProviderParseFailure("Cursor", err, opts, { force: true });
+        }
+      }
+    }
+
     // Desktop refreshes are deliberately lightweight, but that also means a
     // migration wired only to full sync would never repair an existing native
     // install. Escalate exactly the first eligible background run: fresh
@@ -689,26 +923,20 @@ async function cmdSync(argv, context = {}) {
       });
       if (codexPaths.native) {
         sources.push({ source: "codex", sessionsDir: path.join(codexPaths.native, "sessions"), inventoryCacheKey: "codexDayInventoryCache" });
-        if (!isBackgroundLightweightSync || backgroundCodexUsageRepair) {
-          sources.push({ source: "codex", sessionsDir: path.join(codexPaths.native, "archived_sessions"), deep: true });
-        }
+        sources.push({ source: "codex", sessionsDir: path.join(codexPaths.native, "archived_sessions"), deep: true, archiveInventoryCacheKey: "codexArchiveInventoryCache" });
       }
       if (codexPaths.wsl) {
         sources.push({ source: "codex", sessionsDir: path.join(codexPaths.wsl, "sessions"), inventoryCacheKey: "codexDayInventoryCache" });
-        if (!isBackgroundLightweightSync || backgroundCodexUsageRepair) {
-          sources.push({ source: "codex", sessionsDir: path.join(codexPaths.wsl, "archived_sessions"), deep: true });
-        }
+        sources.push({ source: "codex", sessionsDir: path.join(codexPaths.wsl, "archived_sessions"), deep: true, archiveInventoryCacheKey: "codexArchiveInventoryCache" });
       }
       // Extra Codex roots (#657) from config.scanRoots.codex. Same populated-
       // root rule as requireAnyChild above so an empty shell dir is not walked;
-      // the day-inventory cache is keyed by day directory, so sharing it across
-      // roots is safe.
+      // the day-inventory and archive-inventory caches are keyed by directory
+      // path, so sharing them across roots is safe.
       for (const extraRoot of extraScanRootPaths(scanRoots.codex)) {
         if (!hasAnyScanChild(extraRoot, ["sessions", "archived_sessions"])) continue;
         sources.push({ source: "codex", sessionsDir: path.join(extraRoot, "sessions"), inventoryCacheKey: "codexDayInventoryCache" });
-        if (!isBackgroundLightweightSync || backgroundCodexUsageRepair) {
-          sources.push({ source: "codex", sessionsDir: path.join(extraRoot, "archived_sessions"), deep: true });
-        }
+        sources.push({ source: "codex", sessionsDir: path.join(extraRoot, "archived_sessions"), deep: true, archiveInventoryCacheKey: "codexArchiveInventoryCache" });
       }
     }
     if (sourceAllowed("acode")) {
@@ -726,13 +954,12 @@ async function cmdSync(argv, context = {}) {
           sessionsDir: path.join(acodePaths.native, "sessions"),
           inventoryCacheKey: "acodeDayInventoryCache",
         });
-        if (!isBackgroundLightweightSync) {
-          sources.push({
-            source: "acode",
-            sessionsDir: path.join(acodePaths.native, "archived_sessions"),
-            deep: true,
-          });
-        }
+        sources.push({
+          source: "acode",
+          sessionsDir: path.join(acodePaths.native, "archived_sessions"),
+          deep: true,
+          archiveInventoryCacheKey: "acodeArchiveInventoryCache",
+        });
       }
       if (acodePaths.wsl) {
         sources.push({
@@ -740,13 +967,12 @@ async function cmdSync(argv, context = {}) {
           sessionsDir: path.join(acodePaths.wsl, "sessions"),
           inventoryCacheKey: "acodeDayInventoryCache",
         });
-        if (!isBackgroundLightweightSync) {
-          sources.push({
-            source: "acode",
-            sessionsDir: path.join(acodePaths.wsl, "archived_sessions"),
-            deep: true,
-          });
-        }
+        sources.push({
+          source: "acode",
+          sessionsDir: path.join(acodePaths.wsl, "archived_sessions"),
+          deep: true,
+          archiveInventoryCacheKey: "acodeArchiveInventoryCache",
+        });
       }
     }
     if (sourceAllowed("every-code")) {
@@ -762,6 +988,17 @@ async function cmdSync(argv, context = {}) {
         sources.push({ source: "every-code", sessionsDir: path.join(codePaths.wsl, "sessions") });
       }
     }
+
+    const codexColdSkipEnabled = opts.auto && sourceAllowed("codex");
+    const deferredCodexAuditSyncs = codexColdSkipEnabled
+      ? await cursorStore.readDeferredCodexAuditSyncs()
+      : 0;
+    const codexColdAuditDue = codexColdSkipEnabled
+      ? isCodexColdScanAuditDue(cursors, Date.now(), deferredCodexAuditSyncs)
+      : false;
+    const bypassArchiveInventoryCache = Boolean(
+      !opts.auto || isFullSourceScan || codexColdAuditDue || backgroundCodexUsageRepair,
+    );
 
     const rolloutFiles = [];
     const seenSessions = new Set();
@@ -782,13 +1019,64 @@ async function cmdSync(argv, context = {}) {
       cursors[cursorKey] = inventoryCache;
       inventoryCaches.set(cursorKey, inventoryCache);
     }
-    const sourceFileGroups = await Promise.all(uniqueSources.map((entry) => (
-      entry.deep
-        ? listRolloutFilesDeep(entry.sessionsDir)
-        : listRolloutFiles(entry.sessionsDir, entry.inventoryCacheKey
+    const archiveInventoryCaches = new Map();
+    const archiveInventoryPreexisting = new Set();
+    const archiveInventoryCacheKeys = new Set(
+      uniqueSources.map((entry) => entry.archiveInventoryCacheKey).filter(Boolean),
+    );
+    for (const cursorKey of archiveInventoryCacheKeys) {
+      const hasExisting =
+        Object.prototype.hasOwnProperty.call(cursors, cursorKey) &&
+        cursors[cursorKey] !== undefined;
+      if (hasExisting) archiveInventoryPreexisting.add(cursorKey);
+      const archiveCache =
+        cursors[cursorKey] &&
+        typeof cursors[cursorKey] === "object" &&
+        !Array.isArray(cursors[cursorKey])
+          ? cursors[cursorKey]
+          : { version: 1, dirs: {} };
+      archiveInventoryCaches.set(cursorKey, archiveCache);
+    }
+    const archiveInventoryStats = new Map();
+    const sourceFileGroups = await Promise.all(uniqueSources.map((entry) => {
+      if (entry.deep) {
+        if (!entry.archiveInventoryCacheKey) {
+          return listRolloutFilesDeep(entry.sessionsDir);
+        }
+        let stats = archiveInventoryStats.get(entry.archiveInventoryCacheKey);
+        if (!stats) {
+          stats = {};
+          archiveInventoryStats.set(entry.archiveInventoryCacheKey, stats);
+        }
+        return listRolloutFilesDeep(entry.sessionsDir, {
+          dirInventoryCache: archiveInventoryCaches.get(entry.archiveInventoryCacheKey),
+          bypassCache: bypassArchiveInventoryCache,
+          stats,
+        });
+      }
+      return listRolloutFiles(
+        entry.sessionsDir,
+        entry.inventoryCacheKey
           ? { dayInventoryCache: inventoryCaches.get(entry.inventoryCacheKey) }
-          : undefined)
-    )));
+          : undefined,
+      );
+    }));
+    let archiveInventoryCacheDirty = false;
+    for (const cursorKey of archiveInventoryCacheKeys) {
+      const archiveCache = archiveInventoryCaches.get(cursorKey);
+      const stats = archiveInventoryStats.get(cursorKey);
+      const hadExisting = archiveInventoryPreexisting.has(cursorKey);
+      const replacedCorrupt = hadExisting && cursors[cursorKey] !== archiveCache;
+      const hasDirs = Boolean(
+        archiveCache?.dirs && Object.keys(archiveCache.dirs).length > 0,
+      );
+      if (hadExisting || hasDirs) {
+        cursors[cursorKey] = archiveCache;
+      }
+      if (stats?.dirInventoryCacheDirty || replacedCorrupt || (!hadExisting && hasDirs)) {
+        archiveInventoryCacheDirty = true;
+      }
+    }
     for (let sourceIndex = 0; sourceIndex < uniqueSources.length; sourceIndex++) {
       const entry = uniqueSources[sourceIndex];
       const files = sourceFileGroups[sourceIndex];
@@ -857,13 +1145,6 @@ async function cmdSync(argv, context = {}) {
       }
     }
 
-    const codexColdSkipEnabled = opts.auto && sourceAllowed("codex");
-    const deferredCodexAuditSyncs = codexColdSkipEnabled
-      ? await cursorStore.readDeferredCodexAuditSyncs()
-      : 0;
-    const codexColdAuditDue = codexColdSkipEnabled
-      ? isCodexColdScanAuditDue(cursors, Date.now(), deferredCodexAuditSyncs)
-      : false;
     let codexColdFilter = codexColdSkipEnabled
       ? await filterColdCodexRolloutFiles({
           rolloutFiles,
@@ -985,13 +1266,30 @@ async function cmdSync(argv, context = {}) {
         warnProviderParseFailure("Codex", err, opts);
       }
     }
-    const codexAuditRecorded = codexColdSkipEnabled && codexParseSucceeded;
-    if (codexAuditRecorded) {
+    codexAuditPending = codexColdSkipEnabled && codexParseSucceeded;
+    if (codexAuditPending) {
       recordCodexColdScanAudit(cursors, {
         fullAudit: codexColdAuditDue || codexFallbackRetryRan,
         skipped: codexColdFilter.skipped,
         deferredSyncs: deferredCodexAuditSyncs,
       });
+    }
+
+    async function checkpointCursors() {
+      cursors.updatedAt = new Date().toISOString();
+      await cursorStore.commit(cursors);
+      if (codexAuditPending) {
+        // This generation already includes the deferred scans. Acknowledge
+        // them now, even if a later provider prevents the final checkpoint.
+        await cursorStore.clearDeferredCodexAuditSyncs();
+        codexAuditPending = false;
+      }
+      if (syncDiagnostics) {
+        const cursorStat = await fs.stat(cursorStore.currentCorePath);
+        syncDiagnostics.cursor_commits = Number(syncDiagnostics.cursor_commits || 0) + 1;
+        syncDiagnostics.cursor_bytes = Number(syncDiagnostics.cursor_bytes || 0) + cursorStat.size;
+        syncDiagnostics.cursor_path = cursorStore.currentCorePath;
+      }
     }
 
     let openclawResult = { filesProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
@@ -1032,16 +1330,110 @@ async function cmdSync(argv, context = {}) {
     if (sourceAllowed("claude")) {
       const seenClaudeFiles = new Set();
       for (const dir of claudeProjectsDirs) {
+        const profileSource = claudeProfileSourceByDir.get(dir);
         for (const f of await listClaudeProjectFiles(dir)) {
           if (!seenClaudeFiles.has(f)) {
             seenClaudeFiles.add(f);
-            claudeFiles.push(f);
+            claudeFiles.push(profileSource ? { path: f, source: profileSource } : f);
           }
         }
       }
     }
     if (isFullSourceScan) {
-      await reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath });
+      // Two one-time Claude migrations rewrite history from disk: the observer
+      // reinclusion drops the cursors of claude-mem observer files, and the
+      // ground-truth repair clears every "claude" row and rebuilds it. Both are
+      // unsafe around a split root that already has history, and the repair is
+      // also unsafe once any usage is filed under a profile:
+      //   - leaving such a root out of the repair erases the history it added to
+      //     "claude" before the split;
+      //   - counting it rebuilds the whole directory as "claude" (cursors move to
+      //     EOF, so usage added after the split lands there too);
+      //   - a root that a scoped sync already filed under its profile would be
+      //     counted twice, and so would profile rows left behind when the split
+      //     is turned off again;
+      //   - dropping an observer file's cursor makes a root that holds only
+      //     observer files look unscanned, and re-reads its legacy bytes under the
+      //     profile.
+      // Neither migration can tell pre-split bytes from later ones, so both wait:
+      // nothing is deleted or re-read, history stays under "claude", and new usage
+      // goes to the profile. They run on a later full scan once no split root has
+      // history and no profile usage is recorded. A NEW split root has no history,
+      // does not hold them back, and is simply left out of the repair.
+      // Cursor keys keep the spelling a file was first scanned under, so a root
+      // now reached through a symlink (or configured directly after being scanned
+      // through one) must be compared by its real location, not its spelling.
+      const cursorFilePaths = Object.keys(cursors.files || {});
+      const cursorRootIdentities = new Set();
+      // A root whose directory no longer exists (a symlink that was removed, a
+      // folder that was moved) cannot be resolved to a real location. Its cursor
+      // keys still say which files it once supplied, so keep their paths below
+      // projects/ and look for the same files under a configured root. All of
+      // them are kept: any cap could be filled with files that were pruned since,
+      // hiding a later one that still exists. The look-up stops at the first hit.
+      const vanishedRootFiles = new Map();
+      {
+        const spellings = new Map();
+        for (const filePath of cursorFilePaths) {
+          for (const match of filePath.matchAll(/[\\/]projects[\\/]/g)) {
+            const spelling = filePath.slice(0, match.index);
+            const relative = filePath.slice(match.index + match[0].length);
+            if (!spellings.has(spelling)) spellings.set(spelling, []);
+            spellings.get(spelling).push(relative);
+          }
+        }
+        for (const [spelling, samples] of spellings) {
+          try {
+            cursorRootIdentities.add(profileRootKey(fssync.realpathSync(spelling)));
+          } catch (_e) {
+            vanishedRootFiles.set(spelling, samples);
+            cursorRootIdentities.add(profileRootKey(spelling));
+          }
+        }
+      }
+      const vanishedRootHadFilesUnder = (entry) => {
+        for (const samples of vanishedRootFiles.values()) {
+          for (const relative of samples) {
+            try {
+              if (fssync.existsSync(path.join(entry.path, "projects", ...relative.split(/[\\/]/)))) return true;
+            } catch (_e) {
+              // An unreadable candidate is simply not a match.
+            }
+          }
+        }
+        return false;
+      };
+      const rootPreviouslySuppliedFiles = (entry) => {
+        const prefix = path.join(entry.path, "projects") + path.sep;
+        return (
+          cursorFilePaths.some((filePath) => filePath.startsWith(prefix)) ||
+          cursorRootIdentities.has(profileRootKey(entry.realPath || entry.path)) ||
+          vanishedRootHadFilesUnder(entry)
+        );
+      };
+      const legacyMigrationPending =
+        !cursors.migrations?.[CLAUDE_GROUND_TRUTH_REPAIR_KEY] ||
+        !cursors.migrations?.[CLAUDE_MEM_OBSERVER_REINCLUDE_KEY];
+      const splitRootsWithHistory = legacyMigrationPending
+        ? scanRoots.claude
+          .filter((entry) => entry.profile && entry.exists && rootPreviouslySuppliedFiles(entry))
+          .map((entry) => entry.path)
+        : [];
+      const profileUsageRecorded = legacyMigrationPending &&
+        Object.keys(cursors.hourly?.buckets || {}).some((key) => isProfileSource(key.split("|")[0]));
+      const holdLegacyClaudeMigrations = splitRootsWithHistory.length > 0 || profileUsageRecorded;
+      if (holdLegacyClaudeMigrations) {
+        if (!opts.auto) {
+          process.stderr.write(
+            `Claude ground-truth repair deferred: split profile usage already recorded${
+              splitRootsWithHistory.length > 0 ? ` (root(s) with history: ${splitRootsWithHistory.join(", ")})` : ""
+            }
+`,
+          );
+        }
+      } else {
+        await reincludeClaudeMemObserverFiles({ cursors, claudeFiles, queuePath });
+      }
       // The ground-truth repair rebuilds every Claude queue row from the roots
       // it is given. A configured root that is absent or unreadable right now
       // (unmounted volume, permissions) may still hold history that an earlier
@@ -1055,34 +1447,75 @@ async function cmdSync(argv, context = {}) {
       // history. Defer in both cases: the migration key stays unset and the
       // repair runs on a later full scan once the root is back. Ordinary
       // scanning still proceeds.
-      const cursorFilePaths = Object.keys(cursors.files || {});
-      const rootPreviouslySuppliedFiles = (rootPath) => {
-        const prefix = path.join(rootPath, "projects") + path.sep;
-        return cursorFilePaths.some((filePath) => filePath.startsWith(prefix));
-      };
       const unavailableClaudeRoots = scanRoots.claude
         .filter((entry) => {
           if (entry.origin === "native") return false;
           if (!entry.exists) return true;
           const projectsState = scanRootDirState(path.join(entry.path, "projects"));
           if (projectsState.error !== null) return true;
-          return !projectsState.exists && rootPreviouslySuppliedFiles(entry.path);
+          return !projectsState.exists && rootPreviouslySuppliedFiles(entry);
         })
         .map((entry) => entry.path);
       if (unavailableClaudeRoots.length > 0) {
         if (!opts.auto) {
           process.stderr.write(
-            `Claude ground-truth repair deferred: configured scan root(s) unavailable: ${unavailableClaudeRoots.join(", ")}\n`,
+            `Claude ground-truth repair deferred: configured scan root(s) unavailable: ${unavailableClaudeRoots.join(", ")}
+`,
           );
         }
-      } else {
+      } else if (!holdLegacyClaudeMigrations) {
         await repairClaudeQueueFromGroundTruth({
           cursors,
           queuePath,
-          rootDirs: claudeProjectsDirs,
+          // Split profiles are filed under their own source; the repair rebuilds
+          // plain "claude" rows only, so it must not count their files again.
+          rootDirs: claudeProjectsDirs.filter((dir) => !claudeProfileSourceByDir.has(dir)),
         });
       }
     }
+    // ── OmO (passive ~/.omo/agent/sessions/**/*.jsonl reader) ──
+    // Same session format as oh-my-pi, but a separate install root, cursor
+    // namespace and source label, so the two never shadow each other.
+    // Ingest OmO before Claude so matching offsets only advance for usage that
+    // OmO actually queued, including during the Claude SDK history repair.
+    let omoParseFailed = false;
+    let omoResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+    // Skip OmO when its agent dir resolves to the same path as omp's, so an
+    // explicit TOKENTRACKER_OMO_AGENT_DIR pointing at ~/.omp/agent cannot
+    // double-count the same transcripts under two source labels.
+    const omoCollidesWithOmp = omoAgentDirCollidesWithOmp(process.env);
+    const omoFiles = !sourceAllowed("omo") || omoCollidesWithOmp
+      ? []
+      : mergeBothFileSources({ resolveFiles: resolveOmoSessionFiles, env: process.env });
+    const omoSubagentFiles = !sourceAllowed("omo") || omoCollidesWithOmp
+      ? []
+      : mergeBothFileSources({ resolveFiles: resolveOmoSubagentFiles, env: process.env });
+    if (omoFiles.length > 0 || omoSubagentFiles.length > 0) {
+      if (progress?.enabled) {
+        progress.start(`Parsing OmO ${renderBar(0)} | buckets 0`);
+      }
+      try {
+        omoResult = await parseOmoIncremental({
+          sessionFiles: omoFiles,
+          subagentFiles: omoSubagentFiles,
+          cursors,
+          queuePath,
+          projectQueuePath,
+          env: process.env,
+          onProgress: (p) => {
+            if (!progress?.enabled) return;
+            const pct = p.total > 0 ? p.index / p.total : 1;
+            progress.update(
+              `Parsing OmO ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(p.total)} files | buckets ${formatNumber(p.bucketsQueued)}`,
+            );
+          },
+        });
+      } catch (err) {
+        omoParseFailed = true;
+        warnProviderParseFailure("OmO", err, opts);
+      }
+    }
+
     let claudeResult = { filesProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
     if (claudeFiles.length > 0) {
       if (progress?.enabled) {
@@ -1106,7 +1539,13 @@ async function cmdSync(argv, context = {}) {
             );
           },
           source: "claude",
+          recoverSkippedSdkUsage: isFullSourceScan && !omoParseFailed,
         });
+        if (!opts.auto && claudeResult.sdkRecoveryDeferred > 0) {
+          process.stderr.write(
+            `Claude SDK history: left ${claudeResult.sdkRecoveryDeferred} ambiguous transcript records unchanged to avoid counting prior usage twice.\n`,
+          );
+        }
       } catch (err) {
         warnProviderParseFailure("Claude", err, opts);
       }
@@ -1183,7 +1622,7 @@ async function cmdSync(argv, context = {}) {
           extraT3Parents.push(path.join(wslT3Home, T3_ANTIGRAVITY_REL));
         }
       }
-      const hostDiscovery = await discoverT3AntigravityBrainDirs({
+      const hostDiscovery = await discoverAntigravityHostBrainDirs({
         home,
         env: process.env,
         parents: extraT3Parents,
@@ -1207,7 +1646,10 @@ async function cmdSync(argv, context = {}) {
       antigravityInventoryComplete =
         fileSets.every((set) => set.complete) &&
         !hostDiscoveryIncomplete(hostDiscovery.reports, knownAntigravityFiles);
-      antigravityFiles = mergeAntigravityInventories(fileSets, knownAntigravityFiles);
+      antigravityFiles = dedupeOrcaAntigravityConversations(
+        mergeAntigravityInventories(fileSets, knownAntigravityFiles),
+        knownAntigravityFiles,
+      );
     }
     let antigravityResult = { filesProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
     if (antigravityFiles.length > 0) {
@@ -1241,26 +1683,38 @@ async function cmdSync(argv, context = {}) {
 
     let opencodeResult = { filesProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
     if (sourceAllowed("opencode")) {
-      const opencodeStorageNativeValue = process.env.OPENCODE_HOME || path.join(xdgDataHome, "opencode");
-      const wslOpencodeStorageDir = process.platform === "win32" && wsl.shouldProbeWsl(process.env)
+      const nativeOpencode = resolveOpencodeNativeRoots({
+        home,
+        env: process.env,
+        platform: process.platform,
+      });
+      const wslOpencodeDir = process.platform === "win32" && wsl.shouldProbeWsl(process.env)
         ? wsl.discoverWslHome(".local/share/opencode")
         : null;
-      const storagePaths = resolveInstallPaths({
-        nativeValue: opencodeStorageNativeValue,
-        wslValue: wslOpencodeStorageDir,
+      const resolvedPaths = resolveInstallPaths({
+        nativeValue: nativeOpencode.primary,
+        wslValue: wslOpencodeDir,
       });
 
-      const opencodeDbNativeValue = process.env.OPENCODE_HOME || path.join(xdgDataHome, "opencode");
-      const wslOpencodeDbDir = process.platform === "win32" && wsl.shouldProbeWsl(process.env)
-        ? wsl.discoverWslHome(".local/share/opencode")
+      const probeNative = process.platform !== "win32" || wsl.shouldProbeNative(process.env);
+      const rootsByInstall = {};
+      if (probeNative) {
+        const nativeRoots = appendUniqueDirs(
+          resolvedPaths.native ? [resolvedPaths.native] : [],
+          nativeOpencode.extra,
+        );
+        if (nativeRoots.length > 0) rootsByInstall.native = nativeRoots;
+      }
+      if (resolvedPaths.wsl) {
+        rootsByInstall.wsl = [resolvedPaths.wsl];
+      }
+
+      const primaryDbKey = nativeOpencode.primary
+        ? resolveOpencodeDbCursorKey(path.join(nativeOpencode.primary, "opencode.db"))
         : null;
-      const dbPaths = resolveInstallPaths({
-        nativeValue: opencodeDbNativeValue,
-        wslValue: wslOpencodeDbDir,
-      });
 
       const parseOpencodeForInstall = async (options) => {
-        const { dbDir, cursors, messageFiles } = options;
+        const { roots, installKey, cursors, messageFiles } = options;
         let filesResult = { filesProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
         if (messageFiles.length > 0) {
           filesResult = await parseOpencodeIncremental({
@@ -1269,41 +1723,89 @@ async function cmdSync(argv, context = {}) {
           });
         }
 
-        let dbResult = { messagesProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
-        if (dbDir) {
-          const dbPath = path.join(dbDir, "opencode.db");
+        const reads = [];
+        for (const root of Array.isArray(roots) ? roots : []) {
+          const dbPath = path.join(root, "opencode.db");
+          if (!fssync.existsSync(dbPath)) continue;
+          const cursorKey = resolveOpencodeDbCursorKey(dbPath);
+          const dbCursorsMap =
+            cursors?.opencode?.dbCursors && typeof cursors.opencode.dbCursors === "object"
+              ? cursors.opencode.dbCursors
+              : null;
+          const legacyCursor = cursors?.opencode?.dbCursor || null;
+          const identity = opencodeDbIdentity(dbPath);
+          const prevCursor =
+            dbCursorsMap?.[cursorKey] ||
+            (sameOpencodeDbIdentity(legacyCursor?.identity, identity) ? legacyCursor : null);
           const dbRead = readOpencodeDbMessagesIncremental(
             dbPath,
-            cursors?.opencode?.dbCursor,
+            prevCursor,
+            {},
+            { usageOnly: true },
           );
-          if (dbRead.messages.length > 0 || dbRead.cursor) {
-            dbResult = await parseOpencodeDbIncremental({
-              ...options,
-              dbMessages: dbRead.messages,
-              dbCursor: dbRead.cursor,
-              dbPath,
-              opencodeCursorStore: cursorStore,
-            });
+          const cursorChanged = Boolean(
+            dbRead.cursor &&
+              JSON.stringify(dbRead.cursor) !== JSON.stringify(dbCursorsMap?.[cursorKey] || null),
+          );
+          const isPrimary = installKey === "wsl" || (primaryDbKey !== null && cursorKey === primaryDbKey);
+          reads.push({
+            dbPath,
+            cursorKey,
+            isPrimary,
+            dbRead,
+            cursorChanged,
+          });
+        }
+
+        const dedupedReads = dedupeOpencodeDbMessagesAcrossRoots(reads);
+        let dbMessagesProcessed = 0;
+        let dbEventsAggregated = 0;
+        let dbBucketsQueued = 0;
+        for (const entry of dedupedReads) {
+          if (entry.dbRead.messages.length === 0 && !entry.dbRead.cursor) continue;
+          const dbResult = await parseOpencodeDbIncremental({
+            ...options,
+            dbMessages: entry.dbRead.messages,
+            dbCursor: entry.dbRead.cursor,
+            dbPath: entry.dbPath,
+            dbCursorKey: entry.cursorKey,
+            updateLegacyDbCursor: entry.isPrimary,
+            opencodeCursorStore: cursorStore,
+          });
+          if (entry.cursorChanged) {
+            cursorStore.requiresCommit = true;
           }
+          dbMessagesProcessed += dbResult.messagesProcessed || 0;
+          dbEventsAggregated += dbResult.eventsAggregated || 0;
+          dbBucketsQueued += dbResult.bucketsQueued || 0;
         }
 
         return {
-          recordsProcessed: filesResult.filesProcessed + dbResult.messagesProcessed,
-          eventsAggregated: filesResult.eventsAggregated + dbResult.eventsAggregated,
-          bucketsQueued: filesResult.bucketsQueued + dbResult.bucketsQueued,
+          recordsProcessed: filesResult.filesProcessed + dbMessagesProcessed,
+          eventsAggregated: filesResult.eventsAggregated + dbEventsAggregated,
+          bucketsQueued: filesResult.bucketsQueued + dbBucketsQueued,
         };
       };
 
       const opencodePaths = {
-        native: storagePaths.native || dbPaths.native,
-        wsl: storagePaths.wsl || dbPaths.wsl,
+        native: rootsByInstall.native?.[0] || null,
+        wsl: rootsByInstall.wsl?.[0] || null,
       };
       const installKeys = Object.keys(opencodePaths).filter((key) => opencodePaths[key]);
       const messageFilesByInstall = {};
       for (const key of installKeys) {
-        messageFilesByInstall[key] = storagePaths[key]
-          ? await listOpencodeMessageFiles(path.join(storagePaths[key], "storage"))
-          : [];
+        const files = [];
+        const seenFiles = new Set();
+        for (const root of rootsByInstall[key] || []) {
+          const storageDir = path.join(root, "storage");
+          for (const filePath of await listOpencodeMessageFiles(storageDir)) {
+            if (seenFiles.has(filePath)) continue;
+            seenFiles.add(filePath);
+            files.push(filePath);
+          }
+        }
+        files.sort((a, b) => a.localeCompare(b));
+        messageFilesByInstall[key] = files;
       }
       const storedOpencode = cursors.opencode;
       const storedNamespaced = Boolean(
@@ -1318,35 +1820,38 @@ async function cmdSync(argv, context = {}) {
         await cursorStore.materializeAllOpencodeState();
       }
 
-      let multiResult;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          multiResult = await multiInstallParse({
-            paths: opencodePaths,
-            parserFn: parseOpencodeForInstall,
-            providerName: "opencode",
-            cursors,
-            queuePath,
-            projectQueuePath,
-            getParams: (_p, key) => ({
-              dbDir: dbPaths[key],
-              messageFiles: messageFilesByInstall[key] || [],
-              opencodeCursorNamespace: installKeys.length > 1 ? key : "flat",
-            }),
-            onProgress: (p) => {
-              if (!progress?.enabled) return;
-              const pct = p.total > 0 ? p.index / p.total : 1;
-              progress.update(
-                `Parsing Opencode (${p.install || "default"}) ${renderBar(pct)} ${formatNumber(
-                  p.index,
-                )}/${formatNumber(p.total)} | buckets ${formatNumber(p.bucketsQueued)}`,
-              );
-            },
-            source: "opencode",
-          });
-          break;
-        } catch (error) {
-          if (!isCursorStoreRetry(error) || attempt > 0) throw error;
+      let multiResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+      if (installKeys.length > 0) {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            multiResult = await multiInstallParse({
+              paths: opencodePaths,
+              parserFn: parseOpencodeForInstall,
+              providerName: "opencode",
+              cursors,
+              queuePath,
+              projectQueuePath,
+              getParams: (_p, key) => ({
+                roots: rootsByInstall[key] || [],
+                installKey: key,
+                messageFiles: messageFilesByInstall[key] || [],
+                opencodeCursorNamespace: installKeys.length > 1 ? key : "flat",
+              }),
+              onProgress: (p) => {
+                if (!progress?.enabled) return;
+                const pct = p.total > 0 ? p.index / p.total : 1;
+                progress.update(
+                  `Parsing Opencode (${p.install || "default"}) ${renderBar(pct)} ${formatNumber(
+                    p.index,
+                  )}/${formatNumber(p.total)} | buckets ${formatNumber(p.bucketsQueued)}`,
+                );
+              },
+              source: "opencode",
+            });
+            break;
+          } catch (error) {
+            if (!isCursorStoreRetry(error) || attempt > 0) throw error;
+          }
         }
       }
 
@@ -1359,6 +1864,10 @@ async function cmdSync(argv, context = {}) {
 
     let qoderResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
     if (sourceAllowed("qoder")) {
+      // A single surviving DB install can flatten away the other install's JSONL keys.
+      if (migrateLegacyQoderJsonlKeys(cursors, "qoder", "qoderNew")) {
+        cursorStore.requiresCommit = true;
+      }
       const qoderPaths = resolveQoderDbPaths({
         home,
         env: process.env,
@@ -1393,7 +1902,7 @@ async function cmdSync(argv, context = {}) {
             bucketsQueued: result.bucketsQueued || 0,
           };
         } catch (err) {
-          warnProviderParseFailure("Qoder", err, opts);
+          warnProviderParseFailure("Qoder", err, opts, { force: true });
         }
       }
     }
@@ -1405,9 +1914,18 @@ async function cmdSync(argv, context = {}) {
     // The legacy DB block above remains as a fallback for pre-migration rows.
     if (sourceAllowed("qoder")) {
       try {
-        const projectsDir = resolveQoderProjectsDir({ home, env: process.env });
-        const sessionFiles = await listQoderNewSessionFiles(projectsDir);
-        if (sessionFiles.length > 0) {
+        const listingUnreadable = [];
+        const projectsDir = resolveQoderProjectsDir({ home, env: process.env, unreadable: listingUnreadable });
+        const sessionFiles = await listQoderNewSessionFiles(projectsDir, { unreadable: listingUnreadable });
+        if (sessionFiles.length === 0 && listingUnreadable.length > 0) {
+          // Nothing listed and the root could not be read: do not run the
+          // snapshot parser at all (it would also touch legacy cursor
+          // migration state). Previously recorded usage stays as-is.
+          warnQoderUnreadable("Qoder (new)", {
+            unreadableFiles: new Set(listingUnreadable.map((u) => u.path)).size,
+            unreadableCode: listingUnreadable[0]?.code || null,
+          });
+        } else if (sessionFiles.length > 0) {
           if (progress?.enabled) {
             progress.start(`Parsing Qoder (new) ${renderBar(0)} | buckets 0`);
           }
@@ -1419,7 +1937,9 @@ async function cmdSync(argv, context = {}) {
             onProgress: makeProviderProgress("Qoder (new)"),
             sourceKey: "qoder",
             cursorKey: "qoderNew",
+            listingUnreadable,
           });
+          warnQoderUnreadable("Qoder (new)", parsed);
           qoderResult = {
             recordsProcessed: qoderResult.recordsProcessed + (parsed.messagesProcessed || 0),
             eventsAggregated: qoderResult.eventsAggregated + (parsed.eventsAggregated || 0),
@@ -1427,7 +1947,7 @@ async function cmdSync(argv, context = {}) {
           };
         }
       } catch (err) {
-        warnProviderParseFailure("Qoder (new)", err, opts);
+        warnProviderParseFailure("Qoder (new)", err, opts, { force: true });
       }
     }
 
@@ -1437,6 +1957,9 @@ async function cmdSync(argv, context = {}) {
     // a shared cursor would mis-dedup across installs.
     let qoderCnResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
     if (sourceAllowed("qoder-cn")) {
+      if (migrateLegacyQoderJsonlKeys(cursors, "qoder-cn", "qoderCnNew")) {
+        cursorStore.requiresCommit = true;
+      }
       const qoderCnPaths = resolveQoderCnDbPaths({
         home,
         env: process.env,
@@ -1477,7 +2000,7 @@ async function cmdSync(argv, context = {}) {
             bucketsQueued: result.bucketsQueued || 0,
           };
         } catch (err) {
-          warnProviderParseFailure("Qoder CN", err, opts);
+          warnProviderParseFailure("Qoder CN", err, opts, { force: true });
         }
       }
     }
@@ -1489,15 +2012,21 @@ async function cmdSync(argv, context = {}) {
     // under two sources.
     if (sourceAllowed("qoder-cn")) {
       try {
-        const cnProjectsDir = resolveQoderCnProjectsDir({ home, env: process.env });
+        const listingUnreadable = [];
+        const cnProjectsDir = resolveQoderCnProjectsDir({ home, env: process.env, unreadable: listingUnreadable });
         const intlProjectsDir = resolveQoderProjectsDir({ home, env: process.env });
         const projectsDirKey = (p) => {
           const normalized = path.normalize(p);
           return process.platform === "win32" ? normalized.toLowerCase() : normalized;
         };
         if (projectsDirKey(cnProjectsDir) !== projectsDirKey(intlProjectsDir)) {
-          const sessionFiles = await listQoderNewSessionFiles(cnProjectsDir);
-          if (sessionFiles.length > 0) {
+          const sessionFiles = await listQoderNewSessionFiles(cnProjectsDir, { unreadable: listingUnreadable });
+          if (sessionFiles.length === 0 && listingUnreadable.length > 0) {
+            warnQoderUnreadable("Qoder CN (new)", {
+              unreadableFiles: new Set(listingUnreadable.map((u) => u.path)).size,
+              unreadableCode: listingUnreadable[0]?.code || null,
+            });
+          } else if (sessionFiles.length > 0) {
             if (progress?.enabled) {
               progress.start(`Parsing Qoder CN (new) ${renderBar(0)} | buckets 0`);
             }
@@ -1509,7 +2038,9 @@ async function cmdSync(argv, context = {}) {
               onProgress: makeProviderProgress("Qoder CN (new)"),
               sourceKey: "qoder-cn",
               cursorKey: "qoderCnNew",
+              listingUnreadable,
             });
+            warnQoderUnreadable("Qoder CN (new)", parsed);
             qoderCnResult = {
               recordsProcessed: qoderCnResult.recordsProcessed + (parsed.messagesProcessed || 0),
               eventsAggregated: qoderCnResult.eventsAggregated + (parsed.eventsAggregated || 0),
@@ -1518,7 +2049,7 @@ async function cmdSync(argv, context = {}) {
           }
         }
       } catch (err) {
-        warnProviderParseFailure("Qoder CN (new)", err, opts);
+        warnProviderParseFailure("Qoder CN (new)", err, opts, { force: true });
       }
     }
 
@@ -1816,6 +2347,42 @@ async function cmdSync(argv, context = {}) {
       }
     }
 
+    // Ollama keeps no history; the TokenTracker proxy writes this ledger.
+    let ollamaResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+    if (sourceAllowed("ollama")) {
+      const ollamaLedgerPath = resolveOllamaLedgerPath(trackerDir);
+      if (fssync.existsSync(ollamaLedgerPath)) {
+        try {
+          ollamaResult = await parseOllamaIncremental({
+            ledgerPath: ollamaLedgerPath,
+            cursors,
+            queuePath,
+            onProgress: makeProviderProgress("Ollama"),
+          });
+        } catch (err) {
+          warnProviderParseFailure("Ollama", err, opts);
+        }
+      }
+    }
+
+    // MLX-LM keeps no history; the TokenTracker Python hook writes this ledger.
+    let mlxResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+    if (sourceAllowed("mlx")) {
+      const mlxLedgerPath = path.join(trackerDir, "mlx-usage.jsonl");
+      if (fssync.existsSync(mlxLedgerPath)) {
+        try {
+          mlxResult = await parseMlxIncremental({
+            ledgerPath: mlxLedgerPath,
+            cursors,
+            queuePath,
+            onProgress: makeProviderProgress("MLX"),
+          });
+        } catch (err) {
+          warnProviderParseFailure("MLX", err, opts);
+        }
+      }
+    }
+
     let opensquillaResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
     if (sourceAllowed("opensquilla")) {
       const opensquillaDbPaths = resolveOpenSquillaDbPaths(process.env)
@@ -2067,53 +2634,6 @@ async function cmdSync(argv, context = {}) {
         });
       } catch (err) {
         warnProviderParseFailure("Cline", err, opts);
-      }
-    }
-
-    let cursorResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
-    const cursorInstalled = cursorSyncDeps.isInstalled || isCursorInstalled;
-    const cursorAuthExtractor = cursorSyncDeps.extractAuth || extractCursorSessionToken;
-    const cursorUsageFetcher = cursorSyncDeps.fetchUsageCsv || fetchCursorUsageCsv;
-    // Cursor has no local ledger. Do not touch provider credentials unless explicitly enabled.
-    const cursorEnabled = process.env.TOKENTRACKER_CURSOR_USAGE === "1" || !!cursorSyncDeps.fetchUsageCsv;
-    if (cursorEnabled && sourceAllowed("cursor") && cursorInstalled({ home, trackerDir })) {
-      const cursorAuth = cursorAuthExtractor({ home, trackerDir });
-      if (cursorAuth) {
-        try {
-          if (progress?.enabled) {
-            progress.start(`Fetching Cursor usage...`);
-          }
-          const csvText = await cursorUsageFetcher({ cookie: cursorAuth.cookie });
-          const records = parseCursorCsv(csvText);
-          if (records.length > 0) {
-            // Never retract a legacy bucket until a usable replacement has arrived.
-            if (isFullSourceScan) await migrateCursorUnknownBuckets({ cursors, queuePath });
-            if (progress?.enabled) {
-              progress.start(
-                `Parsing Cursor ${renderBar(0)} 0/${formatNumber(records.length)} records | buckets 0`,
-              );
-            }
-            cursorResult = await parseCursorApiIncremental({
-              records,
-              cursors,
-              queuePath,
-              onProgress: (p) => {
-                if (!progress?.enabled) return;
-                const pct = p.total > 0 ? p.index / p.total : 1;
-                progress.update(
-                  `Parsing Cursor ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(
-                    p.total,
-                  )} records | buckets ${formatNumber(p.bucketsQueued)}`,
-                );
-              },
-              source: "cursor",
-            });
-          }
-        } catch (err) {
-          if (!opts.auto) {
-            process.stderr.write(`Cursor sync: ${err.message}\n`);
-          }
-        }
       }
     }
 
@@ -2656,45 +3176,6 @@ async function cmdSync(argv, context = {}) {
       }
     }
 
-    // ── OmO (passive ~/.omo/agent/sessions/**/*.jsonl reader) ──
-    // Same session format as oh-my-pi, but a separate install root, cursor
-    // namespace and source label, so the two never shadow each other.
-    let omoResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
-    // Skip OmO when its agent dir resolves to the same path as omp's, so an
-    // explicit TOKENTRACKER_OMO_AGENT_DIR pointing at ~/.omp/agent cannot
-    // double-count the same transcripts under two source labels.
-    const omoCollidesWithOmp = omoAgentDirCollidesWithOmp(process.env);
-    const omoFiles = !sourceAllowed("omo") || omoCollidesWithOmp
-      ? []
-      : mergeBothFileSources({ resolveFiles: resolveOmoSessionFiles, env: process.env });
-    const omoSubagentFiles = !sourceAllowed("omo") || omoCollidesWithOmp
-      ? []
-      : mergeBothFileSources({ resolveFiles: resolveOmoSubagentFiles, env: process.env });
-    if (omoFiles.length > 0 || omoSubagentFiles.length > 0) {
-      if (progress?.enabled) {
-        progress.start(`Parsing OmO ${renderBar(0)} | buckets 0`);
-      }
-      try {
-        omoResult = await parseOmoIncremental({
-          sessionFiles: omoFiles,
-          subagentFiles: omoSubagentFiles,
-          cursors,
-          queuePath,
-          projectQueuePath,
-          env: process.env,
-          onProgress: (p) => {
-            if (!progress?.enabled) return;
-            const pct = p.total > 0 ? p.index / p.total : 1;
-            progress.update(
-              `Parsing OmO ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(p.total)} files | buckets ${formatNumber(p.bucketsQueued)}`,
-            );
-          },
-        });
-      } catch (err) {
-        warnProviderParseFailure("OmO", err, opts);
-      }
-    }
-
     // ── pi (@mariozechner/pi-coding-agent) — passive ~/.pi/agent/sessions/**/*.jsonl reader ──
     // Skip pi parse if its agent dir resolves to the same path as omp's. This
     // prevents double-counting when explicit overrides (TOKENTRACKER_OMP_AGENT_DIR /
@@ -2724,6 +3205,70 @@ async function cmdSync(argv, context = {}) {
         });
       } catch (err) {
         warnProviderParseFailure("pi", err, opts);
+      }
+    }
+
+    // ── free-pi (npx free-pi-cli) — passive ~/.free-pi/agent/sessions/<project>/*.jsonl reader ──
+    // free-pi runs the pi coding agent in its own agent dir, so the sessions are
+    // pi JSONL under a separate root with a separate cursor namespace.
+    let freePiResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0, projectBucketsQueued: 0 };
+    // Skip free-pi when pi/oh-my-pi/OmO resolve to the same agent dir (an explicit
+    // PI_CODING_AGENT_DIR or TOKENTRACKER_*_AGENT_DIR can point them here), so the
+    // same transcripts are never queued twice under two source labels.
+    const freePiFiles = sourceAllowed("free-pi")
+      ? resolveFreePiSessionFiles(process.env, resolveFreePiInstalls(process.env, sourceAllowed))
+      : [];
+    if (freePiFiles.length > 0) {
+      if (progress?.enabled) {
+        progress.start(`Parsing free-pi ${renderBar(0)} | buckets 0`);
+      }
+      try {
+        freePiResult = await parseFreePiIncremental({
+          sessionFiles: freePiFiles,
+          cursors,
+          queuePath,
+          projectQueuePath,
+          env: process.env,
+          onProgress: (p) => {
+            if (!progress?.enabled) return;
+            const pct = p.total > 0 ? p.index / p.total : 1;
+            progress.update(
+              `Parsing free-pi ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(p.total)} files | buckets ${formatNumber(p.bucketsQueued)}`,
+            );
+          },
+        });
+      } catch (err) {
+        warnProviderParseFailure("free-pi", err, opts);
+      }
+    }
+
+    // ── DeepAI Code — passive reader for the pi-style sessions it embeds
+    // (~/.deepai-code/userdata/deepai/pi/*/sessions/**/*.jsonl) ──
+    let deepaiResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0, projectBucketsQueued: 0 };
+    const deepaiFiles = sourceAllowed("deepai")
+      ? mergeBothFileSources({ resolveFiles: resolveDeepaiCodeSessionFiles, env: process.env })
+      : [];
+    if (deepaiFiles.length > 0) {
+      if (progress?.enabled) {
+        progress.start(`Parsing DeepAI Code ${renderBar(0)} | buckets 0`);
+      }
+      try {
+        deepaiResult = await parseDeepaiCodeIncremental({
+          sessionFiles: deepaiFiles,
+          cursors,
+          queuePath,
+          projectQueuePath,
+          env: process.env,
+          onProgress: (p) => {
+            if (!progress?.enabled) return;
+            const pct = p.total > 0 ? p.index / p.total : 1;
+            progress.update(
+              `Parsing DeepAI Code ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(p.total)} files | buckets ${formatNumber(p.bucketsQueued)}`,
+            );
+          },
+        });
+      } catch (err) {
+        warnProviderParseFailure("DeepAI Code", err, opts);
       }
     }
 
@@ -2808,6 +3353,120 @@ async function cmdSync(argv, context = {}) {
         });
       } catch (err) {
         warnProviderParseFailure("Craft", err, opts);
+      }
+    }
+
+    // ── Doubao desktop work-task agent — exact usage + transcript estimate ──
+    // The app keeps no output ledger (see docs/doubao-agent-estimate.md), but
+    // its IndexedDB journals the client-reported context bill for every
+    // model call (exact input), and the agent transcripts let us estimate
+    // output and any conversation the IndexedDB no longer retains.
+    // Opt-in: TOKENTRACKER_DOUBAO_ESTIMATE=1.
+    let doubaoResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+    if (
+      (!isBackgroundLightweightSync || isBackgroundAllLocalSync) &&
+      (isDoubaoEstimateEnabled(process.env) || readLocalModels(trackerDir).doubao) &&
+      sourceAllowed("doubao")
+    ) {
+      const doubaoDiscovery = resolveDoubaoSessionDiscovery(process.env);
+      const doubaoFiles = doubaoDiscovery.files;
+      const doubaoDiscoveryComplete = doubaoDiscovery.errors.length === 0;
+      for (const entry of doubaoDiscovery.errors) {
+        warnProviderParseFailure(
+          "Doubao",
+          new Error(
+            "discovery " +
+              entry.path +
+              (entry.code ? " (" + entry.code + ")" : "") +
+              ": " +
+              entry.message,
+          ),
+          opts,
+        );
+      }
+      const reportDoubaoReadError = (entry) => {
+        if (!entry) return;
+        const where = entry.path ? " " + entry.path : "";
+        const code = entry.code ? " (" + entry.code + ")" : "";
+        warnProviderParseFailure(
+          "Doubao",
+          new Error((entry.scope || "read") + where + code + ": " + entry.message),
+          opts,
+        );
+      };
+      // Exact input figures first: the estimate reader keys off the exact
+      // reader's cursor state (authority decisions, held-back events).
+      if (isDoubaoExactEnabled(process.env)) {
+        if (progress?.enabled) {
+          progress.start(`Parsing Doubao usage ${renderBar(0)} | buckets 0`);
+        }
+        try {
+          const exactResult = await parseDoubaoUsageIncremental({
+            sessionFiles: doubaoFiles,
+            discoveryErrors: doubaoDiscovery.errors,
+            discoveryComplete: doubaoDiscoveryComplete,
+            cursors,
+            queuePath,
+            env: process.env,
+            onError: reportDoubaoReadError,
+            onProgress: (p) => {
+              if (!progress?.enabled) return;
+              const pct = p.total > 0 ? p.index / p.total : 1;
+              progress.update(
+                `Parsing Doubao usage ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(p.total)} stores | buckets ${formatNumber(p.bucketsQueued)}`,
+              );
+            },
+          });
+          doubaoResult = {
+            recordsProcessed: doubaoResult.recordsProcessed + exactResult.recordsProcessed,
+            eventsAggregated: doubaoResult.eventsAggregated + exactResult.eventsAggregated,
+            bucketsQueued: doubaoResult.bucketsQueued + exactResult.bucketsQueued,
+          };
+        } catch (err) {
+          warnProviderParseFailure("Doubao", err, opts);
+        }
+      }
+      if (doubaoFiles.length > 0) {
+        if (progress?.enabled) {
+          progress.start(`Parsing Doubao ${renderBar(0)} | buckets 0`);
+        }
+        try {
+          const estimateResult = await parseDoubaoIncremental({
+            sessionFiles: doubaoFiles,
+            discoveryErrors: doubaoDiscovery.errors,
+            discoveryComplete: doubaoDiscoveryComplete,
+            cursors,
+            queuePath,
+            env: process.env,
+            onError: reportDoubaoReadError,
+            onProgress: (p) => {
+              if (!progress?.enabled) return;
+              const pct = p.total > 0 ? p.index / p.total : 1;
+              progress.update(
+                `Parsing Doubao ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(p.total)} files | buckets ${formatNumber(p.bucketsQueued)}`,
+              );
+            },
+          });
+          doubaoResult = {
+            recordsProcessed: doubaoResult.recordsProcessed + estimateResult.recordsProcessed,
+            eventsAggregated: doubaoResult.eventsAggregated + estimateResult.eventsAggregated,
+            bucketsQueued: doubaoResult.bucketsQueued + estimateResult.bucketsQueued,
+          };
+          // The transcript pass may just have established exact ownership.
+          // Release those held input counts in this refresh, as Sessions does.
+          if (isDoubaoExactEnabled(process.env) && cursors.doubaoUsage?.pendingOrder?.length) {
+            const released = await parseDoubaoUsageIncremental({
+              sessionFiles: doubaoFiles, discoveryErrors: doubaoDiscovery.errors,
+              discoveryComplete: doubaoDiscoveryComplete, cursors, queuePath, env: process.env,
+              onError: reportDoubaoReadError,
+            });
+            for (const field of ["recordsProcessed", "eventsAggregated", "bucketsQueued"]) {
+              doubaoResult[field] += released[field];
+            }
+          }
+        } catch (err) {
+          warnProviderParseFailure("Doubao", err, opts);
+        }
       }
     }
 
@@ -2923,6 +3582,9 @@ async function cmdSync(argv, context = {}) {
         });
       } catch (err) {
         warnProviderParseFailure("Grok Build", err, opts);
+      }
+      if (grokScanResult.historicalRebuildDeferred) {
+        warnProviderParseFailure("Grok Build", "Historical rebuild is pending because some previously counted logs are unavailable. New usage can still sync.", opts);
       }
       grokResult = {
         recordsProcessed: grokResult.recordsProcessed + grokScanResult.recordsProcessed,
@@ -3283,15 +3945,20 @@ async function cmdSync(argv, context = {}) {
       ompResult.recordsProcessed +
       omoResult.recordsProcessed +
       piResult.recordsProcessed +
+      freePiResult.recordsProcessed +
       primeAgentResult.recordsProcessed +
+      deepaiResult.recordsProcessed +
       minimaxCodeResult.recordsProcessed +
       craftResult.recordsProcessed +
+      doubaoResult.recordsProcessed +
       reasonixResult.recordsProcessed +
       museResult.recordsProcessed +
       grokResult.recordsProcessed +
       copilotResult.recordsProcessed +
       lmstudioResult.recordsProcessed +
       unslothResult.recordsProcessed +
+      ollamaResult.recordsProcessed +
+      mlxResult.recordsProcessed +
       opensquillaResult.recordsProcessed +
       anythingllmResult.recordsProcessed +
       devinResult.recordsProcessed +
@@ -3331,15 +3998,20 @@ async function cmdSync(argv, context = {}) {
       ompResult.bucketsQueued +
       omoResult.bucketsQueued +
       piResult.bucketsQueued +
+      freePiResult.bucketsQueued +
       primeAgentResult.bucketsQueued +
+      deepaiResult.bucketsQueued +
       minimaxCodeResult.bucketsQueued +
       craftResult.bucketsQueued +
+      doubaoResult.bucketsQueued +
       reasonixResult.bucketsQueued +
       museResult.bucketsQueued +
       grokResult.bucketsQueued +
       copilotResult.bucketsQueued +
       lmstudioResult.bucketsQueued +
       unslothResult.bucketsQueued +
+      ollamaResult.bucketsQueued +
+      mlxResult.bucketsQueued +
       opensquillaResult.bucketsQueued +
       anythingllmResult.bucketsQueued +
       devinResult.bucketsQueued +
@@ -3368,10 +4040,14 @@ async function cmdSync(argv, context = {}) {
       !workbuddyAiResult.projectCursorUpdated &&
       !(grokResult.projectBucketsQueued > 0) &&
       !(commandCodeResult.projectBucketsQueued > 0) &&
+      !(deepaiResult.projectBucketsQueued > 0) &&
+      !(freePiResult.projectBucketsQueued > 0) &&
       !commandCodeResult.schemaMigrated &&
       !codexColdAuditDue &&
       !codexFallbackRetryRan &&
+      !archiveInventoryCacheDirty &&
       !grokHookSignalConsumed &&
+      !cursorApiCheckpointAdvanced &&
       !cursors.migrations?.[KIMI_MODEL_REPAIR_KEY]?.pendingCompaction &&
       !opts.repairGrok;
 
@@ -3381,18 +4057,8 @@ async function cmdSync(argv, context = {}) {
       syncDiagnostics.cursor_path = cursorStore.currentCorePath;
     }
     if (!skipNoOpCursorCommit) {
-      cursors.updatedAt = new Date().toISOString();
-      await cursorStore.commit(cursors);
-      if (codexAuditRecorded) {
-        await cursorStore.clearDeferredCodexAuditSyncs();
-      }
-      if (syncDiagnostics) {
-        const cursorStat = await fs.stat(cursorStore.currentCorePath);
-        syncDiagnostics.cursor_commits += 1;
-        syncDiagnostics.cursor_bytes += cursorStat.size;
-        syncDiagnostics.cursor_path = cursorStore.currentCorePath;
-      }
-    } else if (codexAuditRecorded) {
+      await checkpointCursors();
+    } else if (codexAuditPending) {
       await cursorStore.writeDeferredCodexAuditSyncs(
         deferredCodexAuditSyncs + 1,
       );
@@ -6688,8 +7354,7 @@ async function collectClaudeMessageHashes(filePaths) {
       } catch (_e) {
         continue;
       }
-      const hash = claudeMessageDedupKey(obj);
-      if (hash) hashes.add(hash);
+      rememberClaudeMessage(hashes, claudeMessageDedupKeys(obj));
     }
     rl.close();
     stream.close?.();

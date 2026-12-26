@@ -9,8 +9,11 @@ import koCore from "../content/i18n/ko/core.json";
 import koDashboard from "../content/i18n/ko/dashboard.json";
 import deCore from "../content/i18n/de/core.json";
 import deDashboard from "../content/i18n/de/dashboard.json";
+import frCore from "../content/i18n/fr/core.json";
+import frDashboard from "../content/i18n/fr/dashboard.json";
 import {
   DE_LOCALE,
+  FR_LOCALE,
   getInitialLocalePreference,
   normalizeResolvedLocale,
   resolvePreferredLocale,
@@ -40,6 +43,10 @@ const LOCALE_REGISTRIES: Record<string, TranslationRegistry> = {
   [DE_LOCALE]: {
     ...deCore,
     ...deDashboard,
+  },
+  [FR_LOCALE]: {
+    ...frCore,
+    ...frDashboard,
   },
 };
 

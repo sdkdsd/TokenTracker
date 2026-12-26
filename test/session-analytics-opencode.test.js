@@ -280,3 +280,22 @@ sqliteTest("OpenCode speed uses completed API timestamps and disjoint generated 
   assert.equal(speed.tokens_per_second, 50);
   assert.equal(speed.coverage, 1 / 3);
 });
+
+sqliteTest("OpenCode extra roots share one DB message even after a session id remap", async (t) => {
+  const native = fixture(t);
+  const other = fixture(t);
+  session(native, "ses_orig");
+  message(native, { sessionId: "ses_orig", id: "copied", tokens: { input: 45, output: 50 } });
+  session(other, "ses_new");
+  message(other, { sessionId: "ses_new", id: "copied", end: T0 + 20000, tokens: { input: 5, output: 500 } });
+  message(other, { sessionId: "ses_new", id: "extra", start: T0 + 30000, tokens: { input: 10, output: 250 } });
+  native.db.close();
+  other.db.close();
+  const roots = [path.dirname(other.dbPath), path.dirname(native.dbPath)].join(path.delimiter);
+  const discovery = await discoverSessionFiles(native.home, { TOKENTRACKER_OPENCODE_HOMES: roots });
+  assert.deepEqual(discovery.opencode, [native.dbPath, other.dbPath]);
+  const rows = await scanOpencodeSessions(discovery.opencode);
+  assert.equal(rows.reduce((sum, row) => sum + row.total_tokens, 0), 765);
+  assert.equal(rows.find(row => row.session_id === "ses_new").model_calls, 2);
+  assert.ok(!JSON.stringify(rows).includes(SECRET));
+});

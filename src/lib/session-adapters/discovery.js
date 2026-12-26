@@ -11,7 +11,8 @@ const { readCursorStateSummary } = require("../cursor-store");
 const wsl = require("../wsl-probe");
 const { discoverDshSessionFiles } = require("../dsh-session");
 const { discoverAntigravitySessionFiles } = require("../antigravity-session");
-const { appendUniqueDirs, dedupeDirsByRealpath, expandHome, scanRootDirState } = require("../scan-roots");
+const { resolveOpencodeNativeRoots } = require("../opencode-discovery");
+const { resolveScanRoots, loadProfileNames, appendUniqueDirs, dedupeDirsByRealpath, expandHome, scanRootDirState } = require("../scan-roots");
 
 // Multi-root discovery: on Windows a native install and a WSL one both count.
 // `sync` already walks both Claude homes (src/commands/sync.js), so without this
@@ -260,8 +261,27 @@ async function claude(context) {
   const roots = configuredRoots(context, "claude");
   const dirs = dedupeDirsByRealpath(roots.map((r) => path.join(r, "projects")));
   const groups = [];
+  const { home, env } = context;
+  const trackerDir = path.join(home, ".tokentracker", "tracker");
+  let profiles = new Map();
+  if (context.profileSources) {
+    let config = null;
+    try { config = JSON.parse(await fs.promises.readFile(path.join(trackerDir, "config.json"), "utf8")); }
+    catch { /* No profile configuration. */ }
+    if (config?.splitScanRoots) {
+      const scan = resolveScanRoots({
+        home, env, config: { ...config, scanRoots: context.scanRoots },
+        base: { claude: [path.join(home, ".claude")] },
+        profileNames: await loadProfileNames(trackerDir),
+      });
+      profiles = new Map(scan.claude.filter((entry) => entry.profile && entry.exists)
+        .map((entry) => [path.join(entry.path, "projects"), entry.source]));
+    }
+  }
   for (const dir of dirs) {
-    groups.push(await walk(dir, (name) => name.endsWith(".jsonl"), context.incomplete));
+    const files = await walk(dir, (name) => name.endsWith(".jsonl"), context.incomplete);
+    if (profiles.has(dir)) for (const file of files) context.profileSources.set(file, profiles.get(dir));
+    groups.push(files);
   }
   return groupClaudeFilesAcrossRoots(groups).filter((files) => !files.some((file) =>
     file.split(path.sep).some((s) => s.endsWith("--claude-mem-observer-sessions"))));
@@ -315,11 +335,15 @@ async function zcode(context) {
 function opencode(context) {
   const { home, env, deps } = context;
   const existsSync = checkPath(context);
-  const nativeValue = env.OPENCODE_HOME || path.join(env.XDG_DATA_HOME || path.join(home, ".local", "share"), "opencode");
+  const platform = deps.platform || process.platform;
+  const { primary: nativeValue, extra } = resolveOpencodeNativeRoots({
+    home, env, platform, allowHomeFallback: false,
+  });
   const installs = resolveInstallPaths({ nativeValue, wslValue: wslDir(context, ".local/share/opencode") },
-    env, { platform: deps.platform || process.platform, existsSync });
-  return [...new Set(Object.values(installs).filter(Boolean).map((dir) => path.join(dir, "opencode.db"))
-    .filter(existsSync))];
+    env, { platform, existsSync });
+  const dirs = [installs.native, ...(platform !== "win32" || wsl.shouldProbeNative(env) ? extra : []), installs.wsl];
+  const databases = dirs.filter(Boolean).map((dir) => path.join(dir, "opencode.db")).filter(existsSync);
+  return dedupeDirsByRealpath(databases);
 }
 
 function dsh({ home, env, deps, incomplete }) {

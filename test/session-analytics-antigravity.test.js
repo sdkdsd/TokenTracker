@@ -28,7 +28,6 @@ const {
 const {
   antigravitySessionDependencies,
   discoverAntigravitySessionFiles,
-  resetAntigravitySummaryCacheForTests,
 } = require("../src/lib/antigravity-session");
 const { parseAntigravityIncremental } = require("../src/lib/rollout");
 
@@ -39,7 +38,6 @@ const SECRET = "SECRET-PROMPT-AND-TOOL-BODY-MUST-NEVER-PERSIST";
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tt-ag-sessions-"));
   t.after(() => {
-    resetAntigravitySummaryCacheForTests();
     fs.rmSync(home, { recursive: true, force: true });
   });
   return home;
@@ -69,7 +67,7 @@ function buildGenProto({
   model,
   contextTokens,
   lastStepIndex,
-  systemTokens,
+  modelEnum,
   uncachedInput,
   cachedInput,
   outputTokens,
@@ -82,7 +80,7 @@ function buildGenProto({
     parts.push(encodeLd(9, encodeLd(10, encodeVi(1, contextTokens))));
   }
   if (
-    Number.isFinite(systemTokens) ||
+    Number.isFinite(modelEnum) ||
     Number.isFinite(uncachedInput) ||
     Number.isFinite(cachedInput) ||
     Number.isFinite(outputTokens) ||
@@ -90,12 +88,12 @@ function buildGenProto({
     Number.isFinite(reasoningOutput)
   ) {
     const f4 = [];
-    if (Number.isFinite(systemTokens)) f4.push(encodeVi(1, systemTokens));
+    if (Number.isFinite(modelEnum)) f4.push(encodeVi(1, modelEnum));
     if (Number.isFinite(uncachedInput)) f4.push(encodeVi(2, uncachedInput));
     if (Number.isFinite(outputTokens)) f4.push(encodeVi(3, outputTokens));
     if (Number.isFinite(cachedInput)) f4.push(encodeVi(5, cachedInput));
-    if (Number.isFinite(textOutput)) f4.push(encodeVi(9, textOutput));
-    if (Number.isFinite(reasoningOutput)) f4.push(encodeVi(10, reasoningOutput));
+    if (Number.isFinite(textOutput)) f4.push(encodeVi(10, textOutput));
+    if (Number.isFinite(reasoningOutput)) f4.push(encodeVi(9, reasoningOutput));
     parts.push(encodeLd(4, Buffer.concat(f4)));
   }
   if (lastStepIndex != null) {
@@ -190,7 +188,7 @@ sqliteTest("antigravity SQLite sessions match hourly rollout tokens, track model
       model: "gemini-3.8-flash",
       contextTokens: 12_000,
       lastStepIndex: 0,
-      systemTokens: 1000,
+      modelEnum: 1000,
       uncachedInput: 500,
       cachedInput: 3000,
       outputTokens: 250,
@@ -201,7 +199,7 @@ sqliteTest("antigravity SQLite sessions match hourly rollout tokens, track model
       model: "claude-opus-4-6-thinking",
       contextTokens: 22_500,
       lastStepIndex: 2,
-      systemTokens: 0,
+      modelEnum: 0,
       uncachedInput: 800,
       cachedInput: 9000,
       outputTokens: 120,
@@ -216,7 +214,7 @@ sqliteTest("antigravity SQLite sessions match hourly rollout tokens, track model
   assert.ok(speed.rows.every((r) => r.kind === "unknown" && r.tokens_per_second === null));
   assert.equal(row.source, "antigravity");
   assert.equal(row.session_id, convId);
-  assert.equal(row.project_key, "unknown");
+  assert.equal(row.project_key, "antigravity");
   assert.equal(row.model, "mixed");
   assert.equal(row.usage_precision, "reported");
   assert.equal(row.turns, 2);
@@ -230,12 +228,12 @@ sqliteTest("antigravity SQLite sessions match hourly rollout tokens, track model
   assert.equal(resumeCommandFor("antigravity", convId), null);
 
   assert.deepEqual(row.tokens, {
-    input_tokens: 2300,
+    input_tokens: 1300,
     cached_input_tokens: 12000,
     cache_creation_input_tokens: 0,
     output_tokens: 230,
     reasoning_output_tokens: 140,
-    total_tokens: 14670,
+    total_tokens: 13670,
   });
   assert.equal(row.usage_buckets.length, 2);
   assert.equal(row.model_usage[0].model, "claude-opus-4-6");
@@ -297,9 +295,9 @@ test("antigravity inline transcript tokens treat input_tokens as uncached withou
     input_tokens: 22351,
     cached_input_tokens: 18357,
     cache_creation_input_tokens: 100,
-    output_tokens: 500,
+    output_tokens: 450,
     reasoning_output_tokens: 50,
-    total_tokens: 41358,
+    total_tokens: 41308,
   });
 });
 
@@ -324,7 +322,7 @@ test("antigravity estimation fallback uses settings.json and USER_SETTINGS_CHANG
   ]);
 
   const row = await scanAntigravitySession(transcriptPath);
-  assert.equal(row.usage_precision, null);
+  assert.equal(row.usage_precision, "estimated");
   assert.equal(row.model, "mixed");
   assert.equal(row.turns, 1);
   assert.equal(row.model_calls, 2);
@@ -420,14 +418,14 @@ sqliteTest("conversation_summaries enriches titles, decodes workspace URIs, link
   assert.equal(childRow.project_key, "sth");
   assert.equal(childRow.edit_turns, 1);
 
-  // Regression guard: workspace-less sessions must be "unknown", never "logs".
-  assert.equal(noWsRow.project_key, "unknown");
+  // Without a workspace, use the variant label, never the internal "logs" directory.
+  assert.equal(noWsRow.project_key, "antigravity");
   assert.equal(noWsRow.project_ref, null);
 
-  // Privacy contract: secrets and local-only identity fields never leak to cloud/CSV.
+  // Privacy contract: local-only identity fields never leak to summaries or CSV.
   const summary = summarizeSessions(built);
   assert.equal(summary.subagents.length, 1);
-  assert.equal(summary.subagents[0].name, "research");
+  assert.equal(summary.subagents[0].name, "subagent");
   assert.equal(summary.subagents[0].attribution, "observed-child-session");
   assert.equal(summary.subagents[0].total_tokens, 500);
 
@@ -488,14 +486,15 @@ sqliteTest("antigravity cache ignores -shm reads, invalidates per conversation o
     { conversation_id: convB, title: "Title B Updated" },
   ]);
   fs.utimesSync(summariesDb, later, later);
-  resetAntigravitySummaryCacheForTests();
 
   const keyAAfter = analyticsEntryStatKey("antigravity", fileA);
   const keyBAfter = analyticsEntryStatKey("antigravity", fileB);
   assert.equal(keyAAfter, keyABefore);
-  assert.notEqual(keyBAfter, keyBBefore);
+  // Titles now invalidate only shared metadata, never the source transcript.
+  assert.equal(keyBAfter, keyBBefore);
 
   const updated = await buildSessionAnalytics({ home, recheck: true });
+  assert.equal(updated.find((r) => r.session_id === convA).title, "Title A");
   assert.equal(updated.find((r) => r.session_id === convB).title, "Title B Updated");
 
   // Replacing convA's SQLite DB with unreadable corrupt bytes must fail closed:

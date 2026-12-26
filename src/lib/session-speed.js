@@ -51,11 +51,19 @@ function summarizeGenerationSpeed(sessions, options = {}) {
   const { from = "", to = "", source, model, usageRows = [], excludedSources = [] } = options;
   const excluded = new Set(excludedSources || []);
   const day = dayResolver(options);
+  const profile = options.profile?.trim().toLowerCase();
+  const inWindow = (value) => {
+    if (!options.inWindow) return true;
+    const ms = typeof value === "number" ? value : Date.parse(value);
+    if (!Number.isFinite(ms)) return false;
+    // Scope completed samples to the same UTC half-hour as the usage ledger.
+    return options.inWindow({ hour_start: new Date(Math.floor(ms / 1800000) * 1800000).toISOString() });
+  };
   const wanted = (src, name) => (!source || source === "all" || source === src) &&
-    (!model || model === "all" || model === name) && !excluded.has(src);
+    (!model || model === "all" || model === name) && !excluded.has(src) && (!profile || src === profile);
   const matches = (timestamp) => {
     const date = day(timestamp);
-    return date && (!from || date >= from) && (!to || date <= to);
+    return date && inWindow(timestamp) && (!from || date >= from) && (!to || date <= to);
   };
 
   const groups = new Map();
@@ -76,16 +84,16 @@ function summarizeGenerationSpeed(sessions, options = {}) {
 
   let undated = 0;
   for (const row of sessions || []) {
-    const src = row.source;
+    const rowSource = row.profile_source || row.source;
     const dated = new Map();
     for (const bucket of row.usage_buckets || []) {
       const name = bucket.model || row.model || "unknown";
-      if (!wanted(src, name)) continue;
+      const src = bucket.profile_source || rowSource;
       const n = positive(bucket.usage_events);
       const bucketDay = day(bucket.timestamp);
       if (!bucketDay) continue;
       dated.set(name, (dated.get(name) || 0) + n);
-      if ((from && bucketDay < from) || (to && bucketDay > to)) continue;
+      if (!wanted(src, name) || !inWindow(bucket.timestamp) || (from && bucketDay < from) || (to && bucketDay > to)) continue;
       const group = get(src, name);
       group.requests += n;
       group.output += output(src, bucket);
@@ -98,10 +106,11 @@ function summarizeGenerationSpeed(sessions, options = {}) {
     // day. Report them separately, and include them as unknown in All time.
     for (const usage of row.model_usage || []) {
       const name = usage.model || "unknown";
+      const src = rowSource;
       if (!wanted(src, name)) continue;
       const missing = Math.max(0, positive(usage.usage_events) - (dated.get(name) || 0));
       undated += missing;
-      if (missing && !from && !to) {
+      if (missing && !from && !to && !options.inWindow) {
         const group = get(src, name);
         group.requests += missing;
         group.output += Math.max(0, output(src, usage) - (row.usage_buckets || [])

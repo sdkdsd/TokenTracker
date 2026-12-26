@@ -27,7 +27,8 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { claudeMessageDedupKey, normalizeClaudeUsage, readZcodeDbMessages, coerceEpochMs, normalizeOpencodeModelFields, normalizeOpencodeTokens, deriveOpencodeMessageFingerprint } = require("./rollout");
+const { dedupeOpencodeDbMessagesAcrossRoots } = require("./opencode-discovery");
+const { claudeMessageDedupKeys, claudeMessageAlreadySeen, rememberClaudeMessage, claudeMessageDedupKey, normalizeClaudeUsage, readZcodeDbMessages, coerceEpochMs, normalizeOpencodeModelFields, normalizeOpencodeTokens, deriveOpencodeMessageFingerprint } = require("./rollout");
 const { parseCodexRolloutFile } = require("./codex-rollout-parser");
 const { computeRowCost, getModelPricingInfo, getPricingRevision } = require("./pricing");
 const { normalizePerformance, mergePerformance, attachBucketPerformance, createRequestTimingAccumulator, createClaudePerformanceCollector, createCodexPerformanceCollector, createZcodePerformanceCollector } = require("./session-performance");
@@ -40,8 +41,9 @@ const { providerRoots, dedupeClaudeFilesAcrossRoots } = discovery;
 const { createSessionIndex, statKey: sessionFileStatKey, entryStatKey, SNAPSHOT } = require("./session-index");
 const { readDshSessions } = require("./dsh-session");
 const {
-  antigravityEntryStatKey,
-  readAntigravitySession,
+  antigravityDependencyKey, antigravityDirectoryKey,
+  antigravitySessionIdentityKey, antigravityPerSessionDependencies,
+  antigravityMetadataDependencies, loadAntigravityMetadata,
   readAntigravitySessions,
 } = require("./antigravity-session");
 const { loadScanRootsConfig, normalizeScanRootsConfig } = require("./scan-roots");
@@ -536,7 +538,7 @@ function attributeBackend(usage, destinations) {
   };
 }
 
-async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = {}) {
+async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {}, profileSources = new Map(), contentHasher = null } = {}) {
   // Native and WSL mounts can disappear independently after discovery. Keep
   // the surviving mirror instead of dropping the whole logical session.
   const filePaths = readableSessionPaths(filePath);
@@ -561,6 +563,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
   let cwd = null;
   let model = "unknown";
   let aiTitle = null;
+  let customTitle = null;
   let turns = 0;
   let editTurns = 0;
   let retryTurns = 0;
@@ -585,13 +588,15 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
   // the metadata-only persistence contract.
   const priorRecordHashes = new Set();
   let scannedFiles = 0;
+  let skippedFiles = 0;
   let invalidLines = 0;
   let validLines = 0;
   for (const currentFilePath of filePaths) {
     const currentRecordHashes = new Set();
+    const profile = profileSources.get(currentFilePath);
     try {
       const backend = trackerDir ? createBackendResolver(currentFilePath, trackerDir, { legacyOffset: legacyOffsets[currentFilePath] || 0 }) : null;
-      for await (const { line, start, end } of claudeLines(currentFilePath)) {
+      for await (const { line, start, end } of claudeLines(currentFilePath, 0, undefined, contentHasher)) {
         if (filePaths.length > 1) {
           const recordHash = crypto.createHash("sha256").update(line).digest("base64url");
           if (priorRecordHashes.has(recordHash)) continue;
@@ -600,10 +605,15 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
         let obj;
         try { obj = JSON.parse(line); } catch { if (line.trim()) invalidLines++; continue; }
         validLines++;
+        const dedupKeys = claudeMessageDedupKeys(obj);
         const timingKey = claudeMessageDedupKey(obj);
-        const countedUsage = obj.type === "assistant" && obj.message && (!timingKey || !seenMessages.has(timingKey))
-          ? normalizeClaudeUsage(obj.message.usage) : null;
-        performanceCollector.consume(obj, timingKey, countedUsage, normalizeSessionModel(obj.message?.model) || model);
+        const usagePreview = obj.type === "assistant" && obj.message
+          ? normalizeClaudeUsage(obj.message.usage)
+          : null;
+        const countedUsage = usagePreview && usagePreview.total_tokens > 0 && !claudeMessageAlreadySeen(seenMessages, dedupKeys)
+          ? usagePreview
+          : null;
+        performanceCollector.consume(obj, timingKey, countedUsage, normalizeSessionModel(obj.message?.model) || model, profile);
         updateBounds(bounds, obj.timestamp || obj.message?.timestamp);
         if (typeof obj.sessionId === "string" && obj.sessionId) {
           rawSessionId = obj.sessionId;
@@ -617,6 +627,12 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
           if (cleaned) aiTitle = cleaned;
           continue;
         }
+        // Manual Claude `/rename` writes a `custom-title` record; prefer the latest over ai-title.
+        if (obj.type === "custom-title" && typeof obj.customTitle === "string") {
+          const cleaned = cleanSessionTitle(obj.customTitle);
+          if (cleaned) customTitle = cleaned;
+          continue;
+        }
         if (obj.type === "user") {
           const prompt = extractClaudePrompt(obj);
           if (!prompt) continue;
@@ -628,9 +644,11 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
           continue;
         }
         if (obj.type !== "assistant" || !obj.message) continue;
-        const dedupKey = claudeMessageDedupKey(obj);
-        if (dedupKey && seenMessages.has(dedupKey)) continue;
-        if (dedupKey) seenMessages.add(dedupKey);
+        if (claudeMessageAlreadySeen(seenMessages, dedupKeys)) continue;
+        const usage = usagePreview || normalizeClaudeUsage(obj.message.usage);
+        // Only claim the dedup key once a record carries usage. A zero-usage
+        // sdk-cli/cli copy of the same message.id must not hide the billable one.
+        if (usage.total_tokens > 0) rememberClaudeMessage(seenMessages, dedupKeys);
         // Claude writes internal summary/observer messages with model
         // "<synthetic>". They are not a billable model and can appear after the
         // real assistant messages in the same session. Keep the latest real
@@ -638,7 +656,6 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
         const candidateModel = normalizeSessionModel(obj.message.model);
         if (candidateModel) model = candidateModel;
         currentTurnModel = model;
-        const usage = countedUsage || normalizeClaudeUsage(obj.message.usage);
         addTotals(tokens, usage);
         if (usage.total_tokens > 0) {
           const modelUsage = modelUsageByModel.get(model) || { model, ...emptyTotals(), usage_events: 0 };
@@ -649,8 +666,8 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
           const usageMs = Date.parse(obj.timestamp || obj.message.timestamp || "");
           if (Number.isFinite(usageMs)) {
             const timestamp = new Date(Math.floor(usageMs / 60_000) * 60_000).toISOString();
-            const bucketKey = `${timestamp}\u0000${model}`;
-            const bucket = usageBuckets.get(bucketKey) || { timestamp, model: model || "unknown", ...emptyTotals(), usage_events: 0 };
+            const bucketKey = `${timestamp}\u0000${model}\u0000${profile || ""}`;
+            const bucket = usageBuckets.get(bucketKey) || { timestamp, ...(profile ? { profile_source: profile } : {}), model: model || "unknown", ...emptyTotals(), usage_events: 0 };
             addTotals(bucket, usage);
             mergeUsageMetadata(bucket, usage);
             bucket.usage_events = finite(bucket.usage_events) + 1;
@@ -677,6 +694,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
       scannedFiles += 1;
     } catch (error) {
       if (!isRecoverableSessionReadError(error)) throw error;
+      skippedFiles++;
     } finally {
       for (const recordHash of currentRecordHashes) priorRecordHashes.add(recordHash);
     }
@@ -684,7 +702,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
   if (!scannedFiles || (!validLines && invalidLines)) throw new Error("Unreadable Claude session");
   closeTurn();
   const performance = performanceCollector.finish();
-  return finalizeRecord({
+  return defineSkippedFileCount(finalizeRecord({
     version: SIDECAR_VERSION,
     session_hash: sessionHash("claude", rawSessionId),
     session_id: observedSessionId || null,
@@ -692,7 +710,8 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
     // authored metadata, never the raw prompt body. Local-only: stripped in
     // summarizeSessions before any CSV export. Null when Claude never
     // wrote one — the UI then falls back to the project name.
-    title: aiTitle,
+    title: customTitle || aiTitle,
+    profile_source: profileSources.get(primaryFilePath) || "claude",
     source: "claude",
     ...sessionStorageUsage(filePaths),
     project_key: projectKey(cwd, primaryFilePath),
@@ -713,7 +732,7 @@ async function scanClaudeSession(filePath, { trackerDir, legacyOffsets = {} } = 
     subagent_types: Object.fromEntries([...subagentTypes.entries()].sort()),
     tokens,
     provenance: { source: "local-session-log", confidence: "observed", retry_confidence: "inferred", content_retained: false },
-  });
+  }), skippedFiles);
 }
 
 function createCodexDeliverySignalCollector() {
@@ -803,13 +822,16 @@ function createCodexDeliverySignalCollector() {
   return { consume, finish };
 }
 
-async function scanCodexSession(filePath) {
+async function scanCodexSession(filePath, { contentHasher = null } = {}) {
   const filePaths = readableSessionPaths(filePath);
   const primaryFilePath = filePaths[0] || String(filePath || "");
   const signalCollector = createCodexDeliverySignalCollector();
   const performanceCollector = createCodexPerformanceCollector();
   const usageBuckets = new Map();
+  let skippedFiles = 0;
   const parsed = await parseCodexRolloutFile(filePaths, {
+    onSkippedFile() { skippedFiles++; },
+    sessionHasher: contentHasher,
     seenTokenEvents: new Set(),
     collectBreakdowns: false,
     collectModelUsage: true,
@@ -867,7 +889,7 @@ async function scanCodexSession(filePath) {
   const title = parsed.sessionId
     ? filePaths.map(loadCodexTitleIndex).map((index) => index.get(parsed.sessionId)).find(Boolean) || null
     : null;
-  return finalizeRecord({
+  return defineSkippedFileCount(finalizeRecord({
     version: SIDECAR_VERSION,
     session_hash: sessionHash("codex", parsed.sessionId || primaryFilePath),
     session_id: filePaths.includes(parsed.sessionId) ? null : parsed.sessionId || null,
@@ -901,7 +923,7 @@ async function scanCodexSession(filePath) {
     subagent_types: signals.subagentTypes,
     tokens: parsed.totals || emptyTotals(),
     provenance: { source: "local-session-log", confidence: "observed", retry_confidence: "inferred", content_retained: false },
-  });
+  }), skippedFiles);
 }
 
 // Project and title metadata stay local. SQL projects only numeric usage and
@@ -938,30 +960,43 @@ async function readOpencodeSessionInputs(dbPath) {
   return { sessionRows, messages };
 }
 
+// A base SQLite file without its readable WAL may be a valid but much
+// older version. Reject partial snapshots instead of publishing stale totals.
+function sessionDatabasePath(dbPath, snapshots) {
+  if (!wsl.isUncPath(dbPath)) return dbPath;
+  let snapshot;
+  try { snapshot = wsl.snapshotSqliteDb(dbPath); }
+  catch { return dbPath; } // The share may support direct SQLite reads.
+  snapshots.push(snapshot);
+  if (snapshot.walCopyFailed) throw new Error("Incomplete session database WAL snapshot");
+  return snapshot.path;
+}
+
 async function scanOpencodeSessions(dbPaths) {
   const paths = [...new Set((Array.isArray(dbPaths) ? dbPaths : [dbPaths]).filter(Boolean))];
   const snapshots = [];
   const inputs = [];
   try {
     for (const dbPath of paths) {
-      let effectivePath = dbPath;
-      if (wsl.isUncPath(dbPath)) {
-        try {
-          const snapshot = wsl.snapshotSqliteDb(dbPath);
-          snapshots.push(snapshot);
-          effectivePath = snapshot.path;
-        } catch { /* Direct read determines whether this mount supports SQLite. */ }
-      }
-      inputs.push(await readOpencodeSessionInputs(effectivePath));
+      inputs.push(await readOpencodeSessionInputs(sessionDatabasePath(dbPath, snapshots)));
     }
     const sessionRows = new Map();
     const messages = new Map();
-    for (const input of inputs) {
+    // Reuse accounting's cross-database replay policy, including mirrored
+    // messages with a remapped session id. Keep v1/v2 dedup for a single DB.
+    const reads = dedupeOpencodeDbMessagesAcrossRoots(inputs.map((input) => ({
+      sessionRows: input.sessionRows,
+      dbRead: { messages: input.messages.map((row) => ({
+        row, id: row.id, sessionID: row.session_id, timeUpdated: row.time_updated,
+        data: row.metadata ? JSON.parse(row.metadata) : {},
+      })) },
+    })));
+    for (const input of reads) {
       for (const row of input.sessionRows) if (!sessionRows.has(row.id)) sessionRows.set(row.id, row);
-      for (const row of input.messages) {
+      for (const { row, data } of input.dbRead.messages) {
         const key = `${row.session_id}\0${row.id}`;
         const previous = messages.get(key);
-        if (!previous || Number(row.time_updated) >= Number(previous.time_updated)) messages.set(key, row);
+        if (!previous || Number(row.time_updated) >= Number(previous.time_updated)) messages.set(key, { ...row, data });
       }
     }
     const groups = new Map();
@@ -986,7 +1021,7 @@ async function scanOpencodeSessions(dbPaths) {
     const sortedMessages = [...messages.values()]
       .sort((a, b) => Number(a.time_created) - Number(b.time_created))
       .map((row) => {
-        const data = row.metadata ? JSON.parse(row.metadata) : {};
+        const data = row.data;
         const delta = normalizeOpencodeTokens(data.tokens);
         const fingerprint = delta && deriveOpencodeMessageFingerprint({ msg: data, totals: delta, source: "opencode" });
         return { row, data, delta, fingerprint };
@@ -1094,18 +1129,24 @@ async function scanOpencodeSessions(dbPaths) {
 // session browser and the usage card can never drift apart. The per-request
 // signal columns live only in model_usage, so they are read separately and
 // feed performance/counter estimates only, never token totals.
-function zcodeTableColumns(dbPath, table) {
-  // throwOnReadFailure: a missing table answers pragma_table_info with an
-  // empty row set (no error), so the only way to land in the reader's failure
-  // path is a genuinely unreadable db — which must propagate, never read as
-  // "no table" (see the throw in scanZcodeSessions below).
-  const rows = readSqliteJsonRows(dbPath, `SELECT name FROM pragma_table_info('${table}')`, {
+function zcodeTableColumnsMap(dbPath, tables) {
+  const sql = tables
+    .map((table) => `SELECT '${table}' AS table_name, name FROM pragma_table_info('${table}')`)
+    .join(" UNION ALL ");
+  const rows = readSqliteJsonRows(dbPath, sql, {
     label: "ZCode",
     timeout: 10_000,
     maxBuffer: 1024 * 1024,
+    readOnly: true,
     throwOnReadFailure: true,
   });
-  return new Set((Array.isArray(rows) ? rows : []).map((row) => String(row?.name || "")));
+  const map = new Map(tables.map((table) => [table, new Set()]));
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const table = String(row?.table_name || "");
+    const set = map.get(table);
+    if (set) set.add(String(row?.name || ""));
+  }
+  return map;
 }
 
 // Messages from readZcodeDbMessages already carry disjoint opencode-shaped
@@ -1151,15 +1192,7 @@ async function scanZcodeSessions(dbPaths) {
   const inputs = [];
   try {
     for (const dbPath of paths) {
-      let effectiveDbPath = dbPath;
-      if (wsl.isUncPath(dbPath)) {
-        try {
-          const snapshot = wsl.snapshotSqliteDb(dbPath);
-          snapshots.push(snapshot);
-          effectiveDbPath = snapshot.path;
-        } catch (_error) { /* Direct read decides whether this UNC server supports SQLite. */ }
-      }
-      inputs.push(readZcodeSessionInputs(effectiveDbPath));
+      inputs.push(readZcodeSessionInputs(sessionDatabasePath(dbPath, snapshots)));
     }
     return buildZcodeSessionRecords(inputs, paths[0]);
   } finally {
@@ -1170,7 +1203,8 @@ async function scanZcodeSessions(dbPaths) {
 /** Read metadata and numeric events from one database; real read failures propagate. */
 function readZcodeSessionInputs(dbPath) {
   const options = { label: "ZCode", timeout: 30_000, maxBuffer: 50 * 1024 * 1024, readOnly: true, throwOnReadFailure: true };
-  const sessionColumns = zcodeTableColumns(dbPath, "session");
+  const columnsByTable = zcodeTableColumnsMap(dbPath, ["session", "model_usage", "turn_usage", "tool_usage"]);
+  const sessionColumns = columnsByTable.get("session");
   if (!sessionColumns.has("id")) return { sessionRows: [], messages: [], requestRows: [], turnRows: [], toolRows: [] };
   const optionalColumns = ["parent_id", "directory", "title", "time_created", "time_updated"];
   const selectColumns = ["id", ...optionalColumns.filter((name) => sessionColumns.has(name))];
@@ -1180,8 +1214,8 @@ function readZcodeSessionInputs(dbPath) {
     `SELECT ${selectColumns.join(", ")} FROM session${orderBy}`,
     options,
   );
-  const messages = readZcodeDbMessages(dbPath, { readOnly: true }, { propagateReadFailure: true });
-  const modelUsageColumns = zcodeTableColumns(dbPath, "model_usage");
+  const messages = readZcodeDbMessages(dbPath, { readOnly: true }, { propagateReadFailure: true, usageOnly: true });
+  const modelUsageColumns = columnsByTable.get("model_usage");
   const requestRows = ZCODE_SIGNAL_REQUIRED_COLUMNS.every((name) => modelUsageColumns.has(name))
     ? readSqliteJsonRows(dbPath, `SELECT id, session_id, model_id, status, started_at, output_tokens, duration_ms, time_to_first_token_ms, query_source
        FROM model_usage
@@ -1192,11 +1226,11 @@ function readZcodeSessionInputs(dbPath) {
          AND provider_id NOT LIKE '%google%'
        ORDER BY started_at ASC, id ASC`, options)
     : [];
-  const turnColumns = zcodeTableColumns(dbPath, "turn_usage");
+  const turnColumns = columnsByTable.get("turn_usage");
   const turnRows = turnColumns.has("session_id")
     ? readSqliteJsonRows(dbPath, `SELECT session_id${turnColumns.has("turn_id") ? ", turn_id" : ""} FROM turn_usage`, options)
     : [];
-  const toolColumns = zcodeTableColumns(dbPath, "tool_usage");
+  const toolColumns = columnsByTable.get("tool_usage");
   const toolRows = ["session_id", "tool_name", "turn_id"].every((name) => toolColumns.has(name))
     ? readSqliteJsonRows(dbPath, "SELECT session_id, turn_id, tool_name FROM tool_usage", options)
     : [];
@@ -1520,6 +1554,209 @@ async function scanDshSession(filePath) {
   return rows[0] || null;
 }
 
+function reconcileAntigravityRowMetadata(row, fallbackRow, fallbackProvenance, antigravityMetadata) {
+  const variant = row?.antigravity_variant;
+  const metaKey = variant && row?.session_id ? `${variant}:${row.session_id}` : null;
+  if (!metaKey) return null;
+  const summaryUnreadable = Boolean(
+    variant && (
+      antigravityMetadata?.unreadableSummaryVariants?.has(variant) ??
+      antigravityMetadata?.unreadableVariants?.has(variant)
+    ),
+  );
+  const annotationDirUnreadable = Boolean(
+    variant && (
+      antigravityMetadata?.unreadableAnnotationDirVariants?.has(variant) ??
+      antigravityMetadata?.unreadableAnnotationVariants?.has(variant) ??
+      antigravityMetadata?.unreadableVariants?.has(variant)
+    ),
+  );
+  const hasGranularAnnotationKeys = Boolean(antigravityMetadata?.unreadableAnnotationKeys);
+  const ownAnnotationUnreadable = annotationDirUnreadable || Boolean(
+    hasGranularAnnotationKeys
+      ? antigravityMetadata.unreadableAnnotationKeys.has(metaKey)
+      : (variant && (antigravityMetadata?.unreadableAnnotationVariants?.has(variant) ?? antigravityMetadata?.unreadableVariants?.has(variant))),
+  );
+  const prevTitle = fallbackRow?.title || null;
+  const prevParentSessionId = fallbackRow?.parent_session_id || null;
+  const prevAgentNickname = fallbackRow?.agent_nickname || null;
+  const prevAgentRole = fallbackRow?.agent_role || null;
+  const meta = antigravityMetadata?.byKey?.get(metaKey) || null;
+  const parentIdsToCheck = new Set([meta?.parent_session_id, prevParentSessionId].filter(Boolean));
+  const parentAnnotationUnreadable = Boolean(
+    variant && [...parentIdsToCheck].some((pid) => antigravityMetadata?.unreadableAnnotationKeys?.has(`${variant}:${pid}`)),
+  );
+  const prevTitleSource = fallbackProvenance?.title || null;
+  const prevParentSource = fallbackProvenance?.parent || null;
+  const prevSideQuestion = Boolean(fallbackProvenance?.side_question);
+  const titleClearBlocked = summaryUnreadable
+    || ownAnnotationUnreadable
+    || (parentAnnotationUnreadable && (prevTitleSource === "parent_annotation" || prevTitleSource === null));
+  const parentClearBlocked = summaryUnreadable
+    || annotationDirUnreadable
+    || (parentAnnotationUnreadable && (prevParentSource === "parent_annotation" || prevParentSource === null));
+  const freshTitle = meta?.title ? cleanSessionTitle(meta.title) : null;
+  const freshTitleSource = freshTitle
+    ? (meta.titleSource || (meta.hasOwnAnnotationTitle ? "own_annotation" : null))
+    : null;
+  let nextTitleSource = null;
+
+  if (freshTitleSource === "own_annotation") {
+    row.title = freshTitle;
+    nextTitleSource = "own_annotation";
+  } else if (freshTitleSource === "summary_db") {
+    const keepPriorOwnTitle = Boolean(prevTitle)
+      && ownAnnotationUnreadable
+      && (prevTitleSource === "own_annotation" || prevTitleSource === null);
+    if (keepPriorOwnTitle) {
+      row.title = prevTitle;
+      nextTitleSource = prevTitleSource;
+    } else {
+      row.title = freshTitle;
+      nextTitleSource = "summary_db";
+    }
+  } else if (freshTitle) {
+    const blockedByHigherSource = Boolean(prevTitle) && (
+      (ownAnnotationUnreadable && prevTitleSource !== "parent_annotation") ||
+      (summaryUnreadable && prevTitleSource !== "parent_annotation") ||
+      (parentAnnotationUnreadable && prevTitleSource === "parent_annotation")
+    );
+    if (blockedByHigherSource) {
+      row.title = prevTitle;
+      nextTitleSource = prevTitleSource;
+    } else {
+      row.title = freshTitle;
+      nextTitleSource = freshTitleSource;
+    }
+  } else if (!titleClearBlocked) {
+    row.title = null;
+  } else if (fallbackRow) {
+    row.title = prevTitle;
+    nextTitleSource = row.title ? prevTitleSource : null;
+  }
+
+  const freshParent = meta?.parent_session_id || null;
+  const freshParentSource = freshParent ? (meta.parentSource || null) : null;
+  let nextParentSource = null;
+
+  if (freshParentSource === "summary_db") {
+    row.parent_session_id = freshParent;
+    nextParentSource = "summary_db";
+  } else if (freshParent) {
+    const blockedByDbParent = Boolean(prevParentSessionId)
+      && summaryUnreadable
+      && prevParentSource !== "parent_annotation";
+    if (blockedByDbParent) {
+      row.parent_session_id = prevParentSessionId;
+      nextParentSource = prevParentSource;
+    } else {
+      row.parent_session_id = freshParent;
+      nextParentSource = freshParentSource;
+    }
+  } else if (!parentClearBlocked) {
+    row.parent_session_id = null;
+  } else if (fallbackRow) {
+    row.parent_session_id = prevParentSessionId;
+    nextParentSource = row.parent_session_id ? prevParentSource : null;
+  }
+
+  const resolvedParentAnnotationUnreadable = annotationDirUnreadable || Boolean(
+    variant && row.parent_session_id && antigravityMetadata?.unreadableAnnotationKeys?.has(`${variant}:${row.parent_session_id}`),
+  );
+  const confirmedSideQuestion = Boolean(
+    row.parent_session_id && (
+      meta?.sideQuestionParentIds?.has(row.parent_session_id)
+      || (prevSideQuestion && resolvedParentAnnotationUnreadable && prevParentSessionId === row.parent_session_id)
+    ),
+  );
+  if (confirmedSideQuestion) {
+    row.agent_nickname = null;
+    row.agent_role = null;
+  } else {
+    if (meta?.agent_nickname) {
+      row.agent_nickname = meta.agent_nickname;
+    } else if (!summaryUnreadable) {
+      row.agent_nickname = null;
+    } else if (fallbackRow) {
+      row.agent_nickname = prevAgentNickname;
+    }
+
+    if (meta?.agent_role) {
+      row.agent_role = meta.agent_role;
+    } else if (!summaryUnreadable) {
+      row.agent_role = null;
+    } else if (fallbackRow) {
+      row.agent_role = prevAgentRole;
+    }
+  }
+
+  if (!nextTitleSource && !nextParentSource && !confirmedSideQuestion) return null;
+  return {
+    ...(nextTitleSource ? { title: nextTitleSource } : {}),
+    ...(nextParentSource ? { parent: nextParentSource } : {}),
+    ...(confirmedSideQuestion ? { side_question: true } : {}),
+  };
+}
+
+function planAntigravity(inputs, previous, _discovered, stat, previousRows) {
+  const identities = new Map();
+  for (const file of inputs) {
+    const id = antigravitySessionIdentityKey(file);
+    if (!identities.has(id)) identities.set(id, file);
+  }
+  const groups = [...identities.values()];
+  const metadataFiles = antigravityMetadataDependencies(inputs);
+  const digest = crypto.createHash("sha256");
+  for (const file of metadataFiles) digest.update(file + "\0" + stat(file) + "\n");
+  const required = new Set(previous?.databases || []);
+  const legacyReported = new Set(previous?.databases ? [] : (previousRows || [])
+    .filter(row => row.source === "antigravity" && ["reported", "mixed"].includes(row.usage_precision))
+    .map(row => row.antigravity_variant + ":" + row.session_id));
+  const state = {
+    directories: [...new Set(inputs.map(antigravityDirectoryKey))],
+    databases: [], fallback: {}, metadata: {},
+  };
+  for (const file of groups) {
+    const id = antigravityDependencyKey(file);
+    const deps = antigravityPerSessionDependencies(file, ["settings", "cli_last_conversations"]);
+    for (const dep of deps) stat(dep);
+    const db = deps.find((dep) => dep.endsWith(".db"));
+    if (db && stat(db)) state.databases.push(antigravityDependencyKey(db));
+    if (db && legacyReported.has(antigravitySessionIdentityKey(file))) required.add(antigravityDependencyKey(db));
+    const keys = previous?.fallback?.[id] || [];
+    if (keys.length) state.fallback[id] = keys;
+  }
+  let metadata;
+  return {
+    state, groups, updatesDependencies: true, signature: digest.digest("hex"),
+    // Parse shared metadata once only when the inventory changed. Metadata
+    // alone can refresh a cached title/parent without rereading messages.
+    async load() { metadata = await loadAntigravityMetadata(inputs); },
+    key(file, get) {
+      return antigravityPerSessionDependencies(file, state.fallback[antigravityDependencyKey(file)])
+        .map((dep) => get(dep) || "missing").join("|");
+    },
+    options(file) {
+      return { metadataIndex: metadata, requiredDatabases: required, onDependencies(fallback) {
+        const id = antigravityDependencyKey(file);
+        if (fallback?.length) state.fallback[id] = fallback;
+        else delete state.fallback[id];
+      } };
+    },
+    reconcile(row, prior) {
+      const saved = reconcileAntigravityRowMetadata(row, prior, previous?.metadata?.[row.session_hash], metadata);
+      if (saved) state.metadata[row.session_hash] = saved;
+      if (!row.antigravity_native_workspace) {
+        const entry = metadata.byKey.get(row.antigravity_variant + ":" + row.session_id);
+        row.project_ref = entry?.project_ref || (metadata.unreadableSummaryVariants.has(row.antigravity_variant) && prior?.project_ref) || null;
+        row.project_key = row.project_ref ? projectKey(row.project_ref.replace(/\\/g, "/")) : row.antigravity_variant;
+      }
+      return row;
+    },
+    retry() { return Boolean(metadata?.unreadableVariants.size); },
+  };
+}
+
 function antigravityRecordFromRow(row) {
   if (!row) return null;
   const { identity, files, title, ...rest } = row;
@@ -1534,13 +1771,14 @@ function antigravityRecordFromRow(row) {
     session_hash: sessionHash("antigravity", identity),
     // Never fall back to files[0] here: its parent dir is `.system_generated/logs`,
     // which would mislabel every workspace-less session as project "logs".
-    project_key: normalizedRef ? projectKey(normalizedRef) : "unknown",
+    project_key: normalizedRef ? projectKey(normalizedRef) : rest.antigravity_variant,
     ...sessionStorageUsage(files),
   });
 }
 
-async function scanAntigravitySession(filePath) {
-  const row = await readAntigravitySession(filePath);
+async function scanAntigravitySession(filePath, options = {}) {
+  const [row] = await readAntigravitySessions([filePath], options);
+  options.onDependencies?.(row?._fallback_deps);
   return antigravityRecordFromRow(row);
 }
 
@@ -1590,18 +1828,59 @@ function loadCodexTitleIndex(filePath) {
   return titles;
 }
 
-const databases = (paths) => paths.flatMap((file) => [file + "-wal", file + "-shm"]);
+// The title file is shared by thousands of rollouts. Renaming a thread
+// should update titles without invalidating any of their token records.
+function planCodex(groups, _previous, _discovered, stat) {
+  const paths = new Map();
+  const indexes = new Map();
+  for (const files of groups) {
+    for (const file of files) {
+      const index = codexTitleIndexPathFor(file);
+      paths.set(file, index);
+      if (index && !indexes.has(index)) indexes.set(index, file);
+    }
+  }
+  const digest = crypto.createHash("sha256");
+  for (const index of indexes.keys()) digest.update(index + "\0" + stat(index) + "\n");
+  const titles = new Map();
+  return {
+    signature: digest.digest("hex"),
+    load() {
+      for (const [index, file] of indexes) titles.set(index, loadCodexTitleIndex(file));
+    },
+    reconcile(row, _prior, files) {
+      row.title = null;
+      if (row.session_id) {
+        for (const file of files) {
+          row.title = titles.get(paths.get(file))?.get(row.session_id) || null;
+          if (row.title) break;
+        }
+      }
+      return row;
+    },
+  };
+}
+
+const databases = (paths) => paths.flatMap((file) => [file + "-wal", file + "-journal"]);
 const registry = createSessionRegistry([
-  { source: "codex", discover: discovery.codex, scan: scanCodexSession, resume: "codex resume",
-    dependencies: (paths) => paths.map(codexTitleIndexPathFor).filter(Boolean) },
+  { source: "codex", version: 2, discover: discovery.codex, scan: scanCodexSession, resume: "codex resume",
+    plan: planCodex, storageUsage: sessionStorageUsage },
   { source: "dsh", discover: discovery.dsh, scan: scanDshSessions, batch: true, estimateChildren: true },
-  { source: "antigravity", discover: discovery.antigravity, scan: scanAntigravitySession,
-    statKey: (paths, stat) => antigravityEntryStatKey(paths[0], stat) },
-  { source: "claude", discover: discovery.claude, scan: scanClaudeSession,
+  { source: "antigravity", version: 2, discover: discovery.antigravity, scan: scanAntigravitySession,
+    plan: planAntigravity, dependencies: (paths) => antigravityPerSessionDependencies(paths[0]),
+    resume: "agy --conversation", resumeVariant: "antigravity-cli", showUnavailable: true, privateAgentNames: true },
+  { source: "claude", version: 2, storageUsage: sessionStorageUsage,
+    plan(_inputs, _previous, { profileSources }) {
+      return {
+        key: (files) => files.map((file) => profileSources.get(file) || "claude").join("|"),
+        options: () => ({ profileSources }),
+      };
+    },
+    discover: discovery.claude, scan: scanClaudeSession,
     resume: "claude --resume", estimateChildren: true, fragments: true },
   { source: "zcode", discover: discovery.zcode, scan: scanZcodeSessions,
     batch: true, dependencies: databases },
-  { source: "opencode", discover: discovery.opencode, scan: scanOpencodeSessions,
+  { source: "opencode", version: 2, discover: discovery.opencode, scan: scanOpencodeSessions,
     batch: true, dependencies: databases, resume: "opencode --session" },
 ], { version: SIDECAR_VERSION, finalizeRecord, sessionHash, projectKey, normalizeSessionModel,
   emptyBounds, updateBounds, emptyTotals, addTotals, cleanSessionTitle });
@@ -1615,17 +1894,25 @@ async function discoverSessionFiles(home, env = process.env, deps = {}) {
     env = { TOKENTRACKER_WSL_MODE: env.TOKENTRACKER_WSL_MODE };
   }
   const incomplete = [];
+  const profileSources = new Map();
+  const discoveryFailures = new Map();
   const entries = await Promise.all(registry.all().map(async (adapter) => {
+    const issues = [];
     try {
-      const files = await adapter.discover({ home, env, deps, scanRoots, incomplete });
+      const files = await adapter.discover({ home, env, deps, scanRoots, incomplete: issues, profileSources });
       if (!Array.isArray(files)) throw new TypeError("Invalid discovery result");
       return [adapter.source, files];
     } catch (error) {
-      incomplete.push({ source: adapter.source, error: error.code || "DISCOVERY_FAILED" });
+      issues.push({ source: adapter.source, error: error.code || "DISCOVERY_FAILED" });
       return [adapter.source, []];
+    } finally {
+      for (const issue of issues) incomplete.push(issue);
+      discoveryFailures.set(adapter.source, issues.length);
     }
   }));
-  return { ...Object.fromEntries(entries), incomplete };
+  return Object.defineProperties({ ...Object.fromEntries(entries), incomplete }, {
+    profileSources: { value: profileSources }, discoveryFailures: { value: discoveryFailures },
+  });
 }
 
 function analyticsEntryStatKey(source, files) {
@@ -1647,6 +1934,16 @@ function buildSessionAnalytics(options = {}) {
   const force = Boolean(normalizedOptions.force);
   const recheck = Boolean(normalizedOptions.recheck);
   const existing = sessionAnalyticsBuilds.get(home);
+  if (normalizedOptions.swr && !force && !recheck) {
+    const snapshot = buildSessionAnalyticsInternal.peek(home, normalizedOptions.cacheTtlMs);
+    if (snapshot) {
+      if (!snapshot.fresh || existing) {
+        if (!existing) buildSessionAnalytics({ ...normalizedOptions, swr: false }).catch(() => {});
+        Object.defineProperty(snapshot.rows, "refreshing", { value: true });
+      }
+      return Promise.resolve(snapshot.rows);
+    }
+  }
   // Joining an in-flight build is only correct when that build is at least as
   // thorough as what this caller asked for. A refresh that landed while a plain
   // build was running used to be handed the un-refreshed result: the spinner
@@ -1834,7 +2131,7 @@ function summarizeSessions(sessions, { from = "", to = "", includeSessions = tru
       byModel.set(key, agg);
     }
     if (!registry.get(row.source)?.estimateChildren && row.parent_session_hash) {
-      const name = row.agent_role || row.agent_nickname || "subagent";
+      const name = registry.get(row.source)?.privateAgentNames ? "subagent" : row.agent_role || row.agent_nickname || "subagent";
       const sub = subagents.get(name) || {
         name,
         calls: 0,
@@ -1896,6 +2193,8 @@ function summarizeSessions(sessions, { from = "", to = "", includeSessions = tru
         orphaned_subagent: _orphanedSubagent,
         title: _title,
         _cache_key: _cacheKey,
+        antigravity_native_workspace: _nativeWorkspace,
+        profile_source: _profileSource,
         ...row
       }) => ({ ...row, ...pricedBuckets(row) }))
       : [],
@@ -1926,7 +2225,7 @@ function summarizeSessions(sessions, { from = "", to = "", includeSessions = tru
 
 // Build the resume command a user can run to continue a past session. The
 // session id is a vendor-generated UUID and never contains user prose.
-function resumeCommandFor(source, sessionId) {
+function resumeCommandFor(source, sessionId, variant) {
   const id = typeof sessionId === "string" ? sessionId.trim() : "";
   // Session ids come from local log files, which can be edited by other local
   // processes. Only emit an unquoted shell token so copying the suggested
@@ -1934,7 +2233,9 @@ function resumeCommandFor(source, sessionId) {
   // the user's terminal. Claude also has a small set of legacy non-UUID ids,
   // so keep the accepted alphabet broader than UUID while still shell-safe.
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id)) return null;
-  const command = registry.get(source)?.resume;
+  const adapter = registry.get(source);
+  if (adapter?.resumeVariant && adapter.resumeVariant !== variant) return null;
+  const command = adapter?.resume;
   return command ? command + " " + id : null;
 }
 
@@ -2022,7 +2323,7 @@ function toSessionBrowserRow(row, { includeBuckets = true, includeModelDetail = 
     compaction_count: finite(row.compaction_count),
     productive: Boolean(row.productive),
     first_pass: Boolean(row.first_pass ?? row.one_shot),
-    resume_command: resumeCommandFor(row.source, row.session_id),
+    resume_command: resumeCommandFor(row.source, row.session_id, row.antigravity_variant),
   };
 }
 
@@ -2139,7 +2440,7 @@ function annotateThreadUsage(rows) {
   const byId = new Map();
   const childrenById = new Map();
   const linkedParentById = new Map();
-  const identity = (row, id = row.session_id) => `${row.source}\u0000${id}`;
+  const identity = (row, id = row.session_id) => `${row.source}\u0000${row.antigravity_variant || ""}\u0000${id}`;
 
   for (const row of rows || []) {
     if (registry.get(row?.source)?.fragments || typeof row.session_id !== "string" || !row.session_id) continue;
@@ -2247,11 +2548,16 @@ function annotateThreadUsage(rows) {
 // Distinct projects and models for the dashboard filter menus. Compute this
 // before applying the date window so a project/model with no rows in the
 // current range remains selectable (and can therefore be cleared again).
-function buildSessionBrowserFacets(rows) {
+function buildSessionBrowserFacets(rows, latestBySource) {
   const projects = new Set();
   const models = new Set();
   for (const row of rows || []) {
     if (row.project_key) projects.add(row.project_key);
+    // Stored end times are normalized UTC. Reuse this lifetime pass rather
+    // than walking all rows again on every page or detail request.
+    if (row.ended_at && row.ended_at > (latestBySource.get(row.source) || "")) {
+      latestBySource.set(row.source, row.ended_at);
+    }
     // Mirror what toSessionBrowserRow() emits for an unscoped request:
     // normalizeModelUsageRows() over the stored rows, else the row's own label.
     // Bucket-only models are deliberately excluded — an unscoped row reports
@@ -2284,23 +2590,57 @@ function prepareBrowserWindow(sessions, { from, to, timeZone, offsetMinutes }) {
   const context = dayResolver({ timeZone, offsetMinutes });
   // Drop housekeeping files with no tokens. Compute the lifetime facets once
   // before narrowing the window, then resolve the complete graph before paging.
-  const merged = mergeSessionFragments(sessions).filter((row) => finite(row.total_tokens) > 0);
-  const facets = buildSessionBrowserFacets(merged);
+  const merged = mergeSessionFragments(sessions).filter((row) => finite(row.total_tokens) > 0 ||
+    (registry.get(row.source)?.showUnavailable && row.usage_precision === "unavailable"));
+  const latestBySource = new Map();
+  const facets = buildSessionBrowserFacets(merged, latestBySource);
   const rows = annotateThreadUsage(merged
     .filter((row) => withinDayRange(row, from, to, context))
     .map((row) => scopeSessionUsage(row, from, to, context))
     .filter((row) => !Array.isArray(row.usage_buckets) || finite(row.total_tokens) > 0));
   rows.sort((a, b) => String(b.ended_at || "").localeCompare(String(a.ended_at || "")));
-  const view = { key, rows, lifetime: merged.length, facets, summaries: new WeakMap() };
+  const view = { key, rows, lifetime: merged.length, facets, latestBySource, summaries: new WeakMap() };
   // One view per live snapshot. Pages and detail requests share the same
   // immutable selection, arbitrary filter changes cannot grow an unbounded cache.
   if (snapshot) snapshot.view = view;
   return view;
 }
 
+// The coverage response is allowlisted independently of the browser rows.
+// Even an old or damaged index can supply only known source IDs, counts and
+// normalized timestamps. The last observed record is no completeness guarantee.
+function sessionHealth(sessions, latestBySource) {
+  const iso = value => typeof value === "string" && Number.isFinite(Date.parse(value))
+    ? new Date(value).toISOString() : null;
+  const count = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
+  const observed = sessions?.scanHealth;
+  const skipped = count(sessions?.skippedFiles);
+  const discovery = count(sessions?.incompleteDirs?.length);
+  let latest = null;
+  const sources = registry.sources().map(source => {
+    const item = observed?.sources?.[source];
+    const discovered = count(item?.discovered_units);
+    const failed = count(item?.failed_units);
+    const unavailable = count(item?.discovery_failed_units);
+    const at = iso(latestBySource.get(source));
+    if (at && (!latest || at > latest)) latest = at;
+    return {
+      source, discovered_units: discovered, failed_units: failed, discovery_failed_units: unavailable,
+      latest_event_at: at,
+      status: failed || unavailable ? "partial" : discovered || at ? "observed" : "not_observed",
+    };
+  });
+  const partial = skipped || discovery || sources.some(item => item.status === "partial");
+  return {
+    scope: "local_sessions", status: partial ? "partial" : observed ? "observed" : "unknown",
+    checked_at: iso(observed?.checked_at), latest_event_at: latest, complete_through: null,
+    skipped_units: skipped, discovery_failed_units: discovery, sources,
+  };
+}
+
 function listSessionsForBrowser(sessions, options = {}) {
   const { limit, offset, sessionHash, includeBuckets = true, includeModelDetail = true } = options;
-  const { rows, lifetime, facets, summaries } = prepareBrowserWindow(sessions, options);
+  const { rows, lifetime, facets, summaries, latestBySource } = prepareBrowserWindow(sessions, options);
   const filtered = sessionHash ? rows.filter((row) => row.session_hash === sessionHash) : rows;
   const start = Number.isSafeInteger(Number(offset)) && Number(offset) > 0 ? Number(offset) : 0;
   const cap = Number(limit) > 0 ? Number(limit) : 0;
@@ -2311,6 +2651,7 @@ function listSessionsForBrowser(sessions, options = {}) {
     lifetime_session_count: lifetime,
     returned_count: limited.length,
     skipped_files: finite(sessions?.skippedFiles) + finite(sessions?.incompleteDirs?.length),
+    data_health: sessionHealth(sessions, latestBySource),
     facets,
     sessions: limited.map((row) => {
       const compact = !includeBuckets && !includeModelDetail;

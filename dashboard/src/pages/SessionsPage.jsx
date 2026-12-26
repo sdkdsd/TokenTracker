@@ -3,17 +3,18 @@ import { Calendar, ChevronRight, Copy, Info, RefreshCw, Search, X as XIcon } fro
 import { Input, Select } from "../ui/components";
 import { Tooltip } from "@base-ui/react/tooltip";
 import { SearchableSelect } from "../ui/components/SearchableSelect.jsx";
+import { DateRangeField } from "../ui/components/DatePicker.jsx";
 import { ProviderIcon } from "../ui/dashboard/components/ProviderIcon.jsx";
 import { HoverTooltip } from "../ui/components/HoverTooltip.jsx";
 import { showToast } from "../ui/components/Toast.jsx";
 import { copy } from "../lib/copy";
 import { cn } from "../lib/cn";
 import { getSessions } from "../lib/sessions-api";
-import { formatDuration, formatWhen } from "../lib/session-format";
+import { formatDuration, formatWhen, sessionUsageBadge } from "../lib/session-format";
 import { formatCompactNumber, formatUsdCurrency } from "../lib/format";
 import { useCurrency } from "../hooks/useCurrency";
 import { useLocale } from "../hooks/useLocale";
-import { groupSessions, overlapsSessionDates, parseSessionFilters, scopeSessionsToRange, sessionDayKey, sessionModels, sortSessions, summarizeSessions } from "../lib/sessions-insights";
+import { groupSessions, overlapsSessionDates, parseSessionFilters, scopeSessionsToRange, sessionDayKey, sessionModelKey, sessionModels, sortSessions, summarizeSessions } from "../lib/sessions-insights";
 import { SessionDetailModal } from "../ui/dashboard/components/SessionDetailModal.jsx";
 import { SessionPerformance } from "../ui/dashboard/components/SessionPerformance.jsx";
 import "./sessions-layout.css";
@@ -33,7 +34,53 @@ const SOURCE_LABELS = new Map([
   ["zcode", "ZCode"],
   ["antigravity", "Antigravity"],
   ["dsh", "DeepSeek Harness"],
+  ["doubao", "Doubao"],
+  ["workbuddy", "WorkBuddy"],
 ]);
+
+function sourceLabel(value, locale) {
+  if (value === "dsh") return copy("provider.display.deepseek_harness");
+  if (value === "doubao" && locale?.startsWith("zh")) return "豆包";
+  return SOURCE_LABELS.get(value) || value;
+}
+
+function UsageDataDetails({ health, locale }) {
+  if (!health || !["partial", "observed"].includes(health.status)) return null;
+  const partial = health.status === "partial";
+  return (
+    <details className="mb-4 text-xs text-oai-gray-600 dark:text-oai-gray-400">
+      <summary className={cn("w-fit cursor-pointer rounded py-1 font-medium focus-visible:ring-2 focus-visible:ring-oai-brand-500",
+        partial && "text-amber-700 dark:text-amber-300")}>
+        {partial ? copy("sessions.coverage.partial") : copy("sessions.coverage.summary")}
+      </summary>
+      <div className="mt-1 space-y-2 break-words rounded-lg border border-oai-gray-200 p-3 dark:border-oai-gray-800">
+        <p>{copy("usage.evidence.scope")}</p>
+        <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+          <span>{copy("sessions.coverage.checked", { time: formatWhen(health.checked_at, locale) })}</span>
+          <span>{copy("sessions.coverage.latest", { time: formatWhen(health.latest_event_at, locale) })}</span>
+        </div>
+        {health.skipped_units > 0 && <p>{copy("usage.evidence.coverage", { skipped: health.skipped_units })}</p>}
+        {health.discovery_failed_units > 0 && <p>{copy("usage.evidence.discovery", { failed: health.discovery_failed_units })}</p>}
+        <ul className="grid gap-x-4 gap-y-1 sm:grid-cols-2">
+          {(health.sources || []).map(item => {
+            const source = sourceLabel(item.source, locale);
+            return (
+              <li key={item.source} className={cn("min-w-0 border-t border-oai-gray-100 py-1 dark:border-oai-gray-800",
+                item.status === "partial" && "text-amber-700 dark:text-amber-300")}>
+                {item.failed_units > 0 && <p>{copy("sessions.coverage.source", { source, failed: item.failed_units })}</p>}
+                {item.discovery_failed_units > 0 && <p>{copy("sessions.coverage.directory", { source, failed: item.discovery_failed_units })}</p>}
+                {item.status !== "partial" && <span>{source}</span>}
+                {item.latest_event_at ? (
+                  <time dateTime={item.latest_event_at} className="ml-1 tabular-nums">{formatWhen(item.latest_event_at, locale)}</time>
+                ) : item.status === "not_observed" ? <span className="ml-1">{copy("sessions.coverage.none")}</span> : null}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    </details>
+  );
+}
 
 const DATE_RANGES = [
   { id: "all", days: 0, label: () => copy("sessions.filter.range_label_all") },
@@ -212,9 +259,8 @@ const SessionRow = React.memo(function SessionRow({
   const title = isSubagent
     ? (session.agent_nickname || session.agent_role || session.title || projectLabel)
     : (session.title || projectLabel);
-  const costBadge = session.usage_is_incomplete
-    ? copy("sessions.badge.partial_usage")
-    : session.cost_is_partial ? copy("sessions.badge.partial_cost") : null;
+  const costBadge = sessionUsageBadge(session) ||
+    (session.cost_is_partial ? copy("sessions.badge.partial_cost") : null);
   // The resume command only works from the session's own directory, so the full
   // local path has to stay reachable. Hover reveals it, click copies it — that
   // keeps a long absolute path out of every row while still being one click
@@ -325,14 +371,14 @@ const SessionRow = React.memo(function SessionRow({
             title={Number(session.subagent_total_tokens) ? copy("sessions.thread.tokens_summary", { own: formatCompactNumber(session.own_total_tokens), subagents: formatCompactNumber(session.subagent_total_tokens), combined: formatCompactNumber(session.combined_total_tokens) }) : undefined}
             className="mt-1 text-sm tabular-nums text-oai-black dark:text-white md:mt-0"
           >
-            {formatCompactNumber(session.total_tokens)}
+            {session.usage_precision === "unavailable" ? copy("sessions.detail.not_recorded") : formatCompactNumber(session.total_tokens)}
             {Number(session.subagent_total_tokens) ? <span className="mt-0.5 block text-xs text-oai-gray-500 dark:text-oai-gray-400">Σ {formatCompactNumber(session.combined_total_tokens)}</span> : null}
           </dd>
         </div>
         <div className="sessions-row-value">
           <dt className="text-xs text-oai-gray-600 dark:text-oai-gray-300 md:sr-only">{copy("sessions.col.cost")}</dt>
           <dd className="mt-1 text-sm tabular-nums text-oai-black dark:text-white md:mt-0" title={session.cost_is_partial ? copy("sessions.cost.partial_title") : undefined}>
-            {session.cost_is_partial && Number(session.cost_usd) === 0 ? copy("dashboard.cost_breakdown.unpriced_label") : <>{session.cost_is_partial ? "≥" : ""}{formatUsdCurrency(session.cost_usd, { currency, rate })}</>}
+            {session.usage_precision === "unavailable" ? copy("sessions.detail.not_recorded") : session.cost_is_partial && Number(session.cost_usd) === 0 ? copy("dashboard.cost_breakdown.unpriced_label") : <>{session.cost_is_partial ? "≥" : ""}{formatUsdCurrency(session.cost_usd, { currency, rate })}</>}
           </dd>
         </div>
         <div className="sessions-row-value">
@@ -427,14 +473,15 @@ export function SessionsPage() {
   const [error, setError] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [sourceFilter, setSourceFilter] = useState(initialFilters.source);
-  const [modelFilter, setModelFilter] = useState(initialFilters.model);
+  const [modelFilter, setModelFilter] = useState(() => sessionModelKey(initialFilters.model) || "all");
   const [rangeFilter, setRangeFilter] = useState(initialFilters.from || initialFilters.to ? "custom" : "all");
   const [customFrom, setCustomFrom] = useState(initialFilters.from);
   const [customTo, setCustomTo] = useState(initialFilters.to);
   const [projectFilter, setProjectFilter] = useState("all");
   const [groupMode, setGroupMode] = useState("time");
-  const [sortMode, setSortMode] = useState("recent");
+  const [sortMode, setSortMode] = useState(initialFilters.sort ?? "recent");
   const [detailSession, setDetailSession] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [page, setPage] = useState(0);
@@ -482,20 +529,47 @@ export function SessionsPage() {
 
   const load = useCallback(async (refresh = false) => {
     const requestId = ++requestIdRef.current;
-    if (refresh || dataRef.current) setRefreshing(true);
-    else setIsLoading(true);
+    if (refresh) {
+      setManualRefreshing(true);
+      setRefreshing(true);
+    } else {
+      setManualRefreshing(false);
+      if (dataRef.current) setRefreshing(true);
+      else setIsLoading(true);
+    }
     setError(null);
     try {
       const result = await getSessions({ refresh, includeBuckets: false, includeModelDetail: false, ...rangeQuery });
       // A cold scan can take several seconds; never let an older response
       // overwrite a newer one.
-      if (requestId === requestIdRef.current) {
-        if (Array.isArray(result?.facets?.sources)) {
-          setSourceFilter(source => result.facets.sources.includes(source) ? source : "all");
+      if (requestId !== requestIdRef.current) return;
+      if (Array.isArray(result?.facets?.sources) && !result?.refreshing) {
+        setSourceFilter(source => result.facets.sources.includes(source) ? source : "all");
+      }
+      dataRef.current = result;
+      setData(result);
+      setError(null);
+      setIsLoading(false);
+      if (!refresh && result?.refreshing) {
+        setRefreshing(true);
+        try {
+          const fresh = await getSessions({
+            refresh: false,
+            awaitInflight: true,
+            includeBuckets: false,
+            includeModelDetail: false,
+            ...rangeQuery,
+          });
+          if (requestId === requestIdRef.current) {
+            if (Array.isArray(fresh?.facets?.sources)) {
+              setSourceFilter(source => fresh.facets.sources.includes(source) ? source : "all");
+            }
+            dataRef.current = fresh;
+            setData(fresh);
+          }
+        } catch {
+          // Retain the already-rendered snapshot when background revalidation fails.
         }
-        dataRef.current = result;
-        setData(result);
-        setError(null);
       }
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
@@ -512,6 +586,7 @@ export function SessionsPage() {
       if (requestId === requestIdRef.current) {
         setIsLoading(false);
         setRefreshing(false);
+        setManualRefreshing(false);
       }
     }
   }, [rangeQuery]);
@@ -552,17 +627,23 @@ export function SessionsPage() {
       .map((key) => ({ value: key, label: key }));
   }, [data, allSessions]);
   const modelOptions = useMemo(() => {
-    if (Array.isArray(data?.facets?.models)) {
-      return data.facets.models.map((model) => ({ value: model, label: model }));
-    }
-    const models = new Set(legacyFilterOptionsRef.current.models);
-    for (const session of allSessions) {
-      for (const usage of sessionModels(session)) {
-        if (usage.model) models.add(usage.model);
+    let models = data?.facets?.models;
+    if (!Array.isArray(models)) {
+      const seen = new Set(legacyFilterOptionsRef.current.models);
+      for (const session of allSessions) {
+        for (const usage of sessionModels(session)) {
+          if (usage.model) seen.add(usage.model);
+        }
       }
+      models = [...seen].sort();
+      legacyFilterOptionsRef.current.models = models;
     }
-    legacyFilterOptionsRef.current.models = [...models];
-    return [...models].sort().map((model) => ({ value: model, label: model }));
+    const labels = new Map();
+    for (const model of models) {
+      const key = sessionModelKey(model);
+      if (key && !labels.has(key)) labels.set(key, model.trim());
+    }
+    return [...labels].map(([value, label]) => ({ value, label }));
   }, [data, allSessions]);
 
   // Typing stays responsive on long lists: the filter runs against a deferred
@@ -590,7 +671,7 @@ export function SessionsPage() {
     return scopedSessions.filter((row) => {
       if (sourceFilter !== "all" && row.source !== sourceFilter) return false;
       if (projectFilter !== "all" && row.project_key !== projectFilter) return false;
-      if (modelFilter !== "all" && !sessionModels(row).some((usage) => usage.model === modelFilter)) return false;
+      if (modelFilter !== "all" && !sessionModels(row).some((usage) => sessionModelKey(usage.model) === modelFilter)) return false;
       if (rangeFilter === "custom") {
         if (!overlapsSessionDates(row, customFrom, customTo)) return false;
       } else if (!overlapsRange(row, startMs)) return false;
@@ -608,7 +689,7 @@ export function SessionsPage() {
     const childrenByRoot = new Map();
     const roots = [];
 
-    for (const row of sortSessions(filtered, sortMode)) {
+    for (const row of sortSessions(filtered, sortMode, modelFilter)) {
       const rootHash = row.root_session_hash || row.parent_session_hash;
       if (row.parent_session_hash && rootHash && visibleHashes.has(rootHash)) {
         const children = childrenByRoot.get(rootHash) || [];
@@ -626,7 +707,7 @@ export function SessionsPage() {
       childrenByRoot,
       foldedCount: filtered.length - roots.length,
     };
-  }, [filtered, sortMode]);
+  }, [filtered, sortMode, modelFilter]);
 
   const anyFilter = sourceFilter !== "all" || modelFilter !== "all" || rangeFilter !== "all" || projectFilter !== "all" || searchQuery.trim() !== "";
 
@@ -703,7 +784,7 @@ export function SessionsPage() {
       { value: "all", label: copy("usage.filter.source_all") },
       ...sources.map(value => ({
         value,
-        label: value === "dsh" ? copy("provider.display.deepseek_harness") : SOURCE_LABELS.get(value) || value,
+        label: sourceLabel(value, resolvedLocale),
       })),
     ];
   }, [data?.facets?.sources, resolvedLocale]);
@@ -737,7 +818,7 @@ export function SessionsPage() {
             <button
               type="button"
               onClick={() => void load(true)}
-              disabled={refreshing || isLoading}
+              disabled={manualRefreshing || isLoading}
               aria-label={copy("sessions.page.refresh")}
               title={copy("sessions.page.refresh")}
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-oai-gray-200 text-oai-gray-600 transition-colors hover:bg-oai-gray-100 hover:text-oai-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-oai-brand-500 disabled:opacity-50 dark:border-oai-gray-800 dark:text-oai-gray-400 dark:hover:bg-oai-gray-800 dark:hover:text-white"
@@ -773,16 +854,14 @@ export function SessionsPage() {
               <SearchableSelect options={modelOptions} value={modelFilter} onChange={setModelFilter} allLabel={copy("sessions.filter.model_all")} searchPlaceholder={copy("sessions.filter.model_search")} emptyLabel={copy("sessions.filter.model_empty")} ariaLabel={copy("sessions.filter.model_aria")} className="sessions-filter-trigger sessions-model-filter !h-11 !w-full !max-w-none !px-3 !text-sm !font-normal sm:!h-9 !bg-white !text-oai-black dark:!bg-oai-gray-900 dark:!text-white [&>svg]:!text-oai-gray-500 dark:[&>svg]:!text-oai-gray-400" />
             </div>
             {rangeFilter === "custom" ? (
-              <div className="grid max-w-lg grid-cols-2 gap-3">
-                <label className="min-w-0 text-xs text-oai-gray-600 dark:text-oai-gray-300">
-                  <span className="mb-1 block">{copy("sessions.filter.from")}</span>
-                  <input type="date" aria-label={copy("sessions.filter.from")} value={customFrom} onChange={(event) => setCustomFrom(event.target.value)} className="h-11 w-full min-w-0 rounded-md border border-oai-gray-200 bg-white px-3 text-sm outline-none focus:ring-2 focus:ring-oai-brand-500 dark:border-oai-gray-800 dark:bg-oai-gray-900 sm:h-10" />
-                </label>
-                <label className="min-w-0 text-xs text-oai-gray-600 dark:text-oai-gray-300">
-                  <span className="mb-1 block">{copy("sessions.filter.to")}</span>
-                  <input type="date" aria-label={copy("sessions.filter.to")} value={customTo} onChange={(event) => setCustomTo(event.target.value)} className="h-11 w-full min-w-0 rounded-md border border-oai-gray-200 bg-white px-3 text-sm outline-none focus:ring-2 focus:ring-oai-brand-500 dark:border-oai-gray-800 dark:bg-oai-gray-900 sm:h-10" />
-                </label>
-              </div>
+              <DateRangeField
+                from={customFrom}
+                to={customTo}
+                defaultOpen={!customFrom && !customTo}
+                aria-label={copy("sessions.filter.custom_range")}
+                onChange={(from, to) => { setCustomFrom(from); setCustomTo(to); }}
+                className="h-11 w-full sm:h-9 sm:w-auto sm:min-w-64"
+              />
             ) : null}
           </div>
 
@@ -818,7 +897,8 @@ export function SessionsPage() {
             </div>
           ) : null}
 
-          {data?.skipped_files > 0 && (
+          {!isLoading && <UsageDataDetails health={data?.data_health} locale={resolvedLocale} />}
+          {!data?.data_health && data?.skipped_files > 0 && (
             <p role="status" className="mb-4 text-xs text-amber-700 dark:text-amber-300">
               {copy("speed.skipped", { count: data.skipped_files })}
             </p>

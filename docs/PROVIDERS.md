@@ -1,11 +1,16 @@
 # 用量兼容性实测
 
-基线 4d1c1b5 的 README 列出 47 款工具。sync 的 48 个来源开关全部保留。Kimi 和 Qoder 各有两个开关，Dots 由 pi 解析为 pi-dots。Kiro CLI 归入 Kiro，Copilot 的三条读取路径单独验证。实际队列还允许按供应商细分的 pi-* 和 prime-agent-* 等来源。会话适配器清单独立维护。
+基线 4d1c1b5 的 README 列出 47 款工具。保留原有 48 个来源开关，另增 5 个，共 53 个。MLX-LM 仅读取本地已有账本，不安装 Python 钩子。Kimi 和 Qoder 各有两个开关，Dots 由 pi 解析为 pi-dots。Kiro CLI 归入 Kiro，Copilot 的三条读取路径单独验证。实际队列还允许按供应商细分的 pi-* 和 prime-agent-* 等来源。会话适配器清单独立维护。
 
 以下取自隔离测试中通过且未跳过的用例。每个名称都可以在 test 下定位。Cursor 与 TRAE Work CN 的上网读取使用合成响应，未验证真实登录或线上返回。不同版本的可选格式、路径和组合不等同于逐台 Windows 真机验证。
 
 |工具|用量扫描开关|通过的代表性回归用例|
 |---|---|---|
+|DeepAI Code|deepai|parseDeepaiCodeIncremental maps pi usage, buckets by half hour, and skips non-usage records|
+|FreePi CLI|free-pi|CLI sync resumes shared Pi session after scoped free-pi sync|
+|豆包|doubao|parseDoubaoIncremental rebuilds every round trip from the transcript<br>parseDoubaoUsageIncremental bills exact input once per model call|
+|Ollama|ollama|Ollama ledger parser buckets usage once and resumes from its offset<br>Ollama proxy relays responses unchanged and ledgers token counts only|
+|MLX-LM 本地账本|mlx|MLX ledger sync is idempotent across restart and handles appended records without installing hooks|
 |Claude Code|claude|parseClaudeIncremental aggregates usage into half-hour buckets|
 |Codex CLI / Desktop|codex|parseRolloutIncremental separates interleaved cumulative usage lineages<br>compressed Codex archives are discovered and counted once (issue \#817)|
 |AStudio|acode|parseRolloutIncremental deduplicates Acode live and archived session copies independently|

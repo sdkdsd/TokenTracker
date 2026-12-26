@@ -41,20 +41,27 @@ export const CostAnalysisModal = React.memo(function CostAnalysisModal({
         const usdValue = toFiniteNumber(fleet?.usd) ?? 0;
         const tokenValue = toFiniteNumber(fleet?.usage) ?? 0;
         const models = Array.isArray(fleet?.models) ? fleet.models : [];
+        const partial = models.some(isUnpricedModel);
+        const amount = formatCostCell(usdValue, currency, rate);
         return {
           label: fleet?.label ? String(fleet.label) : "",
           usdValue,
-          costLabel: formatCostCell(usdValue, currency, rate),
+          costLabel: amount && partial ? "≥ " + amount : amount,
           tokensLabel: formatTokensCell(tokenValue),
           models: models
             .map((model) => {
               const tokens = toFiniteNumber(model?.usage) ?? 0;
               const cost = toFiniteNumber(model?.cost) ?? 0;
+              const recorded = ["provider_reported", "allocated"].includes(model?.costSource);
+              const modelAmount = formatCostCell(cost, currency, rate) ||
+                (recorded && model.cost === 0 ? formatUsdCurrency(0, { currency, rate }) : null);
               return {
                 id: model?.id ? String(model.id) : "",
                 name: model?.name ? String(model.name) : "",
                 tokensLabel: formatTokensCell(tokens),
-                costLabel: formatCostCell(cost, currency, rate),
+                costLabel: modelAmount && isUnpricedModel(model) ? "≥ " + modelAmount : modelAmount,
+                usagePrecision: model?.usagePrecision,
+                hasAllocatedCost: model?.hasAllocatedCost,
                 sortCost: cost,
                 pricing: model?.pricing,
                 costSource: model?.costSource,
@@ -170,8 +177,13 @@ export const CostAnalysisModal = React.memo(function CostAnalysisModal({
                             <details className="flex-1 min-w-0 text-caption text-oai-gray-500 dark:text-oai-gray-400">
                               <summary className="cursor-pointer truncate py-1 leading-normal" title={model.name}>{model.name}</summary>
                               <div className="space-y-2 py-2 pr-2 text-xs leading-relaxed">
-                                <p>{model.costSource === "provider_reported" ? copy("dashboard.cost_breakdown.reported") : model.costSource === "mixed" ? copy("dashboard.cost_breakdown.mixed") : copy("dashboard.cost_breakdown.estimated")}</p>
-                                {model.pricing?.status === "unpriced" && model.costSource !== "provider_reported" ? <p>{copy(model.pricing?.source === "cursor_subscription" ? "dashboard.cost_breakdown.subscription_usage_hint" : "dashboard.cost_breakdown.unpriced")}</p> : null}
+                                {model.usagePrecision && <p>{copy("usage.precision." + model.usagePrecision)}</p>}
+                                <p>{copy(model.costSource === "provider_reported" ? "dashboard.cost_breakdown.reported"
+                                  : model.costSource === "allocated" ? "usage.evidence.allocated"
+                                  : model.costSource === "mixed" ? "dashboard.cost_breakdown.mixed"
+                                  : "dashboard.cost_breakdown.estimated")}</p>
+                                {model.hasAllocatedCost && model.costSource !== "allocated" && <p>{copy("usage.evidence.allocated")}</p>}
+                                {isUnpricedModel(model) ? <p>{copy(model.pricing?.source === "cursor_subscription" ? "dashboard.cost_breakdown.subscription_usage_hint" : "dashboard.cost_breakdown.unpriced")}</p> : null}
                                 {model.pricing?.status === "free" ? <p>{copy("dashboard.cost_breakdown.no_token_charge")}</p> : null}
                                 {model.tokens ? <p>{copy("dashboard.cost_breakdown.token_mix", { input: formatCompactNumber(Number(model.tokens.input) || 0), output: formatCompactNumber(Number(model.tokens.output) || 0), read: formatCompactNumber(Number(model.tokens.cached) || 0), write: formatCompactNumber(Number(model.tokens.cacheCreate) || 0) })}</p> : null}
                                 {model.pricing?.status === "priced" ? <p>{copy("dashboard.cost_breakdown.rates", { input: model.pricing.input, output: model.pricing.output, read: model.pricing.cache_read, write: model.pricing.cache_write })}</p> : null}

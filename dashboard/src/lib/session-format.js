@@ -26,3 +26,10 @@ export function formatDuration(ms) {
   const minutes = totalMinutes % 60;
   return copy("sessions.duration.hours", { hours, minutes });
 }
+
+export function sessionUsageBadge(session) {
+  if (session.usage_precision === "estimated") return copy("usage.precision.estimated");
+  if (session.usage_precision === "mixed") return copy("usage.precision.mixed");
+  if (session.usage_precision === "unavailable") return copy("sessions.detail.not_recorded");
+  return session.usage_is_incomplete ? copy("sessions.badge.partial_usage") : null;
+}

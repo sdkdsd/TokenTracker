@@ -189,6 +189,44 @@ const makeThreadSession = (overrides) => ({
 });
 
 describe("SessionsPage", () => {
+  it("lists local read and discovery gaps with last observed times, without another request", async () => {
+    const at = "2026-07-22T08:15:00Z";
+    getSessions.mockResolvedValue({ ...response, skipped_files: 3, data_health: {
+      status: "partial", skipped_units: 2, discovery_failed_units: 1,
+      latest_event_at: at, checked_at: "2026-07-22T09:00:00Z",
+      sources: [
+        { source: "codex", status: "partial", failed_units: 2, latest_event_at: at, path: "private-example-path" },
+        { source: "workbuddy", status: "partial", discovery_failed_units: 1, error: "private-example-error" },
+        { source: "doubao", status: "not_observed" },
+      ],
+    } });
+    render(<SessionsPage />);
+    const summary = await screen.findByText(copy("sessions.coverage.partial"));
+    fireEvent.click(summary);
+    const details = summary.closest("details");
+    expect(within(details).getByText(copy("usage.evidence.coverage", { skipped: 2 }))).toBeVisible();
+    expect(within(details).getByText(copy("usage.evidence.discovery", { failed: 1 }))).toBeVisible();
+    expect(within(details).getByText(copy("sessions.coverage.source", { source: "Codex", failed: 2 }))).toBeVisible();
+    expect(within(details).getByText(copy("sessions.coverage.directory", { source: "WorkBuddy", failed: 1 }))).toBeVisible();
+    expect(within(details).getByText(copy("sessions.coverage.none"))).toBeVisible();
+    expect(details.querySelector("time")).toHaveAttribute("datetime", at);
+    expect(details.textContent).not.toMatch(/private-example|\{time\}/);
+    expect(screen.queryByText(copy("speed.skipped", { count: 3 }))).not.toBeInTheDocument();
+    expect(getSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a neutral coverage disclosure for observed sources without reporting missing data", async () => {
+    getSessions.mockResolvedValue({ ...response, data_health: {
+      status: "observed", sources: [{ source: "example", status: "observed", latest_event_at: "2026-07-22T08:15:00Z" }],
+    } });
+    render(<SessionsPage />);
+    const summary = await screen.findByText(copy("sessions.coverage.summary"));
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(summary);
+    expect(within(summary.closest("details")).getByText("example")).toBeVisible();
+    expect(screen.queryByText(copy("sessions.coverage.partial"))).not.toBeInTheDocument();
+  });
+
   it("shows unknown-only Claude session cost as Unpriced instead of free", async () => {
     getSessions.mockResolvedValue({ ...response, session_count: 1, returned_count: 1,
       sessions: [{ ...response.sessions[0], cost_usd: 0, cost_is_partial: true }] });
@@ -237,7 +275,7 @@ describe("SessionsPage", () => {
     expect(screen.getByText("Review release")).toBeInTheDocument();
     expect(screen.getByText("Debug local proxy")).toBeInTheDocument();
     expect(screen.getByText("Reported cost")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Sessions from")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Session date range")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "View statistics for Debug local proxy" }));
     const dshDetails = screen.getByRole("dialog", { name: "Session statistics" });
     expect(within(dshDetails).getByText("Input").parentElement).toHaveTextContent("8.6K");
@@ -314,6 +352,23 @@ describe("SessionsPage", () => {
     await chooseSelect("Filter by session source", "synthetic-agent");
     expect(screen.queryByText("Review release")).toBeNull();
     expect(screen.getByText("New adapter session")).toBeVisible();
+  });
+
+  it("filters Doubao and WorkBuddy separately and marks estimated usage", async () => {
+    getSessions.mockResolvedValue({ ...response, sessions: [
+      { ...zcodeRow, source: "doubao", usage_precision: "estimated", usage_is_incomplete: true,
+        title: "Doubao fixture", session_hash: "doubao-row", resume_command: null },
+      { ...zcodeRow, source: "workbuddy", title: "WorkBuddy fixture",
+        session_hash: "workbuddy-row", resume_command: null },
+    ] });
+    window.history.replaceState(null, "", "/sessions?source=doubao");
+    render(<SessionsPage />);
+    expect(await screen.findByText("Doubao fixture")).toBeVisible();
+    expect(screen.getByText(copy("usage.precision.estimated"))).toBeVisible();
+    expect(screen.queryByText("WorkBuddy fixture")).toBeNull();
+    await chooseSelect("Filter by session source", "WorkBuddy");
+    expect(screen.queryByText("Doubao fixture")).toBeNull();
+    expect(screen.getByText("WorkBuddy fixture")).toBeVisible();
   });
 
   it("filters Antigravity sessions from the source picker and URL", async () => {
@@ -706,8 +761,7 @@ describe("SessionsPage", () => {
     expect(await screen.findByText("Review release")).toBeInTheDocument();
     expect(screen.queryByText("Fix authentication flow")).not.toBeInTheDocument();
     expect(screen.queryByText("Debug local proxy")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Sessions from")).toHaveValue("2026-07-23");
-    expect(screen.getByLabelText("Sessions through")).toHaveValue("2026-07-23");
+    expect(screen.getByLabelText("Session date range")).toHaveTextContent("Jul 23");
     expect(screen.getByRole("button", { name: "Filter by session model" })).toHaveTextContent("gpt-5.6-sol");
     const summary = screen.getByText("Matching sessions").closest("dl");
     expect(within(summary).getByText("8K")).toBeInTheDocument();
@@ -717,12 +771,40 @@ describe("SessionsPage", () => {
     fireEvent.click(await screen.findByRole("option", { name: "tokentracker" }));
     expect(screen.getByText("No matching sessions")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Filter by session model" })).toHaveTextContent("gpt-5.6-sol");
-    expect(screen.getByLabelText("Sessions from")).toHaveValue("2026-07-23");
+    expect(screen.getByLabelText("Session date range")).toHaveTextContent("Jul 23");
 
     fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(await screen.findByText("Fix authentication flow")).toBeInTheDocument();
     expect(screen.getByText("Debug local proxy")).toBeInTheDocument();
     await waitFor(() => expect(getSessions).toHaveBeenCalledTimes(2));
+  });
+
+  it("includes all casing variants in a model drilldown", async () => {
+    window.history.replaceState(null, "", "/sessions?model=GPT-5.6-SOL&sort=tokens");
+    const sessions = [
+      makeThreadSession({ title: "First model spelling", model: "gpt-5.6-sol", own_total_tokens: 100 }),
+      makeThreadSession({ title: "Second model spelling", model: " GPT-5.6-SOL ", own_total_tokens: 200, session_hash: "second-spelling" }),
+      response.sessions[0],
+    ];
+    getSessions.mockResolvedValue({ ...response, sessions });
+    render(<SessionsPage />);
+    await screen.findByText("First model spelling");
+    const rows = screen.getAllByRole("button", { name: /View statistics for/ });
+    expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+      "View statistics for Second model spelling", "View statistics for First model spelling",
+    ]);
+  });
+
+  it("keeps the cached list visible until the background refresh resolves", async () => {
+    let release;
+    getSessions.mockResolvedValueOnce({ ...response, refreshing: true })
+      .mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    render(<SessionsPage />);
+    expect(await screen.findByText("Fix authentication flow")).toBeVisible();
+    expect(getSessions.mock.calls[1][0].awaitInflight).toBe(true);
+    release({ ...response, sessions: [makeThreadSession({ title: "Freshly indexed" })] });
+    expect(await screen.findByText("Freshly indexed")).toBeVisible();
+    expect(screen.queryByText("Fix authentication flow")).not.toBeInTheDocument();
   });
 
   it("filters whole mixed model sessions and recomputes their full own consumption", async () => {
@@ -868,10 +950,12 @@ describe("SessionsPage", () => {
   it("shows custom dates on demand and explains totals through the help control", async () => {
     render(<SessionsPage />);
     await screen.findByText("Fix authentication flow");
-    expect(screen.queryByLabelText("Sessions from")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Session date range")).not.toBeInTheDocument();
     await chooseSelect("Filter by date range", "Custom");
-    expect(screen.getByLabelText("Sessions from")).toHaveValue("");
-    expect(screen.getByLabelText("Sessions through")).toHaveValue("");
+    // Choosing Custom opens the calendar right away, with nothing filtered yet.
+    expect(screen.getByLabelText("Session date range")).toHaveTextContent("Pick a date range");
+    expect(await screen.findByRole("button", { name: "Last 7 days" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     const scope = copy("sessions.summary.scope");
     expect(screen.queryByText(scope)).not.toBeInTheDocument();
     const user = userEvent.setup();

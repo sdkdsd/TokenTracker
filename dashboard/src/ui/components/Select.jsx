@@ -40,6 +40,7 @@ export function Select({
   leadingIcon = null,
   className = "",
   popupClassName = "",
+  positionerClassName = "",
   align = "start",
   matchTriggerWidth = false,
 }) {
@@ -78,7 +79,7 @@ export function Select({
           align={align}
           side="bottom"
           sideOffset={4}
-          className="z-50"
+          className={cn("z-50", positionerClassName)}
         >
           <BaseSelect.Popup
             className={cn(

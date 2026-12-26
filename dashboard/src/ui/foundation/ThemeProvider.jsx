@@ -6,11 +6,14 @@ import {
   subscribeNativeSystemAppearance,
 } from "../../lib/native-bridge.js";
 
+import { safeGetItem, safeSetItem } from "../../lib/safe-browser";
+
 const THEME_STORAGE_KEY = "tokentracker-theme";
+const APPEARANCE_KEY = "tokentracker-appearance";
 
 /**
  * @typedef {"light" | "dark" | "system"} Theme
- * @typedef {{ theme: Theme, setTheme: (theme: Theme) => void, toggleTheme: () => void, resolvedTheme: "light" | "dark" }} ThemeContextValue
+ * @typedef {{ appearance: "glass" | "classic", setAppearance: (value: "classic" | "glass") => void, theme: Theme, setTheme: (theme: Theme) => void, toggleTheme: () => void, resolvedTheme: "light" | "dark" }} ThemeContextValue
  */
 
 /** @type {React.Context<ThemeContextValue | null>} */
@@ -62,6 +65,18 @@ function applyThemeToDOM(resolvedTheme) {
  */
 export function ThemeProvider({ children }) {
   const [theme, setThemeState] = useState(getInitialTheme);
+  // Retain the local edition's classic default. Use the upstream preference
+  // when present, including after a Windows WebView2 profile migration.
+  const [appearance, applyAppearance] = useState(() =>
+    safeGetItem(APPEARANCE_KEY) === "glass" ? "glass" : "classic");
+  const setAppearance = useCallback(value => {
+    const next = value === "glass" ? "glass" : "classic";
+    applyAppearance(next);
+    safeSetItem(APPEARANCE_KEY, next);
+  }, []);
+  useLayoutEffect(() => {
+    document.documentElement.dataset.appearance = appearance;
+  }, [appearance]);
   const [resolvedTheme, setResolvedTheme] = useState(() => {
     if (theme !== "system") return theme;
     if (isNativeWindowsApp()) {
@@ -143,13 +158,7 @@ export function ThemeProvider({ children }) {
 
   const setTheme = useCallback((newTheme) => {
     setThemeState(newTheme);
-    if (typeof window !== "undefined") {
-      try {
-        localStorage.setItem(THEME_STORAGE_KEY, newTheme);
-      } catch {
-        // Ignore localStorage errors
-      }
-    }
+    safeSetItem(THEME_STORAGE_KEY, newTheme);
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -162,8 +171,10 @@ export function ThemeProvider({ children }) {
       setTheme,
       toggleTheme,
       resolvedTheme,
+      appearance,
+      setAppearance,
     }),
-    [theme, setTheme, toggleTheme, resolvedTheme]
+    [theme, setTheme, toggleTheme, resolvedTheme, appearance, setAppearance]
   );
 
   return (

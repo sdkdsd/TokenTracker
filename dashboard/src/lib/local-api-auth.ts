@@ -28,7 +28,7 @@ async function getLocalApiAuthToken(): Promise<string> {
 // Only retry after the service explicitly rejects the old token. A lost
 // response to a successful import or scan is never replayed.
 export async function requestLocalApi(path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
-  if (!/^\/(?:api\/(?:local-usage|scan-roots)|functions\/tokentracker-local-sync)(?:\?|$)/.test(path)) {
+  if (!/^\/(?:api\/(?:local-usage|scan-roots|local-models)|functions\/tokentracker-local-sync)(?:\?|$)/.test(path)) {
     throw new Error("Unknown local API path");
   }
   const encoded = body === undefined ? undefined : JSON.stringify(body);

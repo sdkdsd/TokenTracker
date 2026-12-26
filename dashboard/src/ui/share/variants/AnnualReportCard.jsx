@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { copy } from "../../../lib/copy";
-import { formatTokens, formatCost } from "../build-share-card-data";
+import { formatTokens, formatCost, orbitPeriod } from "../build-share-card-data";
 import { VARIANT_SIZES } from "../share-card-constants";
 
 const CARD_W = VARIANT_SIZES["annual-report"].width;
@@ -148,7 +148,7 @@ export function AnnualReportCard({ data }) {
   const str = streak(data.heatmapWeeks);
   const top = data.topModels[0];
   const bgUrl = useDataUrl("/neon_bg.png"); // inline bg for html-to-image capture
-  const ini = (data.handle||"?")[0].toUpperCase();
+  const ini = Array.from(data.handle || "?")[0].toUpperCase();
   const GAP = 16;
 
   return (
@@ -163,7 +163,7 @@ export function AnnualReportCard({ data }) {
           <div style={{display:"flex",alignItems:"center",gap:16}}>
             <img src="/app-icon.png" alt="" width={64} height={64} style={{width:64,height:64,borderRadius:16,display:"block"}}/>
             <div>
-              <div style={{fontSize:20,fontWeight:500,color:DIM,lineHeight:1.2}}>Token Tracker</div>
+              <div style={{fontSize:20,fontWeight:500,color:DIM,lineHeight:1.2}}>{orbitPeriod(data)}</div>
               <div style={{fontSize:36,fontWeight:700,lineHeight:1.15,color:WHITE}}>{copy("share.card.annual.report_title")}</div>
             </div>
           </div>
@@ -171,7 +171,7 @@ export function AnnualReportCard({ data }) {
             <div style={{width:48,height:48,borderRadius:"50%",background:"linear-gradient(135deg,#4c1d95,#7c3aed)",display:"flex",alignItems:"center",justifyContent:"center",border:"2px solid rgba(255,255,255,0.15)",overflow:"hidden",flexShrink:0}}>
               <span style={{fontSize:20,fontWeight:700,color:WHITE}}>{ini}</span>
             </div>
-            <div style={{fontSize:32,fontWeight:700,color:WHITE}}>{data.handle}</div>
+            <div style={{fontSize:32,fontWeight:700,color:WHITE,maxWidth:438,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{data.handle}</div>
           </div>
         </div>
 
@@ -199,7 +199,7 @@ export function AnnualReportCard({ data }) {
             <div style={{fontSize:22,color:DIM,marginTop:12}}>{copy("share.card.annual.total_tokens")}</div>
           </div>
           <div style={{...GLASS_SM,borderRadius:22,padding:"28px 16px",textAlign:"center"}}>
-            <div style={{fontFamily:F_NUM,fontSize:52,fontWeight:700,color:WHITE,letterSpacing:"-0.02em",lineHeight:1}}>{formatCost(data.totalCost, { currency: data.currency, rate: data.exchangeRate })}</div>
+            <div style={{fontFamily:F_NUM,fontSize:52,fontWeight:700,color:WHITE,letterSpacing:"-0.02em",lineHeight:1}}>{data.costLabel || formatCost(data.totalCost, { currency: data.currency, rate: data.exchangeRate })}</div>
             <div style={{fontSize:22,color:DIM,marginTop:12}}>{copy("share.card.annual.estimated_cost")}</div>
           </div>
         </div>

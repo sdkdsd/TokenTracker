@@ -1,4 +1,5 @@
-const { hasUnknownBackendCost, TOKEN_FIELDS } = require("../claude-backend");
+const { normalizeCostCoverage } = require("../cost-provenance");
+const { hasUnknownBackendCost, routedBackendParts, TOKEN_FIELDS } = require("../claude-backend");
 // Public pricing API. Replaces the hard-coded MODEL_PRICING table that used
 // to live in src/lib/local-api.js. Keeps the same synchronous shape so all
 // existing callers (computeRowCost, /functions/* handlers, tests) work
@@ -55,16 +56,26 @@ function loadSeedSync() {
 
 const seedRaw = loadSeedSync();
 
+const MAX_POSITIVE_CACHE_ENTRIES = 4096;
+
 const state = {
   loaded: false,
+  generation: 0,
   loadingPromise: null,
   revision: 0,
   litellmRawMap: seedRaw, // raw per-token; field shape from LiteLLM JSON
   litellmPerMillionMap: buildLitellmPerMillionMap(seedRaw), // USD/MTok
   source: Object.keys(seedRaw).length ? "seed-snapshot:sync" : null,
   // negativeCache prevents re-walking the LiteLLM map for models we've already
-  // determined are unknown. Cleared on every reload.
+  // determined are unknown; positiveCache avoids repeating normalizers, regexes,
+  // and 2.5k-key scans for known models on every queue row. Both clear on reload.
   negativeCache: new Set(),
+  positiveCache: new Map(),
+  refreshPromise: null,
+  refreshOptions: null,
+  lastRefreshAttempt: 0,
+  fetchedAt: null,
+  refreshFailed: false,
 };
 
 function defaultCachePath() {
@@ -82,9 +93,12 @@ async function ensurePricingLoaded(opts = {}) {
       state.litellmRawMap = data || {};
       state.litellmPerMillionMap = buildLitellmPerMillionMap(state.litellmRawMap);
       state.source = source;
+      state.refreshOptions = { ...opts, cachePath };
+      state.fetchedAt = source === "upstream" ? new Date().toISOString() : null;
       state.loaded = true;
       state.revision += 1;
       state.negativeCache.clear();
+      state.positiveCache.clear();
       return state;
     } finally {
       state.loadingPromise = null;
@@ -94,54 +108,127 @@ async function ensurePricingLoaded(opts = {}) {
   return state.loadingPromise;
 }
 
+// Misses never block a synchronous calculation. Only initialized server processes
+// refresh automatically; a module import (tests, offline tools) does not fetch.
+function refreshPricing(opts = {}) {
+  if (state.refreshPromise) return state.refreshPromise;
+  const now = opts.now ?? Date.now();
+  if (state.lastRefreshAttempt && now - state.lastRefreshAttempt < 60_000) return Promise.resolve(false);
+  state.lastRefreshAttempt = now;
+  const generation = state.generation;
+  const options = { ...(state.refreshOptions || {}), ...opts };
+  state.refreshPromise = (async () => {
+    try {
+      const result = await loadLitellmData({ ...options, cachePath: options.cachePath || defaultCachePath(), ttlMs: 0 });
+      if (generation !== state.generation) return false;
+      if (result.source !== "upstream") { state.refreshFailed = true; return false; }
+      const map = buildLitellmPerMillionMap(result.data);
+      if (!Object.keys(map).length) { state.refreshFailed = true; return false; }
+      state.litellmRawMap = result.data;
+      state.litellmPerMillionMap = map;
+      state.source = result.source;
+      state.fetchedAt = new Date().toISOString();
+      state.refreshFailed = false;
+      state.revision += 1;
+      state.negativeCache.clear();
+      state.positiveCache.clear();
+      return true;
+    } catch (_) { if (generation === state.generation) state.refreshFailed = true; return false; }
+    finally { if (generation === state.generation) state.refreshPromise = null; }
+  })();
+  return state.refreshPromise;
+}
+
+function getPricingHealth() {
+  return { source: state.source, revision: state.revision, fetched_at: state.fetchedAt,
+    refreshing: !!state.refreshPromise, status: state.refreshFailed || (state.fetchedAt && Date.now() - Date.parse(state.fetchedAt) > 24 * 60 * 60_000) ? "stale" : state.fetchedAt ? "fresh" : "cached",
+    known_models: Object.keys(state.litellmPerMillionMap).length };
+}
+
 // For tests: drop loaded state so a fresh call can re-load. Seeds with the
 // bundled snapshot so getModelPricing() still works without ensurePricingLoaded.
 function resetPricingForTests() {
+  state.generation += 1;
   state.loaded = false;
+  state.refreshOptions = null;
+  state.lastRefreshAttempt = 0;
+  state.refreshFailed = false;
+  state.fetchedAt = null;
+  state.refreshPromise = null;
   state.loadingPromise = null;
   state.litellmRawMap = seedRaw;
   state.litellmPerMillionMap = buildLitellmPerMillionMap(seedRaw);
   state.source = Object.keys(seedRaw).length ? "seed-snapshot:sync" : null;
   state.revision += 1;
   state.negativeCache.clear();
+  state.positiveCache.clear();
 }
 
 function getPricingRevision() {
   return state.revision;
 }
 
+function resolveLookupSource(opts) {
+  if (typeof opts === "string") return opts.toLowerCase();
+  if (opts && typeof opts.source === "string") return opts.source.toLowerCase();
+  return null;
+}
+
+function cachePositiveLookup(cacheKey, result) {
+  const promotionEndsAtMs = result.value?.ultrafast_promotion_ends_at
+    ? Date.parse(result.value.ultrafast_promotion_ends_at)
+    : NaN;
+  const entry = {
+    hit: true,
+    source: result.source,
+    value: result.value,
+    promotionEndsAtMs,
+  };
+  if (state.positiveCache.has(cacheKey)) {
+    state.positiveCache.delete(cacheKey);
+  } else if (state.positiveCache.size >= MAX_POSITIVE_CACHE_ENTRIES) {
+    state.positiveCache.delete(state.positiveCache.keys().next().value);
+  }
+  state.positiveCache.set(cacheKey, entry);
+  return entry;
+}
+
 function getModelPricing(model, opts = {}) {
   if (!model) return ZERO_PRICING;
-  let lookupSource = null;
-  if (typeof opts === "string") {
-    lookupSource = opts.toLowerCase();
-  } else if (typeof opts.source === "string") {
-    lookupSource = opts.source.toLowerCase();
-  }
+  const lookupSource = resolveLookupSource(opts);
   const cacheKey = lookupSource ? `${lookupSource}\0${model}` : model;
-  if (state.negativeCache.has(cacheKey)) return ZERO_PRICING;
+  if (state.negativeCache.has(cacheKey)) {
+    if (state.refreshOptions) void refreshPricing();
+    return ZERO_PRICING;
+  }
 
-  const result = lookupPricing(model, {
-    curated: curatedOverrides,
-    litellm: state.litellmPerMillionMap,
-    source: lookupSource,
-  });
-  if (result.hit) {
-    const value = result.value;
-    // Price the recorded bucket, not today's date, across the GPT-6.2 launch
-    // promotion. Undated model displays use the currently effective multiplier.
-    const at = typeof opts === "object" ? opts.at : undefined;
+  let cached = state.positiveCache.get(cacheKey);
+  if (!cached) {
+    const result = lookupPricing(model, {
+      curated: curatedOverrides,
+      litellm: state.litellmPerMillionMap,
+      source: lookupSource,
+    });
+    if (!result.hit) {
+      state.negativeCache.add(cacheKey);
+      if (state.refreshOptions) void refreshPricing();
+      return ZERO_PRICING;
+    }
+    cached = cachePositiveLookup(cacheKey, result);
+  }
+
+  const value = cached.value;
+  // Price the recorded bucket, not today's date, across the GPT-6.2 launch
+  // promotion. Undated model displays use the currently effective multiplier.
+  if (Number.isFinite(cached.promotionEndsAtMs)) {
+    const at = typeof opts === "object" && opts !== null ? opts.at : undefined;
     const parsed = at == null ? NaN : Date.parse(at);
     const timestamp = Number.isFinite(parsed) ? parsed : Date.now();
-    if (value.ultrafast_promotion_ends_at &&
-        timestamp >= Date.parse(value.ultrafast_promotion_ends_at)) {
+    if (timestamp >= cached.promotionEndsAtMs) {
       return { ...value, ultrafast_multiplier: value.ultrafast_regular_multiplier };
     }
-    return value;
   }
-
-  state.negativeCache.add(cacheKey);
-  return ZERO_PRICING;
+  return { ...value };
 }
 
 // Callers hit this once per queue row, and a miss walks the whole LiteLLM map,
@@ -165,6 +252,7 @@ function getModelPricingInfo(model, opts = {}) {
     info = computeModelPricingInfo(model, opts, sourceKey);
     pricingInfoCache.entries.set(cacheKey, info);
   }
+  if (info.status === "unpriced" && state.refreshOptions) void refreshPricing();
   // The info cache must not freeze a time-limited speed promotion.
   const rates = info.ultrafast_multiplier == null ? null : getModelPricing(model, opts);
   return { ...info, ...(rates ? { ultrafast_multiplier: rates.ultrafast_multiplier } : null) };
@@ -177,16 +265,23 @@ function computeModelPricingInfo(model, opts, sourceKey) {
   if (LOCAL_INFERENCE_SOURCES.has(sourceKey) || PI_SUBSCRIPTION_SOURCES.has(sourceKey)) {
     return { status: "free", source: LOCAL_INFERENCE_SOURCES.has(sourceKey) ? "local_inference" : "subscription", ...ZERO_PRICING };
   }
-  const result = lookupPricing(model, {
-    curated: curatedOverrides,
-    litellm: state.litellmPerMillionMap,
-    source: sourceKey,
-  });
+  const positiveKey = model ? (sourceKey ? `${sourceKey}\0${model}` : model) : "";
+  let result = positiveKey ? state.positiveCache.get(positiveKey) : null;
+  if (!result) {
+    result = lookupPricing(model, {
+      curated: curatedOverrides,
+      litellm: state.litellmPerMillionMap,
+      source: sourceKey,
+    });
+    if (result.hit && positiveKey) {
+      cachePositiveLookup(positiveKey, result);
+    }
+  }
   const rates = getModelPricing(model, opts);
   return {
     status: !result.hit ? "unpriced" : [rates.input, rates.output, rates.cache_read, rates.cache_write]
       .some((value) => Number(value) > 0) ? "priced" : "free",
-    source: result.hit ? result.source : null,
+    source: result.hit || result.source === "ambiguous" ? result.source : null,
     input: Number(rates.input) || 0,
     output: Number(rates.output) || 0,
     cache_read: Number(rates.cache_read) || 0,
@@ -257,6 +352,8 @@ function getRowPricing(row) {
 // again here would double-bill every reasoning token. Cline is the same: its
 // `outputTokens` is the AI SDK total (text + reasoning), so
 // reasoning_output_tokens is a subset marker, never a second line item.
+// free-pi follows the pi usage contract: `usage.reasoning` is a subset of
+// `output`, and its parser already excludes it from the fallback total.
 function reasoningFoldsIntoOutput(row) {
   return (
     row.source === "codex" ||
@@ -264,7 +361,8 @@ function reasoningFoldsIntoOutput(row) {
     row.source === "every-code" ||
     row.source === "omo" ||
     row.source === "cline" ||
-    row.source === "muse"
+    row.source === "muse" ||
+    row.source === "free-pi"
   );
 }
 
@@ -281,7 +379,22 @@ function rowSubsetContext(row, reasoningIncludedInOutput) {
   const usesOpenAILongContextTier =
     model === "gpt-5.6" || model.includes("gpt-5.6-sol") || model.includes("gpt-6-astra") ||
     model.includes("gpt-6-sol") || model.includes("gpt-6.1-sol") ||
-    model.includes("gpt-6.1-terra") || /gpt-6[.-]2-(?:astra|sol)/.test(model);
+    model.includes("gpt-6.1-terra") || /gpt-6[.-]2-(?:astra|sol)/.test(model) ||
+    (/gpt-6[.-]3-(?:astra-law|astra-healthcare|astra)(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?|-fast)?$/.test(model) &&
+      // Batch/Flex delivery SKUs are not Standard requests; never add the long premium.
+      !/(?:^|[-/:_\s.(])(?:batch|flex)(?:$|[-/:_\s.)])/i.test(model)) ||
+    // GPT-6.1 Terra Healthcare long-context tier, including the dashed
+    // gpt-6-1-terra-healthcare form (base dashed gpt-6-1-terra is pre-existing
+    // and unchanged). Same confirmed alias set as the lookup matcher.
+    /(?:^|[^a-z0-9])gpt-6[.-]1-terra-healthcare(?:(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?)|-fast)?$/.test(model) ||
+    // GPT-6 Luna Healthcare long-context tier. Base gpt-6-luna is pre-existing
+    // and unchanged (no long-context premium applied).
+    /(?:^|[^a-z0-9])gpt-6-luna-healthcare(?:(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?)|-fast)?$/.test(model) ||
+    // OpenAI Cyber long-context tier (>272K input: 2x input/cache, 1.5x output)
+    // for gpt-6.2-cyber and gpt-6-cyber, same alias set as the lookup matcher.
+    // gpt-5.6-cyber has no published long-context tier (max input 272K).
+    (/(?:^|[^a-z0-9])(?:gpt-6[.-]2-cyber|gpt-6-cyber)(?![0-9])(?:-(?:thinking|minimal|low|medium|high|xhigh|max))*$/.test(model) &&
+      !/(?:^|[-/:_\s.(])(?:batch|flex)(?:$|[-/:_\s.)])/i.test(model));
   // Both premium families below read "observed subset" columns: how much of the
   // row's own token columns came from requests with a given property. They are
   // annotations, never addends — total_tokens stays the sum of the base columns
@@ -359,6 +472,18 @@ function speedTierSubsetCost(row, prefix, pricing, ctx) {
 // computeRowCost in src/lib/local-api.js. Moved here so vite mock + local
 // server share one source of truth.
 function computeRowCost(row) {
+  if (row?.source === "grok") {
+    const grokModel = String(row?.model || "").toLowerCase();
+    if (grokModel.includes("build-free") || grokModel.includes("free-tier") || grokModel.endsWith("-free")) return 0;
+  }
+  const coverage = normalizeCostCoverage(row?.cost_coverage);
+  if (coverage && ["cursor", "grok"].includes(row?.source)) {
+    // Only uncovered tokens are estimated. Never apply a complete bucket's
+    // premiums to a partial subset, or replace an explicit reported zero.
+    const unreported = { source: row.source, model: row.model, hour_start: row.hour_start,
+      ...Object.fromEntries(Object.entries(coverage.unreported_tokens).map(([key, value]) => [key, Math.min(value, Math.max(0, Number(row[key]) || 0))])) };
+    return coverage.reported_usd + (coverage.missing_events > 0 ? computeRowCost(unreported) : 0);
+  }
   if (hasUnknownBackendCost(row)) {
     // Existing totals without provenance retain their historical estimate. Only
     // the custom-gateway subset is excluded from model pricing.
@@ -368,6 +493,20 @@ function computeRowCost(row) {
       for (const field of TOKEN_FIELDS) priced[field] = Math.max(0, (priced[field] || 0) - (part[field] || 0));
     }
     return computeRowCost(priced);
+  }
+  // A router agent (pi) keeps the backend each turn went through on the row,
+  // each part carrying the source the hourly queue gives it. Bill every part
+  // by its own source — a Copilot-routed turn is not an Anthropic API bill —
+  // and whatever has no backend by the row's. The token totals stay the row's.
+  const routed = routedBackendParts(row);
+  if (routed.length > 0) {
+    const rest = { ...row, backend_usage: undefined };
+    let routedCost = 0;
+    for (const part of routed) {
+      routedCost += computeRowCost({ ...rest, source: part.source, ...Object.fromEntries(TOKEN_FIELDS.map((field) => [field, part[field]])) });
+      for (const field of TOKEN_FIELDS) rest[field] = Math.max(0, (Number(rest[field]) || 0) - (Number(part[field]) || 0));
+    }
+    return routedCost + (TOKEN_FIELDS.some((field) => rest[field] > 0) ? computeRowCost(rest) : 0);
   }
   if (LOCAL_INFERENCE_SOURCES.has(String(row?.source || "").toLowerCase())) return 0;
   // Pi can route a turn through a subscription-backed Copilot provider. Pi's
@@ -491,6 +630,7 @@ function speedTierCost(row, prefix, multiplierKey) {
 // computeRowCost(row) by construction (issue #886: surface the Fast/Ultrafast
 // split that the parser already records).
 function computeRowTierCosts(row) {
+  if (normalizeCostCoverage(row?.cost_coverage)) return { priority: 0, ultrafast: 0 };
   if (!row || typeof row !== "object") return { standard: 0, priority: 0, ultrafast: 0 };
   const priority = speedTierCost(row, SPEED_TIERS[0].prefix, SPEED_TIERS[0].multiplierKey);
   const ultrafast = speedTierCost(row, SPEED_TIERS[1].prefix, SPEED_TIERS[1].multiplierKey);
@@ -508,6 +648,8 @@ const MODEL_PRICING = curatedOverrides.exact;
 
 module.exports = {
   ensurePricingLoaded,
+  refreshPricing,
+  getPricingHealth,
   getPricingRevision,
   getModelPricing,
   getModelPricingInfo,

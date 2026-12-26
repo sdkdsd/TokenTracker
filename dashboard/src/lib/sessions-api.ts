@@ -114,7 +114,7 @@ export interface SessionRow {
   combined_cost_usd: number;
   cost_usd: number;
   cost_source: "provider_reported" | "model_pricing" | "mixed" | null;
-  usage_precision: "reported" | "reported_incomplete" | "mixed" | "unavailable" | null;
+  usage_precision: "estimated" | "reported" | "reported_incomplete" | "mixed" | "unavailable" | null;
   usage_is_incomplete: boolean;
   cost_is_partial: boolean;
   usage_events: number;
@@ -140,7 +140,29 @@ export interface SessionFacets {
   models: string[];
 }
 
+export interface SessionDataHealth {
+  scope: "local_sessions";
+  status: "partial" | "observed" | "unknown";
+  checked_at: string | null;
+  latest_event_at: string | null;
+  complete_through: null;
+  skipped_units: number;
+  discovery_failed_units: number;
+  sources: {
+    source: SessionSource;
+    status: "partial" | "observed" | "not_observed";
+    discovered_units: number;
+    failed_units: number;
+    discovery_failed_units: number;
+    latest_event_at: string | null;
+  }[];
+}
+
 export interface SessionsResponse {
+  skipped_files?: number;
+  data_health?: SessionDataHealth;
+  stale?: boolean;
+  refreshing?: boolean;
   from: string;
   to: string;
   available: boolean;
@@ -158,6 +180,7 @@ interface FetchOptions {
   to?: string;
   limit?: number;
   refresh?: boolean;
+  awaitInflight?: boolean;
   sessionHash?: string;
   includeBuckets?: boolean;
   includeModelDetail?: boolean;
@@ -169,6 +192,7 @@ export async function getSessions(options: FetchOptions = {}): Promise<SessionsR
   if (options.to) url.searchParams.set("to", options.to);
   if (options.sessionHash) url.searchParams.set("session_hash", options.sessionHash);
   if (options.limit) url.searchParams.set("limit", String(options.limit));
+  if (options.awaitInflight) url.searchParams.set("await_inflight", "1");
   if (options.refresh) url.searchParams.set("refresh", "1");
   if (options.includeBuckets === false) url.searchParams.set("include_buckets", "0");
   if (options.includeModelDetail === false) url.searchParams.set("include_model_detail", "0");

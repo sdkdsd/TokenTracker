@@ -31,7 +31,10 @@ async function checkBridge(origin, env) {
     await page.addInitScript({ content: `
       window.chrome ??= {};
       window.messages = [];
-      const native = { launchAtLoginSupported: true, launchAtLogin: false, version: "1.5.24" };
+      const native = {
+        launchAtLoginSupported: true, launchAtLogin: false, version: "1.5.70",
+        launchSilentlySupported: true, launchSilently: false, quitOnCloseSupported: true, quitOnClose: false,
+      };
       const dispatch = (name, detail) => queueMicrotask(() =>
         window.dispatchEvent(new CustomEvent(name, { detail: { ...detail } })));
       chrome.webview = { postMessage(json) {
@@ -41,11 +44,12 @@ async function checkBridge(origin, env) {
           delete m.content;
           dispatch("tokentracker:local-export-result", { requestId: m.requestId, saved: true, filename: m.filename });
         }
-        if (m.type === "setSetting" && m.key === "launchAtLogin") native.launchAtLogin = m.value;
+        if (m.type === "setSetting" && ["launchAtLogin", "launchSilently", "quitOnClose"].includes(m.key))
+          native[m.key] = m.value;
         if (["setSetting", "getSettings"].includes(m.type)) dispatch("native:settings", native);
         window.messages.push(m);
       }};
-      (${source})(${JSON.stringify(origin)}, ["tokentracker-theme", "tokentracker-locale", "tt.tokenUnitSystem"],
+      (${source})(${JSON.stringify(origin)}, ["tokentracker-theme", "tokentracker-appearance", "tokentracker-locale", "tt.tokenUnitSystem", "tt.overviewPeriod", "tt:trend-view"],
         {"tokentracker-theme":"light","tokentracker-locale":"en"});
     ` });
     const summary = () => page.waitForResponse(r =>
@@ -59,9 +63,21 @@ async function checkBridge(origin, env) {
     await afterScan;
     assert.equal(browserScans, 0, "The dashboard must not compete with the native startup scan.");
     await page.locator('header nav a[href="/settings"]').click();
+    await page.getByRole("group", { name: "Opening range" }).getByRole("button", { name: "Week" }).click();
+    await page.waitForFunction(() => window.messages.some(m => m.key === "tt.overviewPeriod" && m.value === "week"));
     await page.getByRole("button", { name: "Dark", exact: true }).click();
     await page.waitForFunction(() => document.documentElement.classList.contains("dark")
       && window.messages.some(m => m.type === "preference" && m.key === "tokentracker-theme" && m.value === "dark"));
+    const glass = page.getByRole("switch", { name: "Liquid Glass" });
+    assert.equal(await glass.isChecked(), false);
+    await glass.click();
+    await page.waitForFunction(() => document.documentElement.dataset.appearance === "glass"
+      && window.messages.some(m => m.key === "tokentracker-appearance" && m.value === "glass"));
+    assert.notEqual(await page.locator("[data-tt-segmented]").first().evaluate(
+      node => getComputedStyle(node).backdropFilter), "none");
+    await glass.click();
+    await page.waitForFunction(() => document.documentElement.dataset.appearance === "classic"
+      && window.messages.some(m => m.key === "tokentracker-appearance" && m.value === "classic"));
     const appearance = isDark => page.evaluate(dark => window.dispatchEvent(
       new CustomEvent("native:systemAppearanceChanged", { detail: { isDark: dark } })), isDark);
     // A pinned theme survives a system change. System mode tracks it in both directions.
@@ -78,6 +94,34 @@ async function checkBridge(origin, env) {
     await page.locator("#settings-nav-native-app").click();
     await page.getByRole("switch", { name: /launch at/i }).click();
     await page.waitForFunction(() => window.messages.some(m => m.key === "launchAtLogin" && m.value === true));
+    for (const [name, key] of [["Start in the tray", "launchSilently"], ["Quit when closing the dashboard", "quitOnClose"]]) {
+      const toggle = page.getByRole("switch", { name });
+      assert.equal(await toggle.isChecked(), false);
+      await toggle.click();
+      await page.waitForFunction(k => window.messages.some(m => m.key === k && m.value === true), key);
+      assert.equal(await toggle.isChecked(), true);
+    }
+    await page.locator("#settings-nav-paths").click();
+    const split = page.getByRole("switch", { name: "Separate Claude Code profiles" });
+    await split.click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByText("Saved. Refresh usage to scan.").waitFor();
+    assert.equal(await split.isChecked(), true);
+    await page.setViewportSize({ width: 560, height: 400 });
+    await page.locator("#settings-nav-local-models").click();
+    const doubao = page.getByRole("switch", { name: "Doubao sessions and usage" });
+    const ollama = page.getByRole("switch", { name: "Record Ollama usage" });
+    await page.locator('#settings-panel-local-models button[role="switch"]:enabled').first().waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true,
+      "Optional source settings should fit a narrow Windows window.");
+    assert.equal(await doubao.isChecked(), false);
+    assert.equal(await ollama.isChecked(), false);
+    await doubao.click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByText(/Saved. Refresh to scan Doubao/).waitFor();
+    assert.equal(await doubao.isChecked(), true);
+    assert.equal(await ollama.isChecked(), false);
+    await page.setViewportSize({ width: 1366, height: 860 });
     await page.locator("#settings-nav-local-data").click();
     await page.getByRole("button", { name: /export this device/i }).click();
     await page.waitForFunction(() => window.messages.some(m =>
@@ -88,7 +132,7 @@ async function checkBridge(origin, env) {
     assert.equal(await page.evaluate(() => window.messages.some(m => m.key === "unrelated")), false);
     assert.deepEqual(errors, []);
     assert.deepEqual(offOrigin, []);
-    console.log("Chromium WebView2 bridge simulation passed. Native refresh, theme, startup, local export, quit, no external page requests.");
+    console.log("Chromium WebView2 bridge simulation passed. Native refresh, theme, opening range, startup, quit on close, profile split, optional sources, local export, quit, no external page requests.");
   } finally {
     await browser.close();
   }

@@ -814,40 +814,100 @@ html.native-windows-app .tt-native-glass-shell aside[data-native-sidebar] {
 }
 
 /* ========================================
-   DateRangePicker — black/white selection
+   DatePicker: ink ends joined by a light wash
    ======================================== */
-/* Range start/end/middle share black fill */
-.rdp-selected {
-  background: var(--oai-black) !important;
-  border-radius: 0 !important;
+.tt-cal {
+  --tt-cal-wash: var(--oai-gray-100);
 }
-.rdp-selected .rdp-day-btn {
-  background: transparent !important;
-  color: #fff !important;
-  border-radius: 0 !important;
+:root.dark .tt-cal {
+  --tt-cal-wash: var(--oai-gray-200);
 }
-/* Only round the outer edge of start/end */
-.rdp-range-start {
-  border-radius: 8px 0 0 8px !important;
+.tt-cal-day {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  padding: 0;
 }
-.rdp-range-end {
-  border-radius: 0 8px 8px 0 !important;
+.tt-cal-start::before,
+.tt-cal-middle::before,
+.tt-cal-end::before {
+  content: "";
+  position: absolute;
+  inset: 2px 0;
+  background: var(--tt-cal-wash);
 }
-/* Single day selected (start == end) */
-.rdp-range-start.rdp-range-end {
-  border-radius: 8px !important;
+.tt-cal-start::before {
+  left: 50%;
 }
-:root.dark .rdp-selected {
-  background: var(--oai-white) !important;
+.tt-cal-end::before {
+  right: 50%;
 }
-:root.dark .rdp-selected .rdp-day-btn {
-  background: transparent !important;
-  color: var(--oai-black) !important;
+.tt-cal-start.tt-cal-end::before {
+  display: none;
 }
-/* Range middle inherits from .rdp-selected above */
-/* Navigation chevron arrows — dark mode */
-:root.dark .rdp-oai svg.rdp-chevron {
-  fill: var(--oai-gray-400);
+.tt-cal-middle:first-child::before,
+.tt-cal-end:first-child::before {
+  border-radius: 999px 0 0 999px;
+}
+.tt-cal-middle:last-child::before,
+.tt-cal-start:last-child::before {
+  border-radius: 0 999px 999px 0;
+}
+.tt-cal-button {
+  position: absolute;
+  inset: 2px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--oai-black);
+  transition: background-color 120ms ease;
+}
+.tt-cal-button:hover {
+  background: var(--tt-cal-wash);
+}
+.tt-cal-today .tt-cal-button {
+  font-weight: 600;
+}
+.tt-cal-today .tt-cal-button::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 999px;
+  background: var(--brand-primary);
+}
+.tt-cal-selected:not(.tt-cal-middle) .tt-cal-button {
+  background: var(--oai-black);
+  color: var(--oai-white);
+  font-weight: 600;
+}
+.tt-cal-disabled .tt-cal-button {
+  opacity: 0.3;
+  pointer-events: none;
+}
+/* The global reset removes Tailwind rings; the calendar still needs one. */
+.tt-cal button:focus-visible {
+  box-shadow: 0 0 0 2px var(--oai-gray-400);
+}
+
+.tt-period-calendar { display: none; }
+@media (max-width: 640px) {
+  .tt-period-row { flex-wrap: wrap; }
+  .tt-period-actions { flex-wrap: wrap; justify-content: end; }
+  .tt-period-tabs { flex: 1 1 auto; }
+  .tt-period-tabs > button { padding-inline: .5rem; }
+  .tt-period-calendar { display: block; }
+  .tt-period-custom, .tt-share-label { display: none; }
+  .tt-period-actions button[aria-label] { padding-inline: .5rem; }
+  .tt-trend-toolbar { row-gap: .5rem; }
+}
+@media (max-height: 620px) {
+  .tt-trend-summary { max-height: 40%; }
+  .tt-trend-toolbar { margin-bottom: 12px; }
+  .tt-trend-chart { min-height: 180px; }
 }
 
 /* ========================================
@@ -896,5 +956,46 @@ html.native-windows-app .tt-native-glass-shell aside[data-native-sidebar] {
   :root.dark .oai-panel--strong,
   :root.dark .oai-card--accent {
     background: linear-gradient(180deg, oklch(28% 0.004 145) 0%, oklch(24% 0.003 145) 100%);
+  }
+}
+
+/* The Windows edition uses the WebView's compositor. No canvas animation,
+   extra runtime or transparent native window is needed for these controls. */
+@media (forced-colors: none) and (prefers-reduced-transparency: no-preference) {
+  html[data-appearance="glass"] {
+    --tt-control-surface: rgb(248 250 252 / 70%);
+    --tt-control-edge: rgb(15 23 42 / 15%);
+    --tt-control-sheen: rgb(255 255 255 / 80%);
+    --tt-control-selected: rgb(255 255 255 / 92%);
+  }
+  html.dark[data-appearance="glass"] {
+    --tt-control-surface: rgb(55 59 66 / 70%);
+    --tt-control-edge: rgb(255 255 255 / 16%);
+    --tt-control-sheen: rgb(255 255 255 / 12%);
+    --tt-control-selected: rgb(81 85 94 / 86%);
+  }
+  html[data-appearance="glass"] :is([data-tt-segmented], [role="combobox"],
+    [data-tt-button="secondary"], .tt-period-tabs, input[type="search"]) {
+    background: linear-gradient(165deg, var(--tt-control-sheen), transparent 65%), var(--tt-control-surface);
+    border-color: var(--tt-control-edge);
+    border-radius: 1rem;
+    box-shadow: inset 0 1px var(--tt-control-sheen), inset 0 0 0 1px var(--tt-control-edge), 0 2px 6px rgb(0 0 0 / 7%);
+    backdrop-filter: blur(12px) saturate(125%);
+  }
+  html[data-appearance="glass"] :is([data-tt-segmented], .tt-period-tabs) > button {
+    border-radius: 0.9rem;
+  }
+  html[data-appearance="glass"] :is([data-tt-segmented] > button[aria-pressed="true"],
+    .tt-period-tabs button[aria-selected="true"]) {
+    background: var(--tt-control-selected);
+    color: var(--color-oai-black, #111827);
+  }
+  html.dark[data-appearance="glass"] :is([data-tt-segmented] > button[aria-pressed="true"],
+    .tt-period-tabs button[aria-selected="true"]) {
+    color: #f9fafb;
+  }
+  html[data-appearance="glass"] :is([data-tt-button], [role="combobox"], [role="tab"], [data-tt-segmented] button):focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 2px;
   }
 }

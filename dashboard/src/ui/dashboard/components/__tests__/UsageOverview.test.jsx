@@ -1007,3 +1007,16 @@ describe("UsageOverview", () => {
     expect(screen.getByText(/Active without token data:/)).toBeVisible();
   });
 });
+
+it("marks estimated counters and partial model amounts in the provider list", async () => {
+  const user = userEvent.setup();
+  render(<UsageOverview period="month" periods={[]} summaryValue="100" fleetData={[{
+    source: "doubao", label: "DOUBAO", usage: 100, totalPercent: "100", usd: 1, usagePrecision: "mixed",
+    models: [{ name: "sample", share: 100, usage: 100, cost: 1, usagePrecision: "estimated", costSource: "mixed",
+      pricing: { status: "unpriced" }, tokens: { input: 100 } }],
+  }]} />);
+  expect(screen.getByText(copy("usage.precision.mixed"))).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /Doubao/i }));
+  expect(screen.getByText(copy("usage.precision.estimated"))).toBeVisible();
+  expect(screen.getByText(/≥.*1\.00/)).toBeVisible();
+});

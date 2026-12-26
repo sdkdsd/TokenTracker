@@ -22,6 +22,7 @@ describe("main-card cost presentation", () => {
   it.each([
     ["free", { ...unknown, pricing: { status: "free" } }],
     ["provider reported", { ...unknown, cost_source: "provider_reported" }],
+    ["allocated", { ...unknown, cost_source: "allocated" }],
     ["zero-token", { ...unknown, totals: { total_tokens: 0 } }],
     ["legacy metadata", { totals: { total_tokens: 100 } }],
   ])("preserves %s cases", (_name, model) => {

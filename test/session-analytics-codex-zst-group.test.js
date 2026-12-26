@@ -68,3 +68,37 @@ test("discoverSessionFiles groups live and compressed Codex archives by session 
     await fsp.rm(home, { recursive: true, force: true });
   }
 });
+
+test("a newly unreadable Codex archive preserves the active copy, retry marker and previous index", async (t) => {
+  const { buildSessionAnalytics, resolveSessionSidecarPath } = require("../src/lib/session-analytics");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tt-archive-retry-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const uuid = "019c26ca-e6bb-7e00-b33a-2ac67a11ddb9";
+  const file = path.join(home, ".codex", "sessions", "rollout-" + uuid + ".jsonl");
+  const archive = path.join(home, ".codex", "archived_sessions", path.basename(file) + ".zst");
+  for (const name of [file, archive]) fs.mkdirSync(path.dirname(name), { recursive: true });
+  const delta = { input_tokens: 10, output_tokens: 50, total_tokens: 60 };
+  const text = [
+    { timestamp: "2026-06-09T10:00:00Z", type: "session_meta", payload: { id: uuid } },
+    { timestamp: "2026-06-09T10:01:00Z", type: "event_msg", payload: {
+      type: "token_count", info: { last_token_usage: delta, total_token_usage: delta },
+    } },
+  ].map(JSON.stringify).join("\n") + "\n";
+  fs.writeFileSync(file, text);
+  const initial = await buildSessionAnalytics({ home });
+  assert.equal(initial[0].total_tokens, 60);
+  const index = resolveSessionSidecarPath(home);
+  const before = fs.readFileSync(index);
+  fs.writeFileSync(archive, "damaged archive");
+  const partial = await buildSessionAnalytics({ home, recheck: true });
+  assert.equal(partial.skippedFiles, 1);
+  assert.equal(partial[0].total_tokens, 60);
+  assert.deepEqual(fs.readFileSync(index), before);
+  assert.equal(fs.existsSync(index + ".meta.json.codex-incomplete"), true);
+  fs.writeFileSync(archive, await compressZstd(Buffer.from(text)));
+  const recovered = await buildSessionAnalytics({ home });
+  assert.equal(recovered.skippedFiles, 0);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].total_tokens, 60);
+  assert.equal(fs.existsSync(index + ".meta.json.codex-incomplete"), false);
+});

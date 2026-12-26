@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
+import copyRegistry from "virtual:tokentracker-copy-registry";
+import frCore from "../content/i18n/fr/core.json";
+import frDashboard from "../content/i18n/fr/dashboard.json";
+import { copy, getCopyLocale, setCopyLocale } from "./copy";
 import {
   DE_LOCALE,
   EN_LOCALE,
+  FR_LOCALE,
   JA_LOCALE,
   KO_LOCALE,
   ZH_CN_LOCALE,
@@ -46,8 +51,15 @@ describe("resolvePreferredLocale (system / Default)", () => {
     expect(resolvePreferredLocale(SYSTEM_LOCALE, ["de-AT"])).toBe(DE_LOCALE);
   });
 
+  it("recognizes French regional variants and explicit French preferences", () => {
+    expect(resolvePreferredLocale(SYSTEM_LOCALE, ["fr-FR", "en-US"])).toBe(FR_LOCALE);
+    expect(resolvePreferredLocale(SYSTEM_LOCALE, ["fr_CA"])).toBe(FR_LOCALE);
+    expect(resolvePreferredLocale(FR_LOCALE, ["ja-JP"])).toBe(FR_LOCALE);
+    expect(normalizeResolvedLocale(" FR-BE ")).toBe(FR_LOCALE);
+  });
+
   it("uses English for any other unsupported primary language", () => {
-    expect(resolvePreferredLocale(SYSTEM_LOCALE, ["fr-FR"])).toBe(EN_LOCALE);
+    expect(resolvePreferredLocale(SYSTEM_LOCALE, ["francais", "fr-FR"])).toBe(EN_LOCALE);
     expect(resolvePreferredLocale(SYSTEM_LOCALE, ["it-IT"])).toBe(EN_LOCALE);
   });
 
@@ -75,5 +87,32 @@ describe("normalizeResolvedLocale", () => {
     expect(normalizeResolvedLocale("de")).toBe(DE_LOCALE);
     expect(normalizeResolvedLocale("en")).toBe(EN_LOCALE);
     expect(normalizeResolvedLocale(null)).toBe(EN_LOCALE);
+  });
+});
+
+describe("French on the local dashboard", () => {
+  it("translates exactly the local registry and preserves each interpolation field", () => {
+    const translations = { ...frCore, ...frDashboard };
+    const fields = (value: string) => [...new Set(value.match(/\{\{\w+\}\}/g))].sort();
+    expect(Object.keys(translations).sort()).toEqual(Object.keys(copyRegistry).sort());
+    for (const [key, text] of Object.entries(translations)) {
+      expect(text.trim(), key).not.toBe("");
+      expect(fields(text), key).toEqual(fields(copyRegistry[key]));
+    }
+  });
+
+  it("uses French for sessions, timing, local sources and offline error recovery", () => {
+    const previous = getCopyLocale();
+    try {
+      setCopyLocale("fr-CA");
+      expect(copy("sessions.page.refresh")).toBe("Actualiser les sessions");
+      expect(copy("speed.basis", { tokens: 60, seconds: 3 })).toBe("60 tokens de sortie en 3 s");
+      expect(copy("usage.precision.estimated")).toBe("Tokens estimés");
+      expect(copy("local.doubao")).toContain("Sessions");
+      expect(copy("dashboard.sync.qoder_unreadable")).toContain("droits d’accès");
+      expect(copy("dashboard.sync.cursor_export_failed")).toContain("paramètres locaux de Cursor");
+    } finally {
+      setCopyLocale(previous);
+    }
   });
 });

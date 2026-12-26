@@ -622,3 +622,32 @@ describe("request-only providers (issue 948)", () => {
     expect(top).toEqual([]);
   });
 });
+
+it("keeps token precision independent from charge provenance across providers", () => {
+  const source = (name: string, precision: string, cost: number, costSource: string) => {
+    const totals = { input_tokens: 800, total_tokens: 800, total_cost_usd: cost };
+    return {
+      source: name, totals, usage_precision: precision,
+      models: [{ model: "shared", totals, usage_precision: precision, cost_source: costSource }],
+    };
+  };
+  const fleet = buildFleetData({ sources: [
+    source("doubao", "estimated", 0.25, "allocated"),
+    source("other", "reported", 0.5, "provider_reported"),
+  ] });
+  expect(fleet.find(item => item.source === "doubao")?.usagePrecision).toBe("estimated");
+  expect(buildAllModels(fleet)[0]).toMatchObject({
+    usagePrecision: "mixed", usage: 1600, cost: 0.75, costSource: "mixed", hasAllocatedCost: true,
+  });
+});
+
+it("includes explicit zero and nonzero request-only charges", () => {
+  const fleet = buildFleetData({ sources: [{
+    source: "example", totals: { conversation_count: 2, total_cost_usd: 0.4 },
+    models: [0, 0.4].map((value, index) => ({
+      model: "api-" + index, cost_source: "provider_reported", pricing: { status: "unpriced" },
+      totals: { conversation_count: 1, total_cost_usd: value },
+    })),
+  }] });
+  expect(fleet[0].models.map((item: { cost: number }) => item.cost)).toEqual([0, 0.4]);
+});

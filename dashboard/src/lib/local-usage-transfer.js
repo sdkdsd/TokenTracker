@@ -27,6 +27,6 @@ async function request({ action, ...values } = {}) {
 }
 
 export function localUsageAction(action, values = {}) { return request({ action, ...values }); }
-export function readLocalUsageDevices({ from, to, timeZone, tzOffsetMinutes } = {}) {
-  return request({ from, to, tz: timeZone, tz_offset_minutes: tzOffsetMinutes });
+export function readLocalUsageDevices({ from, to, timeZone, tzOffsetMinutes, timeWindow, profile } = {}) {
+  return request({ from, to, tz: timeZone, tz_offset_minutes: tzOffsetMinutes, time_window: timeWindow, profile });
 }

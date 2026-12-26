@@ -443,7 +443,7 @@ function Row({
         <motion.span
           animate={{ rotate: open ? 90 : 0 }}
           transition={{ duration: 0.15 }}
-          className="shrink-0 text-oai-gray-400 dark:text-oai-gray-500 flex items-center"
+          className="shrink-0 text-oai-gray-500 dark:text-oai-gray-400 flex items-center"
           aria-hidden="true"
         >
           <ChevronRight size={11} />
@@ -485,7 +485,7 @@ function Row({
         <span className="relative col-start-2 row-start-1 text-right whitespace-nowrap tabular-nums text-oai-gray-500 dark:text-oai-gray-400">
           {tokens || ""}
         </span>
-        <span className="relative col-start-3 row-start-1 text-right whitespace-nowrap tabular-nums text-[10px] text-oai-gray-400 dark:text-oai-gray-500 font-normal">
+        <span className="relative col-start-3 row-start-1 text-right whitespace-nowrap tabular-nums text-[10px] text-oai-gray-500 dark:text-oai-gray-400 font-normal">
           {percent || ""}
         </span>
       </div>
@@ -545,7 +545,7 @@ function ExecDrillDown({ execDetails, source = "claude" }) {
 
       {/* Table */}
       {rows.length === 0 ? (
-        <p className="mt-2 text-[10px] text-oai-gray-400 dark:text-oai-gray-500">—</p>
+        <p className="mt-2 text-[10px] text-oai-gray-500 dark:text-oai-gray-400">—</p>
       ) : (
         <div className="mt-2 overflow-x-auto">
           <div
@@ -619,7 +619,7 @@ function ToolCallsExpanded({ toolSet, execDetails, source, codexQueueFallback })
 
   if (categories.length === 0) {
     return (
-      <p className="text-[11px] text-oai-gray-400 dark:text-oai-gray-500 py-0.5">
+      <p className="text-[11px] text-oai-gray-500 dark:text-oai-gray-400 py-0.5">
         {source === "codex" && codexQueueFallback
           ? copy("dashboard.context_breakdown.tool_details.unavailable_codex")
           : copy(sourceEmptyCopyKey(source))}
@@ -683,7 +683,7 @@ function ToolCallsExpanded({ toolSet, execDetails, source, codexQueueFallback })
 
 // Inline Context Breakdown for Claude Code only. Renders bare (no Card
 // wrapper) so it can drop into the UsageOverview expanded provider section.
-export function ContextBreakdownPanel({ from, to, source = "claude", referenceTotalTokens = null, onLoadingChange = null, deviceId = null }) {
+export function ContextBreakdownPanel({ from, to, source = "claude", referenceTotalTokens = null, onLoadingChange = null, deviceId = null, profile, timeWindow }) {
   const { formatTokens } = useTokenFormat();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -701,7 +701,7 @@ export function ContextBreakdownPanel({ from, to, source = "claude", referenceTo
 
   useEffect(() => {
     let cancelled = false;
-    const cacheKey = `${from || ""}|${to || ""}|${source || "claude"}|${deviceId || ""}`;
+    const cacheKey = `${from || ""}|${to || ""}|${source || "claude"}|${deviceId || ""}|${profile || ""}|${timeWindow || ""}`;
     const cached = cacheRef.current[cacheKey];
     // On a cache miss, reset data so the previous source's payload never
     // renders under the new source's display branch while the fetch runs.
@@ -714,6 +714,8 @@ export function ContextBreakdownPanel({ from, to, source = "claude", referenceTo
       to,
       source,
       device: deviceId,
+      profile,
+      timeWindow,
       timeZone: getBrowserTimeZone(),
       tzOffsetMinutes: getBrowserTimeZoneOffsetMinutes(),
     })
@@ -736,7 +738,7 @@ export function ContextBreakdownPanel({ from, to, source = "claude", referenceTo
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [from, to, source, deviceId]);
+  }, [from, to, source, deviceId, profile, timeWindow]);
 
   // No internal header — the parent (UsageOverview) renders the title and
   // receives loading state via onLoadingChange so the spinner sits inline
@@ -878,7 +880,7 @@ export function ContextBreakdownPanel({ from, to, source = "claude", referenceTo
             <span className="relative inline-flex shrink-0 group">
               <Info
                 size={11}
-                className="text-oai-gray-400 dark:text-oai-gray-500 cursor-help"
+                className="text-oai-gray-500 dark:text-oai-gray-400 cursor-help"
                 aria-hidden="true"
               />
               <span
@@ -934,7 +936,7 @@ export function ContextBreakdownPanel({ from, to, source = "claude", referenceTo
                 />
               )}
               {isToolCalls && codexQueueFallback && !toolCallsSet && (
-                <p className="text-[11px] text-oai-gray-400 dark:text-oai-gray-500 py-0.5">
+                <p className="text-[11px] text-oai-gray-500 dark:text-oai-gray-400 py-0.5">
                   {copy("dashboard.context_breakdown.tool_details.unavailable_codex")}
                 </p>
               )}
@@ -1059,7 +1061,7 @@ export function ContextBreakdownPanel({ from, to, source = "claude", referenceTo
       </ul>
 
       {/* Footnote */}
-      <p className="mt-2 text-[10px] text-oai-gray-400 dark:text-oai-gray-500">
+      <p className="mt-2 text-[10px] text-oai-gray-500 dark:text-oai-gray-400">
         {copy(sourceFootnoteCopyKey(source))}
       </p>
       {codexQueueFallback ? (
@@ -1070,7 +1072,7 @@ export function ContextBreakdownPanel({ from, to, source = "claude", referenceTo
 
       {/* Configured resources footer */}
       {configuredResources ? (
-        <p className="mt-2 text-[10px] text-oai-gray-400 dark:text-oai-gray-500">
+        <p className="mt-2 text-[10px] text-oai-gray-500 dark:text-oai-gray-400">
           {formatCompactNumber(configuredResources.skills_count || 0)} skills ·{" "}
           {formatCompactNumber(configuredResources.mcp_servers_count || 0)} MCP servers ·{" "}
           {formatCompactNumber(configuredResources.custom_agents_count || 0)} agents ·{" "}

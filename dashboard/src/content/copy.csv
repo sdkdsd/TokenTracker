@@ -305,6 +305,7 @@ settings.appearance.language.traditional_chinese,ui,SettingsPage,SettingsPage,la
 settings.appearance.language.japanese,ui,SettingsPage,SettingsPage,language_japanese,Japanese,,active
 settings.appearance.language.korean,ui,SettingsPage,SettingsPage,language_korean,Korean,,active
 settings.appearance.language.german,ui,SettingsPage,SettingsPage,language_german,German,,active
+settings.appearance.language.french,ui,SettingsPage,SettingsPage,language_french,French,,active
 dashboard.context_breakdown.heading,dashboard,DashboardPage,UsageOverview,heading,Context Breakdown,,active
 dashboard.context_breakdown.heading_claude,dashboard,DashboardPage,UsageOverview,heading_claude,Claude Context Breakdown,,active
 dashboard.context_breakdown.heading_codex,dashboard,DashboardPage,UsageOverview,heading_codex,Codex Context Breakdown,,active
@@ -635,3 +636,127 @@ local.rate,ui,*,Local,rate,{{currency}} per USD,,active
 local.horizontal_scroll,ui,*,Local,horizontal_scroll,Scroll table columns horizontally,,active
 settings.appearance.currency.rate_source.manual,ui,*,Local,manual,Manually set,,active
 sessions.detail.error,ui,*,Local,error,Details unavailable. Showing the list summary.,,active
+trend.view.aria,ui,DashboardPage,TrendMonitor,aria,Trend range,,active
+trend.view.period,ui,DashboardPage,TrendMonitor,period,Period,,active
+trend.view.year,ui,DashboardPage,TrendMonitor,year,Year,,active
+trend.view.year_aria,ui,DashboardPage,TrendMonitor,year_aria,Daily usage over the last 12 months,,active
+trend.year.average,ui,DashboardPage,TrendMonitor,average,7-day average,,active
+trend.year.daily,ui,DashboardPage,TrendMonitor,daily,Daily total,,active
+trend.stat.average_hourly,ui,DashboardPage,TrendMonitor,average_hourly,Avg per 30 min,,active
+trend.stat.average_daily,ui,DashboardPage,TrendMonitor,average_daily,Daily average,,active
+trend.stat.average_monthly,ui,DashboardPage,TrendMonitor,average_monthly,Monthly average,,active
+trend.stat.peak,ui,DashboardPage,TrendMonitor,peak,Peak · {{when}},,active
+trend.stat.change,ui,DashboardPage,TrendMonitor,change,Last 30 days,,active
+trend.stat.change_hint,ui,DashboardPage,TrendMonitor,change_hint,Last 30 days compared with the 30 days before,,active
+datepicker.pick_date,ui,DashboardPage,DatePicker,pick_date,Pick a date,,active
+datepicker.pick_range,ui,DashboardPage,DatePicker,pick_range,Pick a date range,,active
+datepicker.pick_month,ui,DashboardPage,DatePicker,pick_month,Choose month,,active
+datepicker.prev_month,ui,DashboardPage,DatePicker,prev_month,Previous month,,active
+datepicker.next_month,ui,DashboardPage,DatePicker,next_month,Next month,,active
+datepicker.prev_year,ui,DashboardPage,DatePicker,prev_year,Previous year,,active
+datepicker.next_year,ui,DashboardPage,DatePicker,next_year,Next year,,active
+datepicker.presets,ui,DashboardPage,DatePicker,presets,Quick ranges,,active
+datepicker.last_7,ui,DashboardPage,DatePicker,last_7,Last 7 days,,active
+datepicker.last_30,ui,DashboardPage,DatePicker,last_30,Last 30 days,,active
+datepicker.last_90,ui,DashboardPage,DatePicker,last_90,Last 90 days,,active
+datepicker.this_month,ui,DashboardPage,DatePicker,this_month,This month,,active
+datepicker.last_month,ui,DashboardPage,DatePicker,last_month,Last month,,active
+datepicker.this_year,ui,DashboardPage,DatePicker,this_year,This year,,active
+datepicker.last_12_months,ui,DashboardPage,DatePicker,last_12_months,Last 12 months,,active
+datepicker.hour,ui,DashboardPage,DatePicker,hour,Hour,,active
+datepicker.minute,ui,DashboardPage,DatePicker,minute,Minute,,active
+sessions.filter.custom_range,ui,SessionsPage,SessionsPage,custom_range,Session date range,,active
+usage.time.start,ui,DashboardPage,DataDetails,start,Start time,,active
+usage.time.end,ui,DashboardPage,DataDetails,end,End time,,active
+usage.time.hint,ui,DashboardPage,DataDetails,hint,"Local time, in 30-minute steps. The end time is excluded.",,active
+usage.time.invalid,ui,DashboardPage,DataDetails,invalid,Choose an end time after the start.,,active
+usage.analysis.tab,ui,DashboardPage,DataDetails,tab,Analysis,,active
+usage.analysis.tool,ui,DashboardPage,DataDetails,tool,By tool,,active
+usage.analysis.model,ui,DashboardPage,DataDetails,model,By model,,active
+usage.analysis.cache,ui,DashboardPage,DataDetails,cache,Cache hit rate,,active
+usage.analysis.cache_toggle,ui,DashboardPage,DataDetails,cache_toggle,Show cache hit rate,,active
+usage.analysis.csv,ui,DashboardPage,DataDetails,csv,View CSV,,active
+usage.analysis.no_sample,ui,DashboardPage,DataDetails,no_sample,No samples,,active
+usage.analysis.speed_hint,ui,DashboardPage,DataDetails,speed_hint,Speed uses timed local requests only. It divides their output tokens by their combined duration.,,active
+usage.analysis.tps,ui,DashboardPage,DataDetails,tps,{{value}} tok/s,,active
+usage.analysis.empty,ui,DashboardPage,DataDetails,empty,No usage for this selection.,,active
+usage.analysis.speed_failed,ui,DashboardPage,DataDetails,speed_failed,Could not read timing samples.,,active
+usage.analysis.cost,ui,DashboardPage,DataDetails,cost,Cost,,active
+settings.appearance.overview_period.label,ui,SettingsPage,AppearanceSection,overview_period_label,Opening range,,active
+settings.appearance.overview_period.hint,ui,SettingsPage,AppearanceSection,overview_period_hint,"Shown when the dashboard opens. Day, week, and month are calendar ranges. Total is the last 24 months.",,active
+provider.display.free_pi,ui,*,ProviderDisplay,free_pi,free-pi,,active
+provider.display.deepai,ui,*,ProviderDisplay,deepai,DeepAI Code,,active
+dashboard.profile_filter.all,dashboard,DashboardPage,UsageOverview,profile_option_all,All profiles,,active
+dashboard.profile_filter.aria,dashboard,DashboardPage,UsageOverview,profile_select_aria,Filter by profile,,active
+dashboard.profile_filter.default,dashboard,DashboardPage,UsageOverview,profile_option_default,{{provider}} (default),,active
+trend.monitor.sessions,dashboard,DashboardPage,TrendMonitor,link,View related sessions,,active
+trend.monitor.model_sessions,dashboard,DashboardPage,TrendMonitor,link,View sessions for {{model}},,active
+usage.evidence.reported,ui,UsageDataDetails,UsageEvidence,reported,"Recorded source amount (USD), including explicit zero. The source amount is not necessarily an out-of-pocket bill.",Coverage and cost provenance disclosure,active
+usage.evidence.allocated,ui,UsageDataDetails,UsageEvidence,allocated,"Some recorded turn cost is allocated across models by token share; per-model amounts are allocation estimates, not measured prices.",Coverage and cost provenance disclosure,active
+usage.evidence.mixed,ui,UsageDataDetails,UsageEvidence,mixed,Includes multiple calculation sources. Only uncovered tokens with known model rates are estimated; unavailable amounts stay unpriced.,Coverage and cost provenance disclosure,active
+usage.evidence.unpriced,ui,UsageDataDetails,UsageEvidence,unpriced,No verified rate or source amount is available; these tokens have no dollar value assigned.,Coverage and cost provenance disclosure,active
+usage.evidence.estimated,ui,UsageDataDetails,UsageEvidence,estimated,"API-equivalent estimate: uncached input, cache reads, cache writes and output use their model rates. Reasoning is not charged twice. This is not an actual bill.",Coverage and cost provenance disclosure,active
+usage.evidence.subscription,ui,UsageDataDetails,UsageEvidence,subscription,Grok Bot is subscription-product usage; no mapping to a public xAI model price is assumed.,Coverage and cost provenance disclosure,active
+provider.display.openkodo,ui,*,ProviderDisplay,openkodo,OpenKodo,,active
+usage.analysis.tool_column,ui,DashboardPage,UsageAnalysisTable,tool_column,Tool,,active
+usage.analysis.copy,ui,DashboardPage,UsageAnalysisTable,copy,Copy,,active
+usage.analysis.copied,ui,DashboardPage,UsageAnalysisTable,copied,Copied,,active
+settings.menubar.silentStart,ui,SettingsPage,SettingsPage,silentStart,Start in the tray,,active
+settings.menubar.silentStartHint,ui,SettingsPage,SettingsPage,silentStartHint,Start in the system tray even when opened manually. Open the app again to show the dashboard.,,active
+settings.menubar.quitOnClose,ui,SettingsPage,SettingsPage,quitOnClose,Quit when closing the dashboard,,active
+settings.menubar.quitOnCloseHint,ui,SettingsPage,SettingsPage,quitOnCloseHint,Closing the window also stops the tray app and the built-in service.,,active
+local.split_claude,ui,SettingsPage,SettingsPage,split_claude,Separate Claude Code profiles,,active
+local.split_claude_hint,ui,SettingsPage,SettingsPage,split_claude_hint,Track extra configuration folders as separate usage sources named after the folders. The default folder stays under Claude Code.,,active
+local.models,ui,SettingsPage,SettingsPage,models,Optional sources,,active
+local.doubao,ui,SettingsPage,SettingsPage,doubao,Doubao sessions and usage,,active
+local.doubao_hint,ui,SettingsPage,SettingsPage,doubao_hint,Show sessions and usage from local Doubao desktop logs. Use recorded token counts when available and estimate missing counts.,,active
+local.ollama,ui,SettingsPage,SettingsPage,ollama,Record Ollama usage,,active
+local.ollama_hint,ui,SettingsPage,SettingsPage,ollama_hint,Proxy local requests from 127.0.0.1:11434 to 127.0.0.1:11435. Set OLLAMA_HOST=127.0.0.1:11435 for Ollama and restart both apps. Restore the original port when disabling.,,active
+local.models_saved,ui,SettingsPage,SettingsPage,models_saved,Saved. Refresh to scan Doubao. Restart both apps after changing the Ollama setting.,,active
+local.models_error,ui,SettingsPage,SettingsPage,models_error,Could not read or save these settings. Check the local service and try again.,,active
+usage.metric.output,ui,UsagePanel,UsagePanel,metric_output,Output,,active
+provider.display.doubao,shared,*,*,name,Doubao,,active
+usage.precision.label,ui,DashboardPage,UsageAnalysisTable,label,Token precision,,active
+usage.precision.estimated,ui,DashboardPage,UsageAnalysisTable,estimated,Estimated tokens,,active
+usage.precision.mixed,ui,DashboardPage,UsageAnalysisTable,mixed,Recorded and estimated tokens,,active
+usage.precision.reported,ui,DashboardPage,UsageAnalysisTable,reported,Recorded tokens,,active
+usage.analysis.sort,ui,DashboardPage,UsageAnalysisTable,sort,Sort analysis,,active
+usage.analysis.export_failed,ui,DashboardPage,UsageAnalysisTable,export_failed,Could not export. Select the CSV text and press Ctrl+C.,,active
+dashboard.sync.qoder_unreadable,ui,DashboardPage,DashboardPage,sync_qoder_unreadable,"Some Qoder sessions could not be read. Check file access and refresh.",,active
+dashboard.sync.cursor_export_failed,ui,DashboardPage,DashboardPage,sync_cursor_export_failed,"Cursor could not export usage. Check file permissions and the local Cursor settings, then try again.",,active
+share.caption.total,share,DashboardPage,ShareModal,total,"{{period}} · {{total_tokens}} tokens",,active
+share.caption.model,share,DashboardPage,ShareModal,model,"{{model_name}} accounted for {{model_percent}}%.",,active
+settings.appearance.glass.label,ui,SettingsPage,AppearanceSection,glass_label,"Liquid Glass",,active
+settings.appearance.glass.hint,ui,SettingsPage,AppearanceSection,glass_hint,"Turn off to use classic controls and reduce GPU usage.",,active
+share.variant.stats,share,DashboardPage,ShareModal,variant_stats,"Stats",,active
+share.card.stats.sessions,share,DashboardPage,StatsCard,sessions,"Sessions",,active
+share.card.stats.models,share,DashboardPage,StatsCard,models,"Models used",,active
+share.card.stats.hourly,share,DashboardPage,StatsCard,hourly,"Hourly usage",,active
+share.card.stats.daily,share,DashboardPage,StatsCard,daily,"Daily usage",,active
+share.card.stats.monthly,share,DashboardPage,StatsCard,monthly,"Monthly usage",,active
+share.card.stats.recent,share,DashboardPage,StatsCard,recent,"Last 30 days",,active
+share.card.stats.peak,share,DashboardPage,StatsCard,peak,"Peak",,active
+share.card.stats.ranking,share,DashboardPage,StatsCard,ranking,"Top models",,active
+share.card.stats.share,share,DashboardPage,StatsCard,share,"Share",,active
+share.card.stats.others,share,DashboardPage,StatsCard,others,"Other models",,active
+share.card.stats.no_trend,share,DashboardPage,StatsCard,no_trend,"No trend data",,active
+share.card.stats.no_models,share,DashboardPage,StatsCard,no_models,"No model breakdown",,active
+share.card.stats.input,share,DashboardPage,StatsCard,input,"Input",,active
+share.card.stats.output,share,DashboardPage,StatsCard,output,"Output",,active
+share.card.stats.cache,share,DashboardPage,StatsCard,cache,"Cache reads",,active
+share.variant.orbit,share,DashboardPage,ShareModal,variant_orbit,"Orbit",,active
+share.card.orbit.model,share,DashboardPage,OrbitCard,model,"Top model",,active
+share.card.orbit.share,share,DashboardPage,OrbitCard,share,"Token share",,active
+share.card.orbit.cost,share,DashboardPage,OrbitCard,cost,"Est. cost",,active
+share.card.orbit.total,share,DashboardPage,OrbitCard,total,"Total tokens",,active
+share.modal.action.copy_caption,share,DashboardPage,ShareModal,action_copy_caption,Copy caption,,active
+sessions.coverage.summary,ui,SessionsPage,UsageDataDetails,summary,Local session coverage,,active
+sessions.coverage.partial,ui,SessionsPage,UsageDataDetails,partial,The session scan is incomplete,,active
+usage.evidence.scope,ui,SessionsPage,UsageDataDetails,scope,Covers all indexed local sessions across dates and filters. The latest record may have an estimated time and does not guarantee complete coverage.,,active
+usage.evidence.coverage,ui,SessionsPage,UsageDataDetails,coverage,Skipped scan units · {{skipped}},,active
+usage.evidence.discovery,ui,SessionsPage,UsageDataDetails,discovery,Directory scan failures · {{failed}},,active
+sessions.coverage.source,ui,SessionsPage,UsageDataDetails,source,{{source}} · {{failed}} scan units could not be read,,active
+sessions.coverage.directory,ui,SessionsPage,UsageDataDetails,directory,{{source}} · Directory scan failures · {{failed}},,active
+sessions.coverage.latest,ui,SessionsPage,UsageDataDetails,latest,Latest record · {{time}},,active
+sessions.coverage.checked,ui,SessionsPage,UsageDataDetails,checked,Last scan · {{time}},,active
+sessions.coverage.none,ui,SessionsPage,UsageDataDetails,none,No logs found,,active

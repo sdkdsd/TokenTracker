@@ -88,6 +88,16 @@ function OpenCodeIcon({ size = 16, className = "" }) {
   );
 }
 
+// OpenKodo publishes no square brand mark, so the row uses this neutral mono
+// glyph (a "k" stem inside a rounded square) rather than a fabricated logo.
+function OpenkodoIcon({ size = 16, className = "" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" className={className}>
+      <path d="M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2zm1 3v12h2v-3.4l1.4-1.7L12.9 18H15.4l-4.2-6.2L15.2 6h-2.5l-2.9 3.7L8 10.8V6H6z" />
+    </svg>
+  );
+}
+
 function KimiIcon({ size = 16, className = "" }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" className={className}>
@@ -103,6 +113,19 @@ function MinimaxIcon({ size = 16, className = "" }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" className={className} aria-hidden="true">
       <path d="M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z" />
+    </svg>
+  );
+}
+
+// DeepAI (deepai.org) gateway mark for the DeepAI Code desktop agent. The
+// app ships no published logo asset here, so this is a mono trace of the
+// DeepAI "D" with a signal-node terminal, drawn with currentColor so it
+// matches the other mono provider icons in both themes.
+function DeepaiIcon({ size = 16, className = "" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M3 2h6.75a10 10 0 010 20H3V2zm3.2 3.2v13.6h3.55a6.8 6.8 0 000-13.6H6.2z" />
+      <circle cx="19.9" cy="6.1" r="1.9" />
     </svg>
   );
 }
@@ -376,6 +399,9 @@ const PROVIDER_ICON_MAP = {
   DSH: DeepSeekHarnessIcon,
 
   DUMATE: DumateIcon,
+  DEEPAI: DeepaiIcon,
+  // DeepAI Code ships the DeepAI gateway mark.
+  "DEEPAI-CODE": DeepaiIcon,
   "EVERY-CODE": CodexIcon,
   GEMINI: GeminiIcon,
   GITHUB: GithubIcon,
@@ -390,11 +416,14 @@ const PROVIDER_ICON_MAP = {
   // MiniMax Code (desktop agent) ships under the MiniMax brand mark.
   "MINIMAX-CODE": MinimaxIcon,
   OPENCODE: OpenCodeIcon,
+  OPENKODO: OpenkodoIcon,
   OMP: OmpIcon,
   PI: PiIcon,
   "PI-ANTHROPIC": PiIcon,
   "PI-GITHUB-COPILOT": PiIcon,
   "PI-COPILOT": PiIcon,
+  // free-pi-cli runs the same pi agent harness under its own source label.
+  "FREE-PI": PiIcon,
   ROOCODE: RoocodeIcon,
   "TRAE-CN": TraeCnIcon,
   ZED: ZedIcon,
@@ -432,6 +461,8 @@ const PROVIDER_LOGO_MAP = {
   DOTS: "/brand-logos/dots.png",
   "PI-DOTS": "/brand-logos/dots.png",
   QODER: "/brand-logos/qoder.svg",
+  // Doubao (豆包) — mono 豆 glyph mark, traced currentColor like Qoder/Devin.
+  DOUBAO: "/brand-logos/doubao.svg",
   // Devin (devin.ai) — the three-hexagon "nodes" mark, mono like Qoder.
   DEVIN: "/brand-logos/devin.svg",
   // Factory / Droid — official geometric node mark from factory.com/icon.svg.
@@ -462,6 +493,9 @@ const PROVIDER_LOGO_CLASS_MAP = {
   // The Devin nodes mark ships as a black currentColor trace — same
   // dark-mode inversion treatment as the Qoder mark.
   DEVIN: "dark:invert",
+  // Doubao's mono 豆 mark is a black currentColor trace — same dark-mode
+  // inversion treatment as Qoder/Devin.
+  DOUBAO: "dark:invert",
   // Factory mark is a black mono trace of the official white-on-black icon.
   DROID: "dark:invert",
   // The sail PNG is solid black on transparent — invert to white in dark
@@ -502,7 +536,8 @@ function PlaceholderIcon({ size = 16, className = "" }) {
  * /brand-logos/ when available, otherwise falls back to a mono SVG (currentColor).
  */
 export function ProviderIcon({ provider, size = 16, color, className = "" }) {
-  const normalized = provider?.toUpperCase?.() || "";
+  // A split profile ("claude@work", see splitScanRoots) wears its provider's icon.
+  const normalized = (provider?.toUpperCase?.() || "").split("@")[0];
   const logoKey = piAwareLogoKey(normalized);
   const logoSrc = PROVIDER_LOGO_MAP[logoKey];
 

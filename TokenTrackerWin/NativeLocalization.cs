@@ -12,6 +12,8 @@ internal static partial class NativeLocalization
     public const string TraditionalChineseLocale = "zh-TW";
     public const string JapaneseLocale = "ja";
     public const string KoreanLocale = "ko";
+    public const string GermanLocale = "de";
+    public const string FrenchLocale = "fr";
 
     public static string NormalizePreference(string? value)
     {
@@ -26,10 +28,11 @@ internal static partial class NativeLocalization
         var normalized = NormalizePreference(preference);
         if (normalized != SystemPreference) return normalized;
 
-        var primary = CultureInfo.CurrentCulture.Name;
+        // Follow Windows display language even if regional number formats differ.
+        var primary = CultureInfo.CurrentUICulture.Name;
         if (string.IsNullOrWhiteSpace(primary))
         {
-            primary = CultureInfo.CurrentUICulture.Name;
+            primary = CultureInfo.CurrentCulture.Name;
         }
         return Classify(primary);
     }
@@ -42,6 +45,8 @@ internal static partial class NativeLocalization
         }
         if (JaRegex().IsMatch(tag)) return JapaneseLocale;
         if (KoRegex().IsMatch(tag)) return KoreanLocale;
+        if (DeRegex().IsMatch(tag)) return GermanLocale;
+        if (FrRegex().IsMatch(tag)) return FrenchLocale;
         return EnglishLocale;
     }
 
@@ -56,4 +61,10 @@ internal static partial class NativeLocalization
 
     [GeneratedRegex(@"^ko([-_]|$)", RegexOptions.IgnoreCase)]
     private static partial Regex KoRegex();
+
+    [GeneratedRegex(@"^de([-_]|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex DeRegex();
+
+    [GeneratedRegex(@"^fr([-_]|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex FrRegex();
 }

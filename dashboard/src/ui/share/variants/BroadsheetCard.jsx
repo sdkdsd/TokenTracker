@@ -36,7 +36,7 @@ const HEATMAP_PALETTE = [
 export function BroadsheetCard({ data }) {
   const issueLabel = formatIssueLabel(data);
   const heroNumber = formatTokens(data.totalTokens);
-  const costLabel = formatCost(data.totalCost, { currency: data.currency, rate: data.exchangeRate });
+  const costLabel = data.costLabel || formatCost(data.totalCost, { currency: data.currency, rate: data.exchangeRate });
   const startLabel = formatShortDate(data.startDate);
   const heroSize = heroFontSize(heroNumber, {
     baseSize: 188,
@@ -134,6 +134,10 @@ export function BroadsheetCard({ data }) {
             style={{
               fontFamily: FONT_DISPLAY,
               fontSize: 52,
+              maxWidth: 650,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
               fontStyle: "italic",
               lineHeight: 1,
               color: INK,

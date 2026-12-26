@@ -12,7 +12,7 @@
     <RootNamespace>TokenTrackerWin</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>assets\trayicon.ico</ApplicationIcon>
-    <Version>1.5.24</Version>
+    <Version>1.5.70</Version>
     <Product>TokenTracker Local</Product>
     <Company>TokenTracker</Company>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>

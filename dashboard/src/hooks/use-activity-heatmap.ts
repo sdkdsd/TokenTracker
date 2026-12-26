@@ -21,6 +21,7 @@ export function useActivityHeatmap({
   now,
   localRevision = 0,
   deviceId = null,
+  profile,
 }: any = {}) {
   const range = useMemo(() => {
     return getHeatmapRangeLocal({ weeks, weekStartsOn, now });
@@ -45,6 +46,7 @@ export function useActivityHeatmap({
     weekStartsOn,
     localRevision,
     deviceId,
+    profile,
     timeZone,
     tzOffsetMinutes,
     cacheAllowed,
@@ -53,8 +55,8 @@ export function useActivityHeatmap({
   const storageKey = useMemo(() => {
     if (!cacheKey) return null;
     const tzKey = getTimeZoneCacheKey({ timeZone, offsetMinutes: tzOffsetMinutes });
-    return `tokentracker.heatmap.${cacheKey}.local.${weeks}.${weekStartsOn}.${tzKey}.${deviceId || "all"}${!localRevision ? "" : `.r${localRevision}`}`;
-  }, [cacheKey, deviceId, timeZone, tzOffsetMinutes, weeks, weekStartsOn, localRevision]);
+    return `tokentracker.heatmap.${cacheKey}.local.${weeks}.${weekStartsOn}.${tzKey}.${deviceId || "all"}${profile ? `.profile.${profile}` : ""}${!localRevision ? "" : `.r${localRevision}`}`;
+  }, [cacheKey, deviceId, profile, timeZone, tzOffsetMinutes, weeks, weekStartsOn, localRevision]);
 
   const readCache = useCallback(() => {
     if (!storageKey || typeof window === "undefined") return null;
@@ -105,6 +107,7 @@ export function useActivityHeatmap({
           to: range.to,
           weekStartsOn,
           device: deviceId,
+          profile,
           timeZone,
           tzOffsetMinutes,
         });
@@ -210,6 +213,7 @@ export function useActivityHeatmap({
         from: range.from,
         to: range.to,
         device: deviceId,
+        profile,
         timeZone,
         tzOffsetMinutes,
       });
@@ -289,6 +293,7 @@ export function useActivityHeatmap({
     writeCache,
     localRevision,
     deviceId,
+    profile,
     beginRequest,
   ]);
 

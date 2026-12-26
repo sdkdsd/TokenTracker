@@ -131,3 +131,42 @@ test("all usage-only sources preserve their original reasoning-column convention
     assert.equal(row.tokens_per_second, null);
   }
 });
+
+test("Claude mirrors preserve speed attribution per profile and invalidate when split toggles", async (t) => {
+  const home = homeFor(t);
+  const tracker = path.join(home, ".tokentracker/tracker");
+  fs.mkdirSync(tracker, { recursive: true });
+  const config = path.join(tracker, "config.json");
+  const configure = split => fs.writeFileSync(config, JSON.stringify({
+    scanRoots: { claude: [".claude-work"] }, splitScanRoots: { claude: split },
+  }));
+  configure(true);
+  const id = "deadbeef-0000-4000-8000-121212121212";
+  const prefix = req(1, 1, 6, 250);
+  write(home, ".claude/projects/test/" + id + ".jsonl", prefix);
+  write(home, ".claude-work/projects/test/" + id + ".jsonl", [...prefix, ...req(2, 21, 31, 420)]);
+  const split = await buildSessionAnalytics({ home });
+  assert.equal(split.length, 1);
+  assert.equal(split[0].tokens.output_tokens, 670);
+  const groups = summarizeGenerationSpeed(split).rows;
+  assert.equal(groups.length, 2);
+  assert.equal(groups.find(r => r.source === "claude").tokens_per_second, 50);
+  assert.equal(groups.find(r => r.source === "claude@work").tokens_per_second, 42);
+  configure(false);
+  const combined = summarizeGenerationSpeed(await buildSessionAnalytics({ home, recheck: true })).rows;
+  assert.equal(combined.length, 1);
+  assert.equal(combined[0].source, "claude");
+  assert.equal(combined[0].tokens_per_second, 670 / 15);
+});
+
+test("an SDK copy without usage cannot suppress Claude's later billable record", async (t) => {
+  const home = homeFor(t);
+  const [user, billed] = req(1, 0, 5, 250);
+  const sdk = { ...billed, requestId: "sdk-only", message: { ...billed.message, usage: {} } };
+  write(home, ".claude/projects/test/copies.jsonl", [user, sdk, billed, { ...billed, requestId: "same" }]);
+  const rows = await buildSessionAnalytics({ home });
+  assert.equal(rows[0].tokens.output_tokens, 250);
+  const speed = summarizeGenerationSpeed(rows).rows[0];
+  assert.equal(speed.tokens_per_second, 50);
+  assert.equal(speed.total_requests, 1);
+});

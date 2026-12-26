@@ -5,11 +5,12 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace TokenTrackerWin;
 
-/// <summary>One local dashboard. Hide on close and release its renderer's CPU while hidden.</summary>
+/// <summary>One local dashboard. Release its renderer's CPU while hidden.</summary>
 internal sealed class DashboardWindow : Form
 {
     private readonly ServerManager _server;
     private readonly LocalSettings _settings;
+    private readonly WindowBehavior _behavior;
     private readonly Label _status = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
     private readonly Button _retry = new() { Dock = DockStyle.Bottom, Height = 44 };
     private WebView2? _view;
@@ -21,16 +22,19 @@ internal sealed class DashboardWindow : Form
     public event Action<bool>? StartupChanged;
     public event Action? QuitRequested;
 
-    public DashboardWindow(ServerManager server, LocalSettings settings)
+    public DashboardWindow(ServerManager server, LocalSettings settings, WindowBehavior behavior)
     {
         _server = server;
         _settings = settings;
+        _behavior = behavior;
         Text = Constants.AppDisplayName;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(760, 520);
+        // Keep standard WinForms maximize and resize rules for the active work area.
         var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
-        Size = new Size(Math.Min(1360, area.Width - 60), Math.Min(900, area.Height - 60));
+        MinimumSize = new Size(Math.Min(560, area.Width), Math.Min(400, area.Height));
+        Size = new Size(Math.Clamp(area.Width - 60, MinimumSize.Width, 1360),
+            Math.Clamp(area.Height - 60, MinimumSize.Height, 900));
         Controls.AddRange([_status, _retry]);
         _retry.Click += (_, _) =>
         {
@@ -43,7 +47,7 @@ internal sealed class DashboardWindow : Form
         {
             if (e.CloseReason != CloseReason.UserClosing) return;
             e.Cancel = true;
-            Hide();
+            _behavior.RequestClose(Hide, () => BeginInvoke(() => QuitRequested?.Invoke()));
         };
         _status.Text = Strings.Loading;
         _retry.Text = Strings.Retry;
@@ -79,7 +83,8 @@ internal sealed class DashboardWindow : Form
     public void ApplyTheme()
     {
         var light = NativeTheme.ResolveIsLight(_settings.Get(NativeTheme.PreferenceKey));
-        BackColor = light ? Color.White : Color.FromArgb(28, 28, 30);
+        BackColor = light ? Color.FromArgb(245, 245, 245) : Color.FromArgb(10, 10, 10);
+        if (_view is not null) _view.DefaultBackgroundColor = BackColor;
         ForeColor = light ? Color.Black : Color.White;
         if (IsHandleCreated)
         {
@@ -110,7 +115,7 @@ internal sealed class DashboardWindow : Form
         _status.Text = Strings.Loading;
         _retry.Visible = false;
         var origin = _server.BaseUrl;
-        var view = _view = new WebView2 { Dock = DockStyle.Fill };
+        var view = _view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = BackColor };
         Controls.Add(view);
         view.SendToBack();
         try
@@ -216,6 +221,11 @@ internal sealed class DashboardWindow : Form
                 case "setSetting":
                     var key = m.GetProperty("key").GetString();
                     if (key == "launchAtLogin") StartupChanged?.Invoke(m.GetProperty("value").GetBoolean());
+                    if (key is "launchSilently" or "quitOnClose")
+                    {
+                        _behavior.Set(key, m.GetProperty("value").GetBoolean());
+                        SettingsRequested?.Invoke();
+                    }
                     if (key == TokenUnits.SettingKey)
                         _settings.Set("tt.tokenUnitSystem", TokenUnits.Normalize(m.GetProperty("value").GetString()));
                     break;

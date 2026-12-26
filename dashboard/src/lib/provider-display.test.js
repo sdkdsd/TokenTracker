@@ -4,6 +4,11 @@ import { formatProviderDisplayName } from "./provider-display.js";
 describe("formatProviderDisplayName", () => {
   it.each([
     ["lmstudio", "LM Studio"],
+    ["workbuddy", "WorkBuddy"],
+    ["workbuddy-ai", "WorkBuddy AI"],
+    ["doubao", "Doubao"],
+    ["ollama", "Ollama"],
+    ["mlx", "MLX-LM"],
     ["unsloth", "Unsloth Studio"],
   ])("formats %s with its product casing", (value, expected) => {
     expect(formatProviderDisplayName(value)).toBe(expected);
@@ -20,6 +25,17 @@ describe("formatProviderDisplayName", () => {
     expect(formatProviderDisplayName("cursor")).toBe("Cursor");
     expect(formatProviderDisplayName("CODEX")).toBe("CODEX");
     expect(formatProviderDisplayName("")).toBe("");
+  });
+
+  it("names a split profile as the provider, then the profile as the user wrote it", () => {
+    expect(formatProviderDisplayName("claude@work")).toBe("Claude · work");
+    expect(formatProviderDisplayName("claude@Work-Laptop")).toBe("Claude · Work-Laptop");
+    expect(formatProviderDisplayName("lmstudio@home")).toBe("LM Studio · home");
+  });
+
+  it("leaves a stray @ alone when there is no provider or no profile part", () => {
+    expect(formatProviderDisplayName("claude@")).toBe("Claude@");
+    expect(formatProviderDisplayName("@work")).toBe("@work");
   });
 
   it("uses the AStudio product name", () => {
@@ -82,6 +98,11 @@ describe("formatProviderDisplayName", () => {
   it("formats command-code as Command Code", () => {
     expect(formatProviderDisplayName("command-code")).toBe("Command Code");
     expect(formatProviderDisplayName("COMMAND_CODE")).toBe("Command Code");
+  });
+
+  it("formats the deepai source as DeepAI Code", () => {
+    expect(formatProviderDisplayName("deepai")).toBe("DeepAI Code");
+    expect(formatProviderDisplayName("DEEPAI")).toBe("DeepAI Code");
   });
 
   it("uses the registered DeepSeek Harness product name for current and legacy sources", () => {

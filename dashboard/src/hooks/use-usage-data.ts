@@ -25,9 +25,12 @@ export function useUsageData({
   now,
   localRevision = 0,
   deviceId = null,
+  timeWindow,
+  profile,
 }: any = {}) {
   const [daily, setDaily] = useState<any[]>([]);
   const [summary, setSummary] = useState<any | null>(null);
+  const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
   const [rolling, setRolling] = useState<any | null>(null);
   const [source, setSource] = useState<string>("edge");
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
@@ -35,7 +38,7 @@ export function useUsageData({
   const [error, setError] = useState<string | null>(null);
   const cacheAllowed = Boolean(cacheKey);
 
-  const deviceScope = deviceId || "all";
+  const deviceScope = `${deviceId || "all"}${timeWindow ? `.timeWindow.${timeWindow}` : ""}${profile ? `.profile.${profile}` : ""}`;
   const storageKey = (() => {
     if (!cacheKey) return null;
     const host = safeHost(baseUrl) || "default";
@@ -93,6 +96,8 @@ export function useUsageData({
     includeSummary,
     localRevision,
     deviceId,
+    timeWindow,
+    profile,
     timeZone,
     tzOffsetMinutes,
     cacheAllowed,
@@ -116,6 +121,8 @@ export function useUsageData({
               from,
               to,
               device: deviceId,
+              timeWindow,
+              profile,
               timeZone,
               tzOffsetMinutes,
             }),
@@ -124,6 +131,8 @@ export function useUsageData({
               from,
               to,
               device: deviceId,
+              timeWindow,
+              profile,
               timeZone,
               tzOffsetMinutes,
               rolling: true,
@@ -138,6 +147,8 @@ export function useUsageData({
             from,
             to,
             device: deviceId,
+            timeWindow,
+            profile,
             timeZone,
             tzOffsetMinutes,
           });
@@ -148,6 +159,8 @@ export function useUsageData({
           from,
           to,
           device: deviceId,
+          timeWindow,
+          profile,
           timeZone,
           tzOffsetMinutes,
           rolling: true,
@@ -175,10 +188,13 @@ export function useUsageData({
             from,
             to,
             device: deviceId,
+            timeWindow,
+            profile,
             timeZone,
             tzOffsetMinutes,
             rolling: true,
           });
+          summaryRes = fallback;
           nextSummary = fallback?.totals || null;
           nextRolling = fallback?.rolling || nextRolling;
         } catch (_e) {
@@ -191,6 +207,14 @@ export function useUsageData({
 
       setDaily(nextDaily);
       setSummary(nextSummary);
+      // Warnings describe the most recent completed local scan. Never cache
+      // them with a date range or display a path from a diagnostic message.
+      if (includeSummary && summaryRes) {
+        const codes = summaryRes.sync_warnings;
+        setSyncWarnings(Array.isArray(codes)
+          ? ["qoder_unreadable", "cursor_export_failed"].filter(code => codes.includes(code))
+          : []);
+      }
       setRolling(nextRolling);
       setSource("edge");
       setFetchedAt(nowIso);
@@ -264,6 +288,8 @@ export function useUsageData({
     writeCache,
     localRevision,
     deviceId,
+    timeWindow,
+    profile,
     beginRequest,
   ]);
 
@@ -343,6 +369,7 @@ export function useUsageData({
   return {
     daily,
     summary,
+    syncWarnings,
     rolling,
     source,
     fetchedAt,

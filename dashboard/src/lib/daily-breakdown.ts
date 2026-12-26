@@ -28,7 +28,7 @@ export function buildDailyBreakdownRange({
   selectedTo,
   todayKey,
 }: DailyBreakdownRangeOptions = {}) {
-  if (period === "total" && selectedFrom && selectedTo) {
+  if ((period === "total" || period === "custom") && selectedFrom && selectedTo) {
     return { from: selectedFrom, to: selectedTo };
   }
 

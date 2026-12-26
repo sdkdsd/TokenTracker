@@ -3,7 +3,7 @@ const { test } = require("node:test");
 
 const { listSessionsForBrowser } = require("../src/lib/session-analytics");
 
-const sources = ["codex", "dsh", "antigravity", "claude", "zcode", "opencode"];
+const sources = ["codex", "dsh", "antigravity", "claude", "zcode", "opencode", "doubao", "workbuddy"];
 
 const TOKEN_FIELDS = {
   input_tokens: 0,
