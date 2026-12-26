@@ -1733,7 +1733,8 @@ function planAntigravity(inputs, previous, _discovered, stat, previousRows) {
     // alone can refresh a cached title/parent without rereading messages.
     async load() { metadata = await loadAntigravityMetadata(inputs); },
     key(file, get) {
-      return antigravityPerSessionDependencies(file, state.fallback[antigravityDependencyKey(file)])
+      // Invalidate only pre-timing Antigravity entries, retaining other adapters.
+      return "timing-v1|" + antigravityPerSessionDependencies(file, state.fallback[antigravityDependencyKey(file)])
         .map((dep) => get(dep) || "missing").join("|");
     },
     options(file) {

@@ -348,7 +348,7 @@ function opencode(context) {
 
 function dsh({ home, env, deps, incomplete }) {
   const machine = path.resolve(home) === path.resolve((deps.homedir || os.homedir)());
-  const roots = machine ? resolveDshHomes(env, { nativeHome: path.join(home, ".dsh") }) : [path.join(home, ".dsh")];
+  const roots = machine ? resolveDshHomes(env) : [path.join(home, ".dsh")];
   return discoverDshSessionFiles(dedupeDirsByRealpath(roots), incomplete);
 }
 

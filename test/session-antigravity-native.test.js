@@ -1722,3 +1722,58 @@ test("malformed optional step origin metadata skips only that timing point witho
   assert.equal(rows[0].active_ms, 10 * 60_000);
   assert.equal(rows[0].started_at, "2026-11-13T09:00:00.000Z");
 });
+
+function measuredGeneration(id, at, first, stream, { linked = false, output = 240 } = {}) {
+  const duration = (n, ms) => bytes(n, Buffer.concat([number(1, Math.floor(ms / 1000)), number(2, (ms % 1000) * 1000000)]));
+  return bytes(1, Buffer.concat([
+    bytes(19, "gemini-test"),
+    bytes(4, Buffer.concat([number(2, 100), number(3, output), number(9, 40), number(10, output - 40), bytes(11, id)])),
+    bytes(9, bytes(4, stamp(at))),
+    ...(linked ? [bytes(20, Buffer.concat([bytes(1, "last_step_index"), bytes(2, "0")]))] : []),
+    ...(first == null ? [] : [duration(11, first)]),
+    ...(stream == null ? [] : [duration(12, stream)]),
+  ]));
+}
+
+test("Antigravity invalid or missing duration cannot turn into observed timing", () => {
+  const info = extractAntigravityGenInfo(measuredGeneration("partial", AT, 250, null));
+  assert.equal(info.timeToFirstTokenMs, 250);
+  assert.equal(info.requestDurationMs, undefined);
+  const broken = extractAntigravityGenInfo(bytes(1, Buffer.concat([
+    bytes(4, number(2, 99)), bytes(11, Buffer.from([8,128])), bytes(12, number(1, 3)),
+  ])));
+  assert.equal(broken.uncachedInput, 99);
+  assert.equal(broken.requestDurationMs, undefined);
+});
+
+for (const transcript of [false, true]) {
+  test("Antigravity generation timing survives model, day and cache projections, transcript=" + transcript, async t => {
+    const { home, db, file } = fixture(t, { transcript, empty: true });
+    const next = "2026-11-14T08:00:00Z";
+    const messages = [
+      measuredGeneration("one", AT, 250, 1750, { linked: true }),
+      measuredGeneration("two", next, 1500, 2500),
+      measuredGeneration("two", next, 1500, 2500),
+      measuredGeneration("short", next, 500, 2000, { output: 60 }),
+      measuredGeneration("partial", next, 500, null),
+    ];
+    const sql = messages.map((m, i) => "(" + i + ",X'" + m.toString("hex") + "')").join(",");
+    runSql(db, "INSERT INTO gen_metadata VALUES " + sql);
+    const [direct] = await readAntigravitySessions([file]);
+    assert.equal(direct.usage_events, 4);
+    assert.equal(direct.performance.first_response_sample_count, 4);
+    assert.equal(direct.performance.estimated_request_count, 2);
+    assert.equal(direct.performance.estimated_tokens_per_second, 80);
+    assert.equal(direct.model_usage[0].performance.estimated_request_count, 2);
+    const rows = await buildSessionAnalytics({home, force:true});
+    const daily = listSessionsForBrowser(rows, { from:"2026-11-13",to:"2026-11-13",timeZone:"UTC" });
+    assert.equal(daily.sessions[0].performance.estimated_tokens_per_second, 120);
+    assert.equal(daily.sessions[0].performance.estimated_request_count, 1);
+    const { summarizeGenerationSpeed } = require("../src/lib/session-analytics");
+    const result = summarizeGenerationSpeed(await buildSessionAnalytics({home}), {source:"antigravity",timeZone:"UTC"});
+    assert.equal(result.rows[0].kind, "end_to_end");
+    assert.equal(result.rows[0].tokens_per_second, 80);
+    assert.equal(result.rows[0].coverage, 0.5);
+    assert.equal(JSON.stringify(result).includes(SECRET), false);
+  });
+}

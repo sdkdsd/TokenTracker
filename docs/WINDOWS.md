@@ -1,5 +1,11 @@
 # TokenTracker Local · Windows x64
 
+## 完整离线安装包
+
+双击 `TokenTracker-Local-Setup-win-x64.exe`，选择本机空目录，完成后运行目录中的 `TokenTracker.exe`。安装包包含下述 ZIP 的全部文件，解压时校验文件哈希。需要 Windows x64、.NET Framework 4.8 和 WebView2 Runtime。程序未签名，请核对 Release 中的 SHA-256。升级前请退出旧版并备份程序和数据，沿用原路径时先将原目录改名保留。
+
+下文的 ZIP 构建完成后，可用 PowerShell 7.2 或更高版本执行 `./scripts/windows-installer/build.ps1 -Archive ./dist/TokenTracker-Local-win-x64.zip -Output ./dist/TokenTracker-Local-Setup-win-x64.exe`。详见 [安装器构建与验证](../scripts/windows-installer/README.md)。
+
 ## 从 ZIP 运行
 
 1. 先在旧版托盘中关闭开机启动并退出旧版。旧版仍独立安装时，其启动项和自动更新逻辑不会被本包改写。请不要将两个版本同时指向同一份账本。

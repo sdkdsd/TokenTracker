@@ -65,6 +65,25 @@ function findAntigravityProtoFields(buf) {
   return fields;
 }
 
+// The two protobuf Durations attached to a generation measure waiting
+// for the first token and streaming. Missing fields are not zero durations.
+function readDurationMs(value) {
+  if (!Buffer.isBuffer(value)) return null;
+  if (!value.length) return 0;
+  try {
+    const fields = findAntigravityProtoFields(value);
+    if (!fields.some(f => f.num === 1 || f.num === 2)) return null;
+    const seconds = fields.find(f => f.num === 1)?.val ?? 0;
+    const nanos = fields.find(f => f.num === 2)?.val ?? 0;
+    if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > 86400 ||
+        !Number.isSafeInteger(nanos) || nanos < 0 || nanos >= 1e9) return null;
+    return seconds * 1000 + Math.round(nanos / 1e6);
+  } catch {
+    // Optional timing data must never invalidate usage counters.
+    return null;
+  }
+}
+
 function extractAntigravityGenInfo(buf) {
   try {
     const root = findAntigravityProtoFields(buf);
@@ -142,7 +161,12 @@ function extractAntigravityGenInfo(buf) {
       }
     }
 
+    const first = readDurationMs(inner.find(f => f.num === 11)?.val);
+    const stream = readDurationMs(inner.find(f => f.num === 12)?.val);
     return {
+      ...(first !== null ? { timeToFirstTokenMs: first } : {}),
+      ...(stream !== null ? { streamingDurationMs: stream } : {}),
+      ...(first !== null && stream !== null ? { requestDurationMs: first + stream } : {}),
       model,
       responseId,
       contextTokens,

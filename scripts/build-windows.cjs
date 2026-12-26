@@ -87,7 +87,7 @@ function build() {
   getVerified("https://raw.githubusercontent.com/nodejs/node/v" + nodeVersion + "/LICENSE",
     path.join(cache, "Node-LICENSE.txt"), licenseHash);
 
-  npm(["run", "dashboard:build"]);
+  npm(["run", "build"], path.join(root, "dashboard"));
   dotnet("restore", project, "-r", "win-x64", "-p:SelfContained=true", "--locked-mode");
   const staging = fs.mkdtempSync(path.join(out, "build-"));
   const payload = path.join(staging, "app");

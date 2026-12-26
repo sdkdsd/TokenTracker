@@ -13,7 +13,9 @@ const { readAntigravityNativeSession } = require("./antigravity-native");
 const { readSqliteJsonRowsAsync } = require("./sqlite-reader");
 const wsl = require("./wsl-probe");
 
+const { createRequestTimingAccumulator, attachBucketPerformance } = require("./session-performance");
 const IDLE_GAP_MS = 30 * 60 * 1000;
+const MAX_REQUEST_MS = 60 * 60 * 1000;
 const MAX_ANNOTATION_PBTXT_BYTES = 2 * 1024 * 1024;
 
 const TOKEN_FIELDS = ["input_tokens", "cached_input_tokens", "cache_creation_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"];
@@ -899,6 +901,8 @@ async function readAntigravitySessions(files, { requiredDatabases = [], yieldEve
       endedAt = Math.max(endedAt, at);
     }
     const tokens = empty(), models = new Map(), buckets = new Map();
+    const timing = createRequestTimingAccumulator();
+    let apiDurationMs = 0;
     for (const event of events) {
       add(tokens, event);
       const model = models.get(event.model) || { model: event.model, ...empty(), usage_events: 0 };
@@ -910,10 +914,27 @@ async function readAntigravitySessions(files, { requiredDatabases = [], yieldEve
       add(bucket, event);
       bucket.usage_events = (bucket.usage_events || 0) + 1;
       buckets.set(bucketKey, bucket);
+      if (event.usage_precision !== "reported" || !(event.total_tokens > 0)) continue;
+      const when = Date.parse(event.timestamp);
+      const first = event.timeToFirstTokenMs;
+      if (Number.isFinite(first) && first >= 0 && first <= MAX_REQUEST_MS) {
+        timing.add(event.model, { first_response_total_ms: first, first_response_sample_count: 1 }, when);
+      }
+      const duration = event.requestDurationMs;
+      if (Number.isFinite(duration) && duration > 0 && duration <= MAX_REQUEST_MS) {
+        apiDurationMs += duration;
+        // Antigravity separates visible output from reasoning.
+        const output = (event.output_tokens || 0) + (event.reasoning_output_tokens || 0);
+        timing.requestDuration(event.model, output, duration, when);
+      }
     }
     const meta = metadata?.byKey?.get(key) || null;
     const reported = events.length > 0 && events.every((event) => event.usage_precision === "reported");
     const activity = signals.finish(models);
+    const measuredTiming = timing.finish();
+    for (const [model, performance] of measuredTiming.byModel) {
+      if (models.has(model)) models.get(model).performance = performance;
+    }
     for (const event of events) {
       activity.context_tokens_used = Math.max(activity.context_tokens_used,
         event.input_tokens + event.cached_input_tokens + event.cache_creation_input_tokens);
@@ -928,7 +949,9 @@ async function readAntigravitySessions(files, { requiredDatabases = [], yieldEve
       project_ref: cwd || meta?.project_ref || null,
       ...(cwd ? { antigravity_native_workspace: true } : {}),
       tokens, model_usage: [...models.values()],
-      ...(events.length ? { usage_buckets: [...buckets.values()] } : {}),
+      ...(events.length ? { usage_buckets: attachBucketPerformance([...buckets.values()], measuredTiming) } : {}),
+      performance: measuredTiming.performance,
+      api_duration_ms: apiDurationMs,
       model: models.size > 1 ? "mixed" : [...models.keys()][0] || "unknown",
       started_at: new Date(startedAt).toISOString(), ended_at: new Date(endedAt).toISOString(),
       // Active duration accumulates gaps <= IDLE_GAP_MS across observed step/event timestamps.

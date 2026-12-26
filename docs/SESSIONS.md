@@ -8,7 +8,7 @@
 |---|---|---|
 |codex|默认 `%USERPROFILE%\.codex\sessions`、`archived_sessions` 和同级 `session_index.jsonl`。CLI、Desktop 共用 rollout 格式，支持 `.jsonl`、`.jsonl.zst`、`.jsonl.zstd`。按文件名中的线程 UUID 归组。重命名通过标题索引更新，归档副本暂时不可读时会重试并尽量保留上次完整结果。对于已改名且缺 UUID 后缀的文件，额外从普通或压缩流开头最多 16 KiB 尝试读取首条 `session_meta` 的线程 ID。同一线程的镜像按事件合并，子线程按谱系单独计数。|`turn_context`、请求输入或工具结果到有对应输出的用量事件。可匹配时使用响应记录时间，工具执行结束后才刷新的计数取最后输出边界。|
 |dsh|DeepSeek Harness 的 `.dsh\sessions`，识别版本化和压缩文件。跨文件按消息身份认领，分支里的历史消息不重复计入。|成功的模型步骤起止，跳过重试、中断和失败。流首块单列首响应时间。|
-|antigravity|用户资料中的 `.gemini\antigravity*`、CLI、T3 Code 和 Orca 的独立资料。按会话标识去重，结合本机摘要数据库的原生计数和转录数据，排除分支继承历史及旁支提问。展示重命名后的标题、子代理、编辑和重试。仅 CLI 变体支持复制 `agy --conversation` 命令。|没有可信的逐请求时长，显示未知。|
+|antigravity|用户资料中的 `.gemini\antigravity*`、CLI、T3 Code 和 Orca 的独立资料。按会话标识去重，结合本机摘要数据库的原生计数和转录数据，排除分支继承历史及旁支提问。展示重命名后的标题、子代理、编辑和重试。仅 CLI 变体支持复制 `agy --conversation` 命令。|基于原生请求元数据的首个 Token 等待时间与流式响应时长之和，统计有效请求的可见输出与推理 Token。等待时间可单独展示，仅有会话活跃时长时不推算速度。|
 |claude|Claude Code 本机和桌面编程产生的 `.claude\projects\**\*.jsonl`，不读取普通聊天账号。优先采用 `custom-title`，按消息身份和跨根镜像去重。不同配置目录可分开计算 `claude`、`claude@work` 等用量来源的速度，会话页统一归为 Claude Code。|有效父用户事件或工具结果到最后完成的助手内容块，多块共用一次用量。|
 |zcode|默认 `.zcode\cli\db\db.sqlite` 或原安装解析器选择的路径。使用原 ledger 读取器，去除重复的安装副本、外部子代理和分支重放。|成功请求的 `duration_ms`，日期按原始请求的 `started_at` 归属。|
 |opencode|默认 `.local\share\opencode\opencode.db`，支持旧、新消息表及过渡期共存，自动发现 Orca 安装。使用 `TOKENTRACKER_OPENCODE_HOMES` 追加多个目录，Windows 中用分号隔开。按消息身份和可确认的分支来源去重。|成功助手事件同时给出 `time.created` 和 `time.completed` 时才取差值。数据库更新时间不参与。|

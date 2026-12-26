@@ -2,9 +2,17 @@
 
 从 [sdkdsd/TokenTracker](https://github.com/sdkdsd/TokenTracker) 的 main 提交 `4d1c1b5245ed81f1fcecb718123f66fad0958bc7` 精简。原项目为 [xiufengsun/TokenTracker](https://github.com/xiufengsun/TokenTracker)，保留 [MIT 许可](LICENSE) 与[原第三方声明](THIRD_PARTY_NOTICES.md)。本地分支为 `windows-local`。本次从本地版 `efe9f85` 选择性移植[原作者 1.5.70 的用量、会话和 Windows 更新](https://github.com/xiufengsun/TokenTracker/tree/fa0f2e4d299aee1db173fbfe5e993fb7dac553da)。原版在线服务、账户、自动更新机制和其他平台的发行流程均未引入。
 
+## Windows 本地版 1.5.70 r1
+
+[下载 Windows x64 发行包](https://github.com/sdkdsd/TokenTracker/releases/tag/windows-local-v1.5.70-r1)。选择完整离线安装包 EXE 或便携 ZIP，两者提供相同的程序文件。安装包不覆盖已有目录，不注册自启动或自动更新。
+
+- Antigravity 会话读取原生首个 Token 等待时间和流式响应时长，按模型、日期和会话统计端到端速度。缺少有效计时的请求不会计入速度样本。
+- Codex 压缩归档按块读取，支持解压后超过 256 MiB 的文件。单行仍有 256 MiB 内存保护。
+- DSH 会话和用量使用相同的自定义主目录设置。
+
 ## 在 Windows 运行
 
-1. 关闭旧版开机启动并从托盘退出。先核对下载文件的 SHA-256，再把完整的 `TokenTracker-Local-win-x64.zip` 解压到新目录。不要覆盖旧安装目录。
+1. 关闭旧版开机启动并从托盘退出。先备份数据并核对下载文件的 SHA-256。运行 `TokenTracker-Local-Setup-win-x64.exe` 选择空目录，或解压完整的 `TokenTracker-Local-win-x64.zip`。不要覆盖旧安装目录。
 2. Windows 10/11 x64 需有 Microsoft Edge WebView2 Runtime。双击 `TokenTracker.exe`。包内含 Node 和 .NET，未签名。启动后先显示已有账本，后台更新数据。可从托盘手动刷新或退出。默认关闭窗口时收起到托盘。可在设置里改为关闭即退出，也可开启静默启动。
 3. 用量页查看日期、热图、趋势、来源、模型、成本、项目、设备和平均生成速度。会话页可检索、筛选、展开子会话、查看详情及复制恢复命令。设置中可切换主题、语言、单位、币种、开机启动，管理额外扫描路径和本地设备快照。详见[操作说明](docs/UI.md)。
 

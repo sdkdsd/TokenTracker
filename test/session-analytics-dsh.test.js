@@ -578,6 +578,24 @@ test("handshake-only sessions are dropped and the seed marker never extends a se
   assert.equal(rows[0].active_ms, 60000);
 });
 
+test("DSH discovery uses machine overrides, tracker priority and isolated profiles", async (t) => {
+  const { dsh } = require("../src/lib/session-adapters/discovery");
+  const home = fixture(t);
+  const native = path.join(home, ".dsh");
+  const harness = path.join(home, "harness");
+  const tracker = path.join(home, "tracker");
+  const transcript = { records: [dshHeader(), assistantEntry("a")] };
+  const nativeFile = await writeTranscript(native, transcript);
+  const harnessFile = await writeTranscript(harness, transcript);
+  const trackerFile = await writeTranscript(tracker, transcript);
+  const discover = (env, machineHome = home) =>
+    dsh({ home, env, deps: { homedir: () => machineHome }, incomplete: [] });
+  assert.deepEqual(discover({ DSH_HOME: harness }), [harnessFile]);
+  const env = { DSH_HOME: harness, TOKENTRACKER_DSH_HOME: tracker };
+  assert.deepEqual(discover(env), [trackerFile]);
+  assert.deepEqual(discover(env, path.join(home, "another-machine")), [nativeFile]);
+});
+
 test("buildSessionAnalytics discovers the fixture harness home and prices the rows", async (t) => {
   const home = fixture(t);
   await writeTranscript(path.join(home, ".dsh"), {

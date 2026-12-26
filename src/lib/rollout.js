@@ -205,7 +205,7 @@ function isRolloutFileName(name) {
 // null for a missing/non-file path; an empty archive yields no lines (the
 // same outcome as an empty uncompressed rollout).
 const CODEX_ROLLOUT_COMPRESSED_PATTERN = /^rollout-.*\.jsonl\.zstd?$/;
-const CODEX_ROLLOUT_TEXT_MAX_BYTES = 256 * 1024 * 1024;
+const { readCodexRolloutSnapshot } = require("./codex-archive-stream");
 
 function isCompressedRolloutFileName(name) {
   return typeof name === "string" && CODEX_ROLLOUT_COMPRESSED_PATTERN.test(name);
@@ -214,55 +214,6 @@ function isCompressedRolloutFileName(name) {
 function isCompressedRolloutPath(filePath) {
   if (typeof filePath !== "string") return false;
   return isCompressedRolloutFileName(path.basename(filePath));
-}
-
-async function readCodexRolloutSnapshot(filePath, { maxOutputBytes = CODEX_ROLLOUT_TEXT_MAX_BYTES, contentHasher = null } = {}) {
-  const handle = await fs.open(filePath, "r").catch(() => null);
-  if (!handle) return null;
-  try {
-    const initialStat = await handle.stat().catch(() => null);
-    if (!initialStat || !initialStat.isFile()) return null;
-    const outputLimit = Number.isSafeInteger(maxOutputBytes) && maxOutputBytes >= 0
-      ? maxOutputBytes
-      : CODEX_ROLLOUT_TEXT_MAX_BYTES;
-    let data;
-    try {
-      data = await handle.readFile();
-      contentHasher?.update(data);
-    } catch (_error) {
-      // Transient mount/IO failures (e.g. WSL ESTALE) must not abort the rest
-      // of sync; treat like a missing archive and keep the prior cursor.
-      return null;
-    }
-    const metadata = {
-      size: data.length,
-      mtimeMs: Number.isFinite(initialStat.mtimeMs) ? initialStat.mtimeMs : 0,
-      inode: initialStat.ino || 0,
-    };
-    if (data.length === 0) return { ...metadata, unchanged: false, lines: [] };
-    let decoded;
-    try {
-      const inspected = inspectDshZstdFrames(data, outputLimit);
-      decoded = await decodeDshZstd(data, { maxOutputBytes: outputLimit, inspected });
-    } catch (_error) {
-      // Malformed / truncated / oversized archives must not abort the rest of
-      // the sync: return null so the caller keeps the prior cursor and retries.
-      return null;
-    }
-    // Fatal UTF-8: uncompressed JSONL parsing rejects invalid bytes under
-    // invalidRecordPolicy=throw. toString("utf8") would silently replace them
-    // and claim utf8Valid, so a corrupted discriminator could drop usage
-    // during repairCodexRescanInflation. Fail the snapshot instead.
-    let text;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(decoded);
-    } catch (_error) {
-      return null;
-    }
-    return { ...metadata, unchanged: false, lines: text.length > 0 ? text.split("\n") : [] };
-  } finally {
-    await handle.close().catch(() => {});
-  }
 }
 
 function directoryInventoryStatKey(st) {
@@ -2700,15 +2651,17 @@ async function parseRolloutFile({
     // counters stay at the snapshot's compressed size so the cursor records
     // (inode, size) identity, not decompressed progress.
     const records = (async function* snapshotRecords() {
-      for (let index = 0; index < snapshot.lines.length; index += 1) {
-        const raw = snapshot.lines[index];
-        const terminated = index + 1 < snapshot.lines.length || raw.endsWith("\n");
-        yield {
-          line: terminated ? raw : `${raw}`,
-          physicalBytes: 0,
-          terminated,
-          utf8Valid: true,
-        };
+      // Both short arrays and streamed archives retain split("\n") semantics.
+      // A one-record lookahead distinguishes an unterminated tail from a full line.
+      let previous;
+      for await (const line of snapshot.lines) {
+        if (previous !== undefined) {
+          yield { line: previous, physicalBytes: 0, terminated: true, utf8Valid: true };
+        }
+        previous = line;
+      }
+      if (previous !== undefined) {
+        yield { line: previous, physicalBytes: 0, terminated: false, utf8Valid: true };
       }
     })();
     // Size changed under the same inode: drop retained baselines for THIS
@@ -3248,7 +3201,7 @@ async function scanRolloutProjectFileContexts({
       };
     }
     let currentCwd = null;
-    for (const raw of snapshot.lines) {
+    for await (const raw of snapshot.lines) {
       const line = typeof raw === "string" ? raw : "";
       if (
         !line ||
@@ -26692,6 +26645,21 @@ async function parseAntigravityFile({
   const stepMap = database?.generationsByStep;
   const nativeSteps = database?.nativeSteps;
   const matchedNativeSteps = new Set();
+  // Attach measured durations only to the exact generation that supplied
+  // this event. Never pair adjacent timestamps or replay a borrowed request.
+  const timedGenerations = new Set();
+  function timingFor(step, turn) {
+    const id = step?.generationIdentity || turn?.generationIdentity;
+    if (!id || timedGenerations.has(id)) return {};
+    const info = database?.generations.get(id) ||
+      (turn?.generationIdentity === id ? turn : null);
+    if (!info || info.inherited || !Number.isFinite(info.timeToFirstTokenMs)) return {};
+    timedGenerations.add(id);
+    return {
+      timeToFirstTokenMs: info.timeToFirstTokenMs,
+      ...(Number.isFinite(info.requestDurationMs) ? { requestDurationMs: info.requestDurationMs } : {}),
+    };
+  }
   const hasNativeSteps = Boolean(nativeSteps?.size);
   // Resume cached context-token total + model so historical lines (i < lastLine)
   // don't need to be re-tokenized on every sync. Falls back to a full re-walk
@@ -26966,6 +26934,7 @@ async function parseAntigravityFile({
       onUsage({
         timestamp: timestamp && toUtcHalfHourStart(timestamp) ? timestamp : bucketStart,
         model, ...delta, usage_precision: reportedUsage ? "reported" : "estimated",
+        ...(reportedUsage ? timingFor(nativeStep, dbTurn) : {}),
       });
     }
     const isNewForCounter = watermarkLine > 0 ? i >= watermarkLine : true;
@@ -26993,7 +26962,8 @@ async function parseAntigravityFile({
       const model = normalizeAntigravityTranscriptModel(step.model) || "antigravity-unknown";
       addStep(model, step.bucketStart, step.totals);
       if (typeof onUsage === "function") {
-        onUsage({ timestamp: step.timestamp || step.bucketStart, model, ...step.totals, usage_precision: "reported" });
+        onUsage({ timestamp: step.timestamp || step.bucketStart, model, ...step.totals,
+          usage_precision: "reported", ...timingFor(step, stepMap.get(index)) });
       }
       if (watermarkLine === 0) eventsAggregated += 1;
     }
@@ -27020,7 +26990,8 @@ async function parseAntigravityFile({
         if (!explicitInfoModel && !explicitModelSet) usedSettingsDefaultModel = true;
         const model = explicitInfoModel || currentModel || "antigravity-unknown";
         addStep(model, bucketStart, delta);
-        if (typeof onUsage === "function") onUsage({ timestamp, model, ...delta, usage_precision: "reported" });
+        if (typeof onUsage === "function") onUsage({ timestamp, model, ...delta,
+          usage_precision: "reported", ...timingFor(null, info) });
         eventsAggregated += 1;
       }
     }

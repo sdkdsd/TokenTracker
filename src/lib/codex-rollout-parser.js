@@ -43,27 +43,15 @@ const {
 } = require("./codex-usage-record");
 
 const DISCOVERY_FULL_AUDIT_INTERVAL_MS = 60 * 1000;
-const CODEX_ROLLOUT_TEXT_MAX_BYTES = 256 * 1024 * 1024;
-
-async function readCodexRolloutText(filePath, { maxOutputBytes = CODEX_ROLLOUT_TEXT_MAX_BYTES, contentHasher = null } = {}) {
-  if (typeof filePath !== "string" || !/\.jsonl\.zstd?$/i.test(filePath)) {
-    return fs.readFile(filePath, "utf8");
-  }
-  // The snapshot decoder lives in rollout.js (reused by the sync parser);
-  // require lazily so this module stays loadable without pulling the whole
-  // rollout graph at import time.
-  const rollout = require("./rollout");
-  const snapshot = await rollout.readCodexRolloutSnapshot(filePath, { maxOutputBytes, contentHasher });
+async function readCodexArchiveLines(filePath, contentHasher) {
+  const snapshot = await require("./rollout").readCodexRolloutSnapshot(filePath, {contentHasher});
   if (!snapshot) {
-    // Treat undecodable / vanished archives as recoverable I/O so grouped
-    // session reads (live + archive) can still use a readable sibling copy.
-    const error = new Error(`unreadable Codex archive ${filePath}`);
+    // Grouped session reads may still recover a readable sibling copy.
+    const error = new Error("Unreadable Codex archive");
     error.code = "EIO";
     throw error;
   }
-  // Snapshot lines keep their "\n" terminators; the tail element may be an
-  // unterminated final line — join preserves exactly that.
-  return snapshot.lines.join("\n");
+  return snapshot.lines;
 }
 const MAX_DISCOVERY_INVENTORIES = 32;
 const DISCOVERY_INVENTORIES = new Map();
@@ -1412,18 +1400,13 @@ async function* readCodexObjectsFull(filePath, diagnostics, fileIndex, {
   readProgress = null,
   contentHasher = null,
 } = {}) {
-  // Compressed archives are immutable snapshots, not append-only logs: byte
-  // offsets are meaningless inside them, so decode the whole text and split
-  // into lines. `readProgress` stays null so callers never persist a fake
-  // byte cursor for them.
+  // Immutable snapshots use compressed-file identity, never decompressed offsets.
   if (typeof filePath === "string" && /\.jsonl\.zstd?$/i.test(filePath)) {
-    const text = await readCodexRolloutText(filePath, { contentHasher });
+    const lines = await readCodexArchiveLines(filePath, contentHasher);
     let lineIndex = 0;
-    const lines = text.split("\n");
-    for (let index = 0; index < lines.length; index += 1) {
-      const isLast = index + 1 >= lines.length;
-      if (isLast && lines[index] === "") continue;
-      const lineBuffer = Buffer.from(lines[index], "utf8");
+    for await (const line of lines) {
+      if (line === "") continue;
+      const lineBuffer = Buffer.from(line, "utf8");
       const obj = parseCodexLine(lineBuffer, diagnostics);
       if (obj) {
         yield { obj, fileIndex, lineIndex };
